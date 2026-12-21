@@ -173,11 +173,7 @@ case "$target" in
     ;;
 esac
 
-# Home paths must not reach a published artifact.
-if strings "$out/$asset" | grep -Eq '/(Users|home)/'; then
-  echo "$asset: contains a build-machine path" >&2
-  strings "$out/$asset" | grep -E '/(Users|home)/' | head -n 5 >&2
-  exit 1
-fi
+# The build's own paths must not reach a published artifact.
+sh "$repo/ffi/no-build-paths.sh" "$out/$asset" "$HOME" "$workspace" "$cargo_home"
 
 echo "$out/$asset: $(wc -c < "$out/$asset" | tr -d ' ') bytes, $triple"

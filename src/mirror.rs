@@ -20,13 +20,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncRead;
 use tokio::task::JoinHandle;
 
 use self::watch::{WatchDirPlugin, WatchState};
 use crate::acquire::{
-    AcquireError, Acquirer, AddJob, JobSource, OsRandom, PutStreamFactory, RandomSource, SourceSpec,
+    ANNOUNCE_TIMEOUT, AcquireError, Acquirer, AddJob, JobSource, OsRandom, PutStreamFactory,
+    RandomSource, SourceSpec, announce_within, spawn_write,
 };
 use crate::art;
 use crate::node::Node;
@@ -36,7 +38,7 @@ use crate::providers::rumble;
 use crate::providers::soulseek::client::Backend;
 use crate::providers::soulseek::{self, Provider, SoulseekError};
 use crate::providers::soundcloud;
-use crate::providers::staging::PlaceAndScan;
+use crate::providers::staging::{LateOp, PlaceAndScan};
 use crate::providers::youtube;
 
 /// What a mirror plugin run may ask its host for, as `ctxFor(name)` in the app.
@@ -48,6 +50,21 @@ pub struct Ctx<N: Node> {
     files: Arc<dyn MirrorFiles>,
     factory: Arc<dyn PutStreamFactory<N>>,
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// How long `ingest_stream` waits for its channel write (`announceTimeoutMs`).
+    announce_timeout: Duration,
+}
+
+/// Why `ingest_stream` gave no op: a failure, or a channel write that ran past its limit and still runs.
+pub struct IngestError {
+    pub error: MirrorError,
+    /// Set when the write ran past the limit: the op once that write lands, or `None` if it fails.
+    pub late: Option<LateOp>,
+}
+
+impl From<MirrorError> for IngestError {
+    fn from(error: MirrorError) -> Self {
+        Self { error, late: None }
+    }
 }
 
 impl<N: Node> Clone for Ctx<N> {
@@ -60,6 +77,7 @@ impl<N: Node> Clone for Ctx<N> {
             files: self.files.clone(),
             factory: self.factory.clone(),
             onchange: self.onchange.clone(),
+            announce_timeout: self.announce_timeout,
         }
     }
 }
@@ -125,7 +143,8 @@ where
     }
 
     /// `ingestStream`: `put`, then `append`, then tell listeners. `music` is a track's own name and
-    /// artist, when the file is one.
+    /// artist, when the file is one. A write that runs past `announce_timeout` fails with
+    /// `ANNOUNCE_TIMEOUT` and `late`: it keeps running, and `late` settles with the op once it lands.
     pub async fn ingest_stream(
         &self,
         id: &str,
@@ -133,7 +152,7 @@ where
         reader: Box<dyn AsyncRead + Send + Unpin>,
         private: bool,
         music: Option<Value>,
-    ) -> Result<Value, MirrorError> {
+    ) -> Result<Value, IngestError> {
         let mut extra = Map::new();
         extra.insert("music".to_owned(), music.unwrap_or(Value::Null));
         let meta = PutMeta {
@@ -151,12 +170,37 @@ where
             .await
             .map_err(|error| MirrorError::plain(error.to_string()))?;
         let op = serde_json::to_value(op).map_err(|error| MirrorError::plain(error.to_string()))?;
-        self.node
-            .append(op.clone())
-            .await
-            .map_err(|error| MirrorError::plain(error.to_string()))?;
-        self.changed();
-        Ok(op)
+        let write = spawn_write({
+            let (node, op) = (self.node.clone(), op.clone());
+            async move { node.append(op).await.map_err(|error| error.to_string()) }
+        });
+        let attempt = write
+            .clone()
+            .map(|result| result.map_err(AcquireError::Message));
+        match announce_within(attempt, self.announce_timeout).await {
+            Ok(()) => {
+                self.changed();
+                Ok(op)
+            }
+            Err(error) => {
+                let late = (error.code() == Some(ANNOUNCE_TIMEOUT)).then(|| {
+                    let onchange = self.onchange.clone();
+                    async move {
+                        write.await.ok()?;
+                        if let Some(onchange) = onchange {
+                            onchange();
+                        }
+                        Some(op)
+                    }
+                    .boxed()
+                    .shared()
+                });
+                Err(IngestError {
+                    error: MirrorError::plain(error.message()),
+                    late,
+                })
+            }
+        }
     }
 
     /// `repost`: announce a catalog entry this relay knows, optionally pinning and/or writing it to the tracker.
@@ -349,11 +393,46 @@ pub trait MirrorFiles: Send + Sync {
     fn read_head(&self, path: &str, max: usize) -> Option<Vec<u8>>;
     fn write(&self, path: &str, text: &str) -> Result<(), String>;
     fn write_atomic(&self, path: &str, text: &str) -> Result<(), String>;
+    /// Reads a durable state file (`mirror-watch.json`): the real adapter quarantines a corrupt or
+    /// unreadable file and returns the raw bytes of a valid object; in-memory adapters read plainly.
+    fn read_state(&self, path: &str) -> Option<String> {
+        self.read(path)
+    }
+    /// Writes a durable state file, refusing to overwrite a quarantined or unreadable file.
+    fn write_state(&self, path: &str, text: &str) -> Result<(), String> {
+        self.write_atomic(path, text)
+    }
     fn open_read(&self, path: &str) -> Result<Box<dyn AsyncRead + Send + Unpin>, String>;
+    /// `landedFile`: the stat of the regular file at `path` as it was read, when it still holds
+    /// bytes whose sha256 is `sha256` and did not change while it was read; else `None`. Blocks
+    /// while it hashes the file.
+    fn landed_file(&self, path: &str, sha256: &str) -> Option<FileStat> {
+        use sha2::Digest;
+        let read = self.stat(path).filter(|stat| stat.is_file)?;
+        let bytes = self.read_head(path, usize::MAX)?;
+        let same = self.stat(path) == Some(read);
+        let hash = crate::protocol::hex_encode(&sha2::Sha256::digest(&bytes));
+        (same && hash == sha256).then_some(read)
+    }
     /// Removes a file; `Ok(false)` when there was none.
     fn remove_file(&self, path: &str) -> Result<bool, String>;
     /// Removes a folder that is empty.
     fn remove_dir(&self, path: &str);
+}
+
+/// `statSync`'s answer as a [`FileStat`].
+fn file_stat(meta: &std::fs::Metadata) -> FileStat {
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    FileStat {
+        is_file: meta.is_file(),
+        size: meta.len(),
+        mtime_ms,
+    }
 }
 
 /// The real filesystem.
@@ -383,22 +462,85 @@ impl MirrorFiles for LocalMirrorFiles {
     }
 
     fn stat(&self, path: &str) -> Option<FileStat> {
-        let meta = std::fs::metadata(path).ok()?;
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|elapsed| elapsed.as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
-        Some(FileStat {
-            is_file: meta.is_file(),
-            size: meta.len(),
-            mtime_ms,
-        })
+        std::fs::metadata(path).ok().map(|meta| file_stat(&meta))
+    }
+
+    fn landed_file(&self, path: &str, sha256: &str) -> Option<FileStat> {
+        use sha2::Digest;
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // A FIFO put under the name must not hold the read open.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let mut file = options.open(path).ok()?;
+        let read = file.metadata().ok()?;
+        if !read.is_file() {
+            return None;
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let now = std::fs::symlink_metadata(path).ok()?;
+        let identity = |meta: &std::fs::Metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    meta.ino(),
+                    meta.dev(),
+                    meta.size(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                (meta.len(), meta.modified().ok())
+            }
+        };
+        let same = identity(&now) == identity(&read);
+        (same && crate::protocol::hex_encode(&hasher.finalize()) == sha256)
+            .then(|| file_stat(&read))
     }
 
     fn read(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(path).ok()
+    }
+
+    fn read_state(&self, path: &str) -> Option<String> {
+        crate::external::store::load_json_state(
+            Path::new(path),
+            || None,
+            |bytes| {
+                let value: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+                if !value.is_object() {
+                    return Err("state file must be an object".to_owned());
+                }
+                let text = String::from_utf8(bytes.to_vec()).map_err(|err| err.to_string())?;
+                Ok(Some(text))
+            },
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("mirror watch load failed: {}", error.message());
+            None
+        })
+    }
+
+    fn write_state(&self, path: &str, text: &str) -> Result<(), String> {
+        crate::external::store::write_json_state(Path::new(path), text.as_bytes())
+            .map_err(|err| err.message())
     }
 
     fn read_head(&self, path: &str, max: usize) -> Option<Vec<u8>> {
@@ -620,6 +762,8 @@ pub struct SoulseekSettings {
     /// `None` on a host with no Soulseek client: the plugin then reports `unavailable`.
     pub backend: Option<Arc<dyn Backend>>,
     pub random: Arc<dyn RandomSource>,
+    /// `soulseekOpts.moveFile`: moves one saved file into the import folder.
+    pub move_file: soulseek::MoveFile,
 }
 
 impl Default for SoulseekSettings {
@@ -634,6 +778,7 @@ impl Default for SoulseekSettings {
             durable: false,
             backend: None,
             random: Arc::new(OsRandom),
+            move_file: soulseek::default_move_file(),
         }
     }
 }
@@ -672,6 +817,9 @@ pub struct MirrorOptions {
     /// How long a provider's finished save waits for another import to finish before it gives up
     /// with nothing placed.
     pub import_wait_ms: u64,
+    /// How long an import waits for its channel write before it reports the file as still being
+    /// added (`announceTimeoutMs`).
+    pub announce_timeout_ms: u64,
     /// Plugins to run once the host is up, by name, as `relay.js` runs `hiverelay-seed`.
     pub start_runs: Vec<String>,
     pub onchange: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -694,6 +842,7 @@ impl Default for MirrorOptions {
             plugins_dir: None,
             poll_interval_ms: 60_000,
             import_wait_ms: 120_000,
+            announce_timeout_ms: 60_000,
             start_runs: Vec::new(),
             onchange: None,
             stop_traffic: None,
@@ -1209,12 +1358,12 @@ where
     N::Error: From<AcquireError>,
 {
     let (watch, ctx, root) = (watch.clone(), ctx.clone(), root.to_owned());
-    Arc::new(move |place, cancelled| {
+    Arc::new(move |place, cancelled, await_late| {
         let (watch, ctx, root) = (watch.clone(), ctx.clone(), root.clone());
         Box::pin(async move {
             let prefix = watch.prefix_of(&root);
             watch
-                .place_and_scan(&root, &ctx, prefix, place, cancelled)
+                .place_and_scan(&root, &ctx, prefix, place, cancelled, await_late)
                 .await
         })
     })
@@ -1664,6 +1813,7 @@ where
             state_file: format!("{}/mirror-watch.json", opts.storage),
             scanning: AtomicBool::new(false),
             import_wait_ms: opts.import_wait_ms,
+            late_writes: Mutex::default(),
             watch_dir: Mutex::new(opts.watch_dir.clone()),
             staging_dir: staging_dir.clone(),
             closed: closed.clone(),
@@ -1702,6 +1852,7 @@ where
             share: opts.soulseek.share,
             share_max_files: opts.soulseek.share_max_files,
             durable: opts.soulseek.durable,
+            move_file: opts.soulseek.move_file.clone(),
             onchange: opts.onchange.clone(),
             ..soulseek::Options::new(
                 opts.storage.clone(),
@@ -1765,6 +1916,7 @@ where
             files: files.clone(),
             factory,
             onchange: opts.onchange.clone(),
+            announce_timeout: Duration::from_millis(opts.announce_timeout_ms),
         };
         let host = Self {
             node,
@@ -2212,9 +2364,19 @@ where
 
     /// `listProviderJobs()`: every provider's mirrors, for `/v1/jobs`.
     pub fn list_provider_jobs(&self) -> Vec<Value> {
+        self.jobs_of(None)
+    }
+
+    /// `listProviderJobs(names)`: only the jobs of the plugins in `names`.
+    pub fn list_provider_jobs_of(&self, names: &[&str]) -> Vec<Value> {
+        self.jobs_of(Some(names))
+    }
+
+    fn jobs_of(&self, names: Option<&[&str]>) -> Vec<Value> {
         let plugins = self.plugins.lock().expect("mirror plugins").clone();
         plugins
             .iter()
+            .filter(|(name, _)| names.is_none_or(|names| names.contains(&name.as_str())))
             .filter_map(|(_, plugin)| plugin.provider())
             .flat_map(|provider| provider.list_jobs())
             .collect()
@@ -2345,4 +2507,58 @@ pub fn system_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LocalMirrorFiles, MirrorFiles};
+
+    /// A corrupt `mirror-watch.json` is quarantined and a later save refuses, instead of reading
+    /// an empty ledger and overwriting the failed file.
+    #[test]
+    fn a_corrupt_watch_state_is_quarantined_and_save_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirror-watch.json");
+        std::fs::write(&path, b"{ not json ").expect("write corrupt");
+        let key = path.to_str().expect("utf8 path");
+
+        assert_eq!(LocalMirrorFiles.read_state(key), None);
+        assert!(!path.exists(), "corrupt state must be moved aside");
+        assert!(
+            LocalMirrorFiles.write_state(key, "{}").is_err(),
+            "save must refuse"
+        );
+        assert!(!path.exists(), "save must not recreate the live file");
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("backup");
+        assert_eq!(LocalMirrorFiles.read_state(key), None);
+        assert!(LocalMirrorFiles.write_state(key, "{}").is_err());
+        std::fs::write(&path, "{}").expect("restore");
+        assert_eq!(LocalMirrorFiles.read_state(key).as_deref(), Some("{}"));
+        LocalMirrorFiles
+            .write_state(key, "{\"a\":1}\n")
+            .expect("after repair");
+        assert_eq!(std::fs::read(&path).expect("saved"), b"{\"a\":1}\n");
+        assert_eq!(
+            std::fs::read(backup).expect("retained backup"),
+            b"{ not json "
+        );
+    }
+
+    /// A missing state writes and reads back the exact bytes given.
+    #[test]
+    fn watch_state_writes_and_reads_back_exactly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirror-watch.json");
+        let key = path.to_str().expect("utf8 path");
+
+        LocalMirrorFiles
+            .write_state(key, "{\"a\":1}\n")
+            .expect("first write");
+        assert_eq!(
+            LocalMirrorFiles.read_state(key).as_deref(),
+            Some("{\"a\":1}\n")
+        );
+    }
 }

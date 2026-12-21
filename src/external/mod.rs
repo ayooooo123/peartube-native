@@ -40,6 +40,7 @@ use crate::node::api::{Entry, OpenUri, SearchOptions};
 use crate::node::meta::MetaStore;
 use crate::node::meta_helpers::{
     CacheLocalMetaInput, CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource,
+    MetaSearchHit,
 };
 use crate::protocol::{hex_encode, js_trim};
 use crate::settings::CINEMETA_URL;
@@ -231,6 +232,14 @@ pub trait ExternalMeta: Send + Sync {
     fn p2p_only(&self) -> bool;
     fn get_card<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaCardWithSource>>;
     fn get_detail<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>>;
+    /// `meta.search`: hits of one kind from the search snapshots of all active metadata
+    /// sources, best match first.
+    fn search<'a>(
+        &'a self,
+        query: &'a str,
+        kind: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Vec<MetaSearchHit>>;
     /// `cacheLocal`: keeps metadata that this device made from a clearnet source in the node's
     /// own caches, so peers can get it over P2P.
     fn cache_local(
@@ -250,6 +259,15 @@ impl ExternalMeta for MetaStore {
 
     fn get_detail<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>> {
         Box::pin(Self::get_detail(self, id))
+    }
+
+    fn search<'a>(
+        &'a self,
+        query: &'a str,
+        kind: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Vec<MetaSearchHit>> {
+        Box::pin(Self::search(self, query, Some(kind), limit))
     }
 
     fn cache_local(
@@ -2771,6 +2789,7 @@ mod tests {
 
     fn mk_entry(id: &str, stream_url: &str) -> Entry {
         Entry {
+            availability: None,
             key: "k1".to_owned(),
             id: id.to_owned(),
             title: "The Matrix".to_owned(),
@@ -2779,6 +2798,8 @@ mod tests {
             local: true,
             pinned: None,
             cached_bytes: 1000,
+            copy_bytes: 0,
+            listed_bytes: None,
             private_entry: false,
             epoch: 0,
             locked: false,

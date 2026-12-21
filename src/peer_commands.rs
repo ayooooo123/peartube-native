@@ -43,11 +43,20 @@ fn serialize_val<T: serde::Serialize>(v: T) -> Result<Value, String> {
 pub(crate) type HttpBridgeFn =
     Arc<dyn Fn(bool, bool) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
+/// Relay paths the app opens over the HTTP bridge: streams and caption tracks.
+fn is_bridge_path(s: &str) -> bool {
+    [
+        "/v1/external/stream/",
+        "/v1/discover/stream/",
+        "/v1/discover/sub/",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
+}
+
 fn has_proxy_stream_path(value: &Value) -> bool {
     match value {
-        Value::String(s) => {
-            s.starts_with("/v1/external/stream/") || s.starts_with("/v1/discover/stream/")
-        }
+        Value::String(s) => is_bridge_path(s),
         Value::Array(items) => items.iter().any(has_proxy_stream_path),
         Value::Object(map) => map.values().any(has_proxy_stream_path),
         _ => false,
@@ -58,7 +67,7 @@ fn qualify_proxy_stream_urls(value: &mut Value, base: &str) {
     let base = base.trim_end_matches('/');
     match value {
         Value::String(s) => {
-            if s.starts_with("/v1/external/stream/") || s.starts_with("/v1/discover/stream/") {
+            if is_bridge_path(s) {
                 *s = format!("{base}{s}");
             }
         }
@@ -402,7 +411,9 @@ impl PeerCommands {
                     .discover
                     .as_ref()
                     .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
-                let res = disc.unfollow_creator(str_field(&params, "id"));
+                let res = disc
+                    .unfollow_creator(str_field(&params, "id"))
+                    .map_err(|e| e.message().to_owned())?;
                 api.notify_update();
                 Ok(res)
             }
@@ -446,10 +457,15 @@ impl PeerCommands {
                     .discover
                     .as_ref()
                     .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
-                let mut res = disc
+                let watched = disc
                     .watch(params)
                     .await
                     .map_err(|e| e.message().to_owned())?;
+                let mut res = if api.clearnet_meta_blocked() {
+                    crate::discover_video::without_subtitles(watched)
+                } else {
+                    watched
+                };
                 if has_proxy_stream_path(&res)
                     && let Some(base) = self.ensure_http_bridge(false, false).await?
                 {

@@ -30,7 +30,7 @@ use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -283,7 +283,7 @@ pub trait CastBridge: Send + Sync {
 pub trait DiscoverBridge: Send + Sync {
     fn list_creators(&self) -> Value;
     fn follow_creator<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>>;
-    fn unfollow_creator(&self, id: &str) -> Value;
+    fn unfollow_creator(&self, id: &str) -> Result<Value, HttpError>;
     fn feed<'a>(
         &'a self,
         source: String,
@@ -677,6 +677,34 @@ impl<N: Node> Api<N> {
         )
     }
 
+    /// `acquirer.list()` (or the fallback list) plus the providers' jobs: `GET /v1/jobs`.
+    fn jobs(&self) -> Value {
+        let mut jobs = match &self.options.acquirer {
+            Some(acquirer) => acquirer.list(),
+            None => self
+                .options
+                .fallback_jobs
+                .as_ref()
+                .map(|jobs| jobs())
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        };
+        if let (Some(mirror), Value::Array(jobs)) = (&self.options.mirror, &mut jobs) {
+            jobs.extend(mirror.provider_jobs());
+        }
+        jobs
+    }
+
+    /// `diagnosticsReport(state, extra)` over this API's node, acquirer and providers: the
+    /// `GET /v1/diagnostics` reply, and the worker's `diagnostics` reply while the API runs.
+    pub async fn diagnostics_report(&self, extra: Value) -> Value {
+        let channel = match self.node() {
+            Some(node) => Some(crate::diagnostics::channel(&node.status().await)),
+            None => None,
+        };
+        let jobs = self.jobs();
+        crate::diagnostics::report(channel, jobs.as_array().map_or(&[], Vec::as_slice), extra)
+    }
+
     pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {
         &self.segments_coordinator
     }
@@ -714,7 +742,11 @@ impl<N: Node> Api<N> {
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let suspended_loop = Arc::clone(&suspended_flag);
         let (control, mut control_rx) = mpsc::unbounded_channel::<ServerControl>();
+        // Dropped with the accept loop, which ends only at the server's close: the one end of
+        // the requests in flight (see `answer`).
+        let (open, open_rx) = watch::channel(());
         let accept = tokio::spawn(async move {
+            let _open = open;
             let mut listener = Some(listener);
             let mut suspended = false;
             let mut connections = JoinSet::new();
@@ -764,13 +796,11 @@ impl<N: Node> Api<N> {
                         let _ = stream.set_nodelay(true);
                         let api = Arc::clone(&api);
                         let handshake = Arc::clone(&handshake);
+                        let open = open_rx.clone();
                         connections.spawn(async move {
                             let Some(stream) = handshake(stream).await else { return };
                             let service = service_fn(move |req| {
-                                let api = Arc::clone(&api);
-                                async move {
-                                    Ok::<_, Infallible>(api.handle(req, remote).await)
-                                }
+                                answer(Arc::clone(&api), req, remote, open.clone())
                             });
                             let http = hyper::server::conn::http1::Builder::new();
                             let _ = http.serve_connection(TokioIo::new(stream), service).await;
@@ -790,7 +820,97 @@ impl<N: Node> Api<N> {
             accept,
         })
     }
+}
 
+/// Whether a request's handler has started the change it was asked for. Before that point a
+/// client that goes away, or a suspend that cuts its connection, ends the handler. From that point
+/// the handler runs to its end, as a running JS handler does, so an unfollow that removed its
+/// record still closes and purges the channel. `handle` starts every write once its body is read,
+/// except the few in [`starts_itself`].
+#[derive(Default)]
+struct Start(std::sync::atomic::AtomicU8);
+
+impl Start {
+    const WAITING: u8 = 0;
+    const STARTED: u8 = 1;
+    const LEFT: u8 = 2;
+
+    /// Marks the start. `Err` when the client already left: the handler is being ended and must
+    /// not begin.
+    fn begin(&self) -> Result<(), HttpError> {
+        match self.0.compare_exchange(
+            Self::WAITING,
+            Self::STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(Self::STARTED) => Ok(()),
+            Err(_) => Err(HttpError::new(503, "The client went away")),
+        }
+    }
+
+    /// The client went away: true when the handler had not started and may be ended.
+    fn leave(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::WAITING,
+                Self::LEFT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// Dropped with the wait for an answer: ends the handler if it has not started.
+struct EndUnstarted {
+    start: Arc<Start>,
+    handler: tokio::task::AbortHandle,
+}
+
+impl Drop for EndUnstarted {
+    fn drop(&mut self) {
+        if self.start.leave() {
+            self.handler.abort();
+        }
+    }
+}
+
+/// One request, answered by a task of its own, so that a handler past its [`Start`] outlives its
+/// connection. Only the server's close ([`ApiServer::close`], which drops `open`'s sender) ends
+/// a started handler.
+fn answer<N: Node>(
+    api: Arc<Api<N>>,
+    req: Request<Incoming>,
+    remote: SocketAddr,
+    mut open: watch::Receiver<()>,
+) -> impl Future<Output = Result<Response<Body>, Infallible>> + Send + 'static {
+    let start = Arc::new(Start::default());
+    let handler = tokio::spawn({
+        let start = Arc::clone(&start);
+        async move {
+            tokio::select! {
+                biased;
+                // Nothing is ever sent: this ends when the sender drops.
+                _ = open.changed() => error_response(StatusCode::SERVICE_UNAVAILABLE),
+                response = api.handle(req, remote, &start) => response,
+            }
+        }
+    });
+    let ending = EndUnstarted {
+        start,
+        handler: handler.abort_handle(),
+    };
+    async move {
+        let response = handler
+            .await
+            .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR));
+        drop(ending);
+        Ok(response)
+    }
+}
+
+impl<N: Node> Api<N> {
     fn token(&self) -> Option<&str> {
         self.options
             .api_token
@@ -798,9 +918,13 @@ impl<N: Node> Api<N> {
             .filter(|token| !token.is_empty())
     }
 
-    async fn handle(self: Arc<Self>, req: Request<Incoming>, remote: SocketAddr) -> Response<Body> {
-        let (parts, body) = req.into_parts();
-        let mut body = Some(body);
+    async fn handle(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        remote: SocketAddr,
+        start: &Start,
+    ) -> Response<Body> {
+        let (parts, incoming) = req.into_parts();
         let method = parts.method;
         let url = Url::parse(&format!("http://127.0.0.1{}", parts.uri))
             .unwrap_or_else(|_| Url::parse("http://127.0.0.1/").unwrap());
@@ -979,12 +1103,31 @@ impl<N: Node> Api<N> {
             );
             return response;
         }
+        // A write starts once its whole body is here: a client that leaves while it sends holds
+        // nothing up, and one that leaves later no longer stops the change.
+        let mut body = if is_write(&method) {
+            let read = read_all(incoming, MAX_READ).await;
+            if read.is_ok()
+                && !starts_itself(&method, &path)
+                && let Err(error) = start.begin()
+            {
+                return json_response(
+                    status(error.status()),
+                    &json!({"error": error.message}),
+                    true,
+                );
+            }
+            RequestBody::Read(read)
+        } else {
+            RequestBody::Unread(incoming)
+        };
         let mut request = RequestContext {
             method: &method,
             url: &url,
             headers: &parts.headers,
             remote,
             body: &mut body,
+            start,
         };
         if method == Method::GET
             && let Some(token) = discover_thumb_path(&path)
@@ -1218,11 +1361,27 @@ impl<N: Node> Api<N> {
         if is_write(method) || is_owner_path(path) {
             self.require_owner(req)?;
         }
+        // Separate poll frames: the combined handler alone used over 1 MiB of
+        // worker stack in debug builds, even for unrelated external requests.
+        if let Some(reply) = self.account_routes(req, &node).await? {
+            return Ok(Some(reply));
+        }
+        self.media_routes(req, node).await
+    }
+
+    async fn account_routes(
+        &self,
+        req: &mut RequestContext<'_>,
+        node: &Option<Arc<N>>,
+    ) -> Result<Option<Value>, HttpError> {
+        let method = req.method;
+        let url = req.url;
+        let path = url.path();
         let host_header = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
         let settings_open =
             self.token().is_some() || (is_private(req.remote) && is_local_host(host_header));
         if *method == Method::GET && path == "/v1/status" {
-            let mut status = match &node {
+            let mut status = match node {
                 Some(node) => status_object(node.status().await),
                 None => object(self.options.fallback_status.clone().unwrap_or(Value::Null)),
             };
@@ -1237,6 +1396,9 @@ impl<N: Node> Api<N> {
             );
             status.insert("settingsOpen".to_owned(), Value::Bool(settings_open));
             return Ok(Some(Value::Object(status)));
+        }
+        if *method == Method::GET && path == "/v1/diagnostics" {
+            return Ok(Some(self.diagnostics_report(json!({})).await));
         }
         if (path == "/v1/settings" || path == "/v1/restart")
             && let Some(settings) = self.settings.as_ref()
@@ -1305,11 +1467,14 @@ impl<N: Node> Api<N> {
                 let writer = text(&body, "writer");
                 let role = text_or(&body, "role", "writer");
                 let alias = text(&body, "alias");
-                let granted = value(
-                    node.grant_writer(&writer, &role, &alias)
-                        .await
-                        .map_err(node_error)?,
-                )?;
+                // In the order of the node's writer changes: a rename reads the role a grant
+                // changes and writes it back, so a grant beside it could be undone.
+                let mut turn = node.writer_turn();
+                turn.ready().await;
+                req.start.begin()?;
+                let granted = node.grant_writer(&writer, &role, &alias).await;
+                drop(turn);
+                let granted = value(granted.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(granted, identity)));
@@ -1318,11 +1483,13 @@ impl<N: Node> Api<N> {
                 && let Some(writer) = hex_tail(path, "/v1/identity/writers/", 64)
             {
                 let purge = query(url, "purge").as_deref() == Some("1");
-                let revoked = value(
-                    node.revoke_writer(&writer, purge)
-                        .await
-                        .map_err(node_error)?,
-                )?;
+                // In the order of the node's writer changes, as the app loop runs them.
+                let mut turn = node.writer_turn();
+                turn.ready().await;
+                req.start.begin()?;
+                let revoked = node.revoke_writer(&writer, purge).await;
+                drop(turn);
+                let revoked = value(revoked.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(revoked, identity)));
@@ -1336,11 +1503,12 @@ impl<N: Node> Api<N> {
                 } else {
                     text(&body, "alias")
                 };
-                let renamed = value(
-                    node.rename_writer(&writer, &name)
-                        .await
-                        .map_err(node_error)?,
-                )?;
+                let mut turn = node.writer_turn();
+                turn.ready().await;
+                req.start.begin()?;
+                let renamed = node.rename_writer(&writer, &name).await;
+                drop(turn);
+                let renamed = value(renamed.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(renamed, identity)));
@@ -1579,6 +1747,17 @@ impl<N: Node> Api<N> {
                 })));
             }
         }
+        Ok(None)
+    }
+
+    async fn media_routes(
+        &self,
+        req: &mut RequestContext<'_>,
+        node: Option<Arc<N>>,
+    ) -> Result<Option<Value>, HttpError> {
+        let method = req.method;
+        let url = req.url;
+        let path = url.path();
         if path.starts_with("/v1/discover") {
             let discover = self
                 .options
@@ -1598,7 +1777,7 @@ impl<N: Node> Api<N> {
                 && let Some(id) = path.strip_prefix("/v1/discover/creators/")
                 && !id.is_empty()
             {
-                let res = discover.unfollow_creator(id);
+                let res = discover.unfollow_creator(id)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
             }
@@ -1625,7 +1804,12 @@ impl<N: Node> Api<N> {
                 {
                     return Ok(Some(json!({ "storyboard": null })));
                 }
-                return discover.watch(body).await.map(Some);
+                let reply = discover.watch(body).await?;
+                return Ok(Some(if self.clearnet_meta_blocked() {
+                    crate::discover_video::without_subtitles(reply)
+                } else {
+                    reply
+                }));
             }
             if *method == Method::POST && path == "/v1/discover/audio" {
                 if self.clearnet_meta_blocked() {
@@ -2010,19 +2194,7 @@ impl<N: Node> Api<N> {
             return acquirer.add(request).await.map(Some);
         }
         if *method == Method::GET && path == "/v1/jobs" {
-            let mut jobs = match &self.options.acquirer {
-                Some(acquirer) => acquirer.list(),
-                None => self
-                    .options
-                    .fallback_jobs
-                    .as_ref()
-                    .map(|jobs| jobs())
-                    .unwrap_or_else(|| Value::Array(Vec::new())),
-            };
-            if let (Some(mirror), Value::Array(jobs)) = (&self.options.mirror, &mut jobs) {
-                jobs.extend(mirror.provider_jobs());
-            }
-            return Ok(Some(json!({ "jobs": jobs })));
+            return Ok(Some(json!({ "jobs": self.jobs() })));
         }
         if let Some(id) = job_id(path)
             && matches!(*method, Method::GET | Method::DELETE)
@@ -2317,149 +2489,33 @@ impl<N: Node> Api<N> {
         Ok(None)
     }
 
-    /// `removeEntries`: one entry by `key`, every track of an album by `seriesKey`, or a list of
-    /// `ids` or of whole announce `keys`, in one request. Each file matched loses every announce
-    /// this relay's channel holds for it; the node then reclaims the file's blocks unless another
-    /// announce still points at them. A file this relay mirrored into its import folder or staging
-    /// is deleted, with its ledger row, so no later scan imports it again (`file: "deleted"`); one
-    /// the owner put in the import folder stays (`file: "kept"`). An entry from another channel is
-    /// that channel's to remove: it is listed in `notRemoved`, never touched.
-    async fn remove_entries(&self, node: &N, body: &Value) -> Result<Value, HttpError> {
-        let clean = |value: Option<&Value>| {
-            js_trim(value.and_then(Value::as_str).unwrap_or_default()).to_owned()
-        };
-        let list = |value: Option<&Value>| -> Vec<String> {
-            let items = value.and_then(Value::as_array).map(Vec::as_slice);
-            items
-                .unwrap_or_default()
-                .iter()
-                .map(|item| clean(Some(item)))
-                .filter(|item| !item.is_empty())
-                .take(2000)
-                .collect()
-        };
-        let key = clean(body.get("key"));
-        let series_key = clean(body.get("seriesKey")).to_lowercase();
-        let (ids, keys) = (list(body.get("ids")), list(body.get("keys")));
-        if key.is_empty() && series_key.is_empty() && ids.is_empty() && keys.is_empty() {
-            return Err(HttpError::new(
-                400,
-                "key, seriesKey, ids or keys is required",
-            ));
-        }
-        let own = node.status().await.channel;
-        let rows = node
-            .search(None, SearchOptions::default())
-            .await
-            .map_err(node_error)?;
-        let picked: Vec<&Entry> = rows
-            .iter()
-            .filter(|row| {
-                row.key == key
-                    || (!series_key.is_empty() && row.series_key == series_key)
-                    || ids.contains(&row.id)
-                    || keys.contains(&row.key)
-            })
-            .collect();
-        // A key the listing does not show (a duplicate announce, or one written before it) is
-        // still removed as asked.
-        if !key.is_empty() && picked.is_empty() {
-            node.remove(&key).await.map_err(node_error)?;
-            broadcast(&self.sse, "update");
-            return Ok(json!({ "removed": [{ "key": key }], "notRemoved": [], "filesDeleted": 0 }));
-        }
-        let reason = |error: N::Error| {
-            Some(error.to_string())
-                .filter(|message| !message.is_empty())
-                .unwrap_or_else(|| "Remove failed".to_owned())
-        };
-        let mut not_removed: Vec<Value> = picked
-            .iter()
-            .filter(|row| row.source != own)
-            .map(|row| json!({ "key": row.key, "id": row.id, "reason": "Published by another channel" }))
-            .collect();
-        // One row for every announce removed, so the count the caller reports is the count done.
-        // The reference tries again while a file it picked is still listed; each file is settled
-        // by its first try, removed or not, so one pass over the picked rows is all of it.
-        let mut removed: Vec<Map<String, Value>> = Vec::new();
-        let mut gone: Vec<(String, String)> = Vec::new();
-        for row in picked.iter().filter(|row| row.source == own) {
-            match node.remove(&row.key).await {
-                Ok(()) => {
-                    let named = row.music.as_ref().and_then(|music| music.title.as_ref());
-                    let title = named
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or(&row.title);
-                    removed.push(object(json!({
-                        "key": row.key, "id": row.id, "sha256": row.sha256, "title": title,
-                    })));
-                    gone.push((row.id.clone(), row.sha256.clone()));
-                }
-                Err(error) => not_removed.push(json!({
-                    "key": row.key, "id": row.id, "reason": reason(error),
-                })),
-            }
-        }
-        // A key the listing collapses away (a sibling announce for the same file, which the
-        // catalog shows as one record) is still removed when the caller names it.
-        for unseen in keys
-            .iter()
-            .filter(|key| !picked.iter().any(|row| row.key == **key))
-        {
-            match node.remove(unseen).await {
-                Ok(()) => {
-                    removed.push(object(json!({
-                        "key": unseen, "id": null, "sha256": null, "title": null,
-                    })));
-                    // Its file is unknown: the app asks about `null/null`, which names none.
-                    gone.push(("null".to_owned(), "null".to_owned()));
-                }
-                Err(error) => not_removed.push(json!({
-                    "key": unseen, "id": null, "reason": reason(error),
-                })),
-            }
-        }
-        let fate = match &self.options.mirror {
-            Some(mirror) => mirror.forget_imported(gone.clone()).await,
-            None => Vec::new(),
-        };
-        let mut files_deleted = 0;
-        for (row, (id, sha256)) in removed.iter_mut().zip(&gone) {
-            let file_key = format!("{id}/{sha256}");
-            let file = fate
-                .iter()
-                .find(|(key, _)| *key == file_key)
-                .map(|(_, file)| *file);
-            files_deleted += usize::from(file == Some("deleted"));
-            row.insert("file".to_owned(), json!(file));
-        }
+    /// `POST /v1/entries/remove` and the worker's `remove`: the module's `remove_entries` with
+    /// this API's mirror. A removal tells the event stream.
+    pub async fn remove_entries(&self, node: &N, body: &Value) -> Result<Value, HttpError> {
+        // Boxed: the removal future holds the node's search and remove futures; inline it would
+        // grow the route future of every request past a worker thread's stack.
+        let res = Box::pin(remove_entries(node, self.options.mirror.as_deref(), body)).await?;
         broadcast(&self.sse, "update");
-        Ok(json!({ "removed": removed, "notRemoved": not_removed, "filesDeleted": files_deleted }))
+        Ok(res)
     }
 
     /// The bytes of one request body, as the app parses it.
-    async fn read_body(&self, body: &mut Option<Incoming>) -> Result<Value, HttpError> {
+    async fn read_body(&self, body: &mut RequestBody) -> Result<Value, HttpError> {
         self.read_body_limited(body, MAX_BODY).await
     }
 
+    /// A second read of the same body finds it empty.
     async fn read_body_limited(
         &self,
-        body: &mut Option<Incoming>,
+        body: &mut RequestBody,
         max_bytes: usize,
     ) -> Result<Value, HttpError> {
-        let Some(mut incoming) = body.take() else {
-            return Ok(Value::Object(Map::new()));
+        let data = match std::mem::replace(body, RequestBody::Read(Ok(Bytes::new()))) {
+            RequestBody::Unread(incoming) => read_all(incoming, max_bytes).await?,
+            RequestBody::Read(read) => read?,
         };
-        let mut data = Vec::new();
-        while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|error| HttpError::new(400, error.to_string()))?;
-            let Some(chunk) = frame.data_ref() else {
-                continue;
-            };
-            if data.len() + chunk.len() > max_bytes {
-                return Err(HttpError::new(413, "Body too large"));
-            }
-            data.extend_from_slice(chunk);
+        if data.len() > max_bytes {
+            return Err(HttpError::new(413, "Body too large"));
         }
         if data.is_empty() {
             return Ok(Value::Object(Map::new()));
@@ -3131,6 +3187,13 @@ impl<N: Node> Api<N> {
             cors(response.headers_mut());
             return response;
         };
+        // Checked per request, so a privacy mode turned on after the watch reply still holds.
+        if self.clearnet_meta_blocked() {
+            let mut response = Response::new(empty_body());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            cors(response.headers_mut());
+            return response;
+        }
         let proxied = discover.subtitle(method, token).await;
         let mut response = Response::new(proxied.body.into_http_body());
         *response.status_mut() = status(proxied.status);
@@ -3343,6 +3406,130 @@ impl<N: Node> Api<N> {
     }
 }
 
+/// `removeEntries`: one entry by `key`, every track of an album by `seriesKey`, or a list of
+/// `ids` or of whole announce `keys`, in one request. Each file matched loses every announce this
+/// node's channel holds for it; the node then reclaims the file's blocks unless another announce
+/// still points at them. A file the `mirror` placed in its import folder or staging is deleted,
+/// with its ledger row, so no later scan imports it again (`file: "deleted"`); one the owner put
+/// in the import folder stays (`file: "kept"`). An entry from another channel is that channel's to
+/// remove: it is listed in `notRemoved`, never touched. With no mirror no file is touched.
+pub async fn remove_entries<N: Node>(
+    node: &N,
+    mirror: Option<&dyn Mirror>,
+    body: &Value,
+) -> Result<Value, HttpError> {
+    let clean = |value: Option<&Value>| {
+        js_trim(value.and_then(Value::as_str).unwrap_or_default()).to_owned()
+    };
+    let list = |value: Option<&Value>| -> Vec<String> {
+        let items = value.and_then(Value::as_array).map(Vec::as_slice);
+        items
+            .unwrap_or_default()
+            .iter()
+            .map(|item| clean(Some(item)))
+            .filter(|item| !item.is_empty())
+            .take(2000)
+            .collect()
+    };
+    let key = clean(body.get("key"));
+    let series_key = clean(body.get("seriesKey")).to_lowercase();
+    let (ids, keys) = (list(body.get("ids")), list(body.get("keys")));
+    if key.is_empty() && series_key.is_empty() && ids.is_empty() && keys.is_empty() {
+        return Err(HttpError::new(
+            400,
+            "key, seriesKey, ids or keys is required",
+        ));
+    }
+    let own = node.status().await.channel;
+    let rows = node
+        .search(None, SearchOptions::default())
+        .await
+        .map_err(node_error)?;
+    let picked: Vec<&Entry> = rows
+        .iter()
+        .filter(|row| {
+            row.key == key
+                || (!series_key.is_empty() && row.series_key == series_key)
+                || ids.contains(&row.id)
+                || keys.contains(&row.key)
+        })
+        .collect();
+    // A key the listing does not show (a duplicate announce, or one written before it) is
+    // still removed as asked.
+    if !key.is_empty() && picked.is_empty() {
+        node.remove(&key).await.map_err(node_error)?;
+        return Ok(json!({ "removed": [{ "key": key }], "notRemoved": [], "filesDeleted": 0 }));
+    }
+    let reason = |error: N::Error| {
+        Some(error.to_string())
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| "Remove failed".to_owned())
+    };
+    let mut not_removed: Vec<Value> = picked
+        .iter()
+        .filter(|row| row.source != own)
+        .map(
+            |row| json!({ "key": row.key, "id": row.id, "reason": "Published by another channel" }),
+        )
+        .collect();
+    // One row for every announce removed, so the count the caller reports is the count done.
+    // The reference tries again while a file it picked is still listed; each file is settled
+    // by its first try, removed or not, so one pass over the picked rows is all of it.
+    let mut removed: Vec<Map<String, Value>> = Vec::new();
+    let mut gone: Vec<(String, String)> = Vec::new();
+    for row in picked.iter().filter(|row| row.source == own) {
+        match node.remove(&row.key).await {
+            Ok(()) => {
+                let named = row.music.as_ref().and_then(|music| music.title.as_ref());
+                let title = named
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(&row.title);
+                removed.push(object(json!({
+                    "key": row.key, "id": row.id, "sha256": row.sha256, "title": title,
+                })));
+                gone.push((row.id.clone(), row.sha256.clone()));
+            }
+            Err(error) => not_removed.push(json!({
+                "key": row.key, "id": row.id, "reason": reason(error),
+            })),
+        }
+    }
+    // A key the listing collapses away (a sibling announce for the same file, which the
+    // catalog shows as one record) is still removed when the caller names it.
+    for unseen in keys
+        .iter()
+        .filter(|key| !picked.iter().any(|row| row.key == **key))
+    {
+        match node.remove(unseen).await {
+            Ok(()) => {
+                removed.push(object(json!({
+                    "key": unseen, "id": null, "sha256": null, "title": null,
+                })));
+                // Its file is unknown: the app asks about `null/null`, which names none.
+                gone.push(("null".to_owned(), "null".to_owned()));
+            }
+            Err(error) => not_removed.push(json!({
+                "key": unseen, "id": null, "reason": reason(error),
+            })),
+        }
+    }
+    let fate = match mirror {
+        Some(mirror) => mirror.forget_imported(gone.clone()).await,
+        None => Vec::new(),
+    };
+    let mut files_deleted = 0;
+    for (row, (id, sha256)) in removed.iter_mut().zip(&gone) {
+        let file_key = format!("{id}/{sha256}");
+        let file = fate
+            .iter()
+            .find(|(key, _)| *key == file_key)
+            .map(|(_, file)| *file);
+        files_deleted += usize::from(file == Some("deleted"));
+        row.insert("file".to_owned(), json!(file));
+    }
+    Ok(json!({ "removed": removed, "notRemoved": not_removed, "filesDeleted": files_deleted }))
+}
+
 fn external_stream_token(path: &str) -> Option<&str> {
     let tok = path.strip_prefix("/v1/external/stream/")?;
     (tok.len() == 48 && tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(tok)
@@ -3364,7 +3551,38 @@ struct RequestContext<'a> {
     url: &'a Url,
     headers: &'a HeaderMap,
     remote: SocketAddr,
-    body: &'a mut Option<Incoming>,
+    body: &'a mut RequestBody,
+    start: &'a Start,
+}
+
+/// A request's body: a write's is read before its route runs (see [`Start`]), a read's when its
+/// route asks for it.
+enum RequestBody {
+    Unread(Incoming),
+    Read(Result<Bytes, HttpError>),
+}
+
+/// The largest body any route reads: `read_body_limited` answers 413 above the route's own limit.
+const MAX_READ: usize = if MAX_BODY > crate::meta_http::MAX_META_CACHE_BODY {
+    MAX_BODY
+} else {
+    crate::meta_http::MAX_META_CACHE_BODY
+};
+
+/// The bytes of one request body; 413 once they pass `max_bytes`.
+async fn read_all(mut incoming: Incoming, max_bytes: usize) -> Result<Bytes, HttpError> {
+    let mut data = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|error| HttpError::new(400, error.to_string()))?;
+        let Some(chunk) = frame.data_ref() else {
+            continue;
+        };
+        if data.len() + chunk.len() > max_bytes {
+            return Err(HttpError::new(413, "Body too large"));
+        }
+        data.extend_from_slice(chunk);
+    }
+    Ok(data.into())
 }
 
 fn search_frame(event: &str, data: &impl serde::Serialize) -> Bytes {
@@ -3444,6 +3662,7 @@ fn cors(headers: &mut HeaderMap) {
 
 fn is_owner_path(path: &str) -> bool {
     path == "/v1/settings"
+        || path == "/v1/diagnostics"
         || path == "/v1/restart"
         || path.starts_with("/v1/identity")
         || path.starts_with("/v1/vault")
@@ -3455,6 +3674,24 @@ fn is_owner_path(path: &str) -> bool {
         || (path.starts_with("/v1/external") && !path.starts_with("/v1/external/stream/"))
         || path == "/v1/meta/sources"
         || path.starts_with("/v1/meta/sources/")
+}
+
+/// The writes that `handle` does not start once their body is read. The reasons are in
+/// `docs/port-notes-01269456c.md`, "HTTP handlers across a suspend or a dropped client".
+fn starts_itself(method: &Method, path: &str) -> bool {
+    // The node change runs in `finish_node_change`. The wait for the settings lock before it, and
+    // the answer after it, go with the client.
+    let node_change = (*method == Method::PUT && path == "/v1/settings")
+        || (*method == Method::POST && path == "/v1/restart");
+    // The claim waits for the owner record and gives up the identity lock when its client leaves.
+    // The relay's reopen after it runs in `finish_node_change`.
+    let claim = *method == Method::POST && path == "/v1/identity/recover";
+    // A writer change starts itself once its turn in the writer order comes: one still queued is
+    // dropped, as before.
+    let writer_change = (*method == Method::POST && path == "/v1/identity/writers")
+        || (matches!(*method, Method::DELETE | Method::PATCH | Method::PUT)
+            && path.starts_with("/v1/identity/writers/"));
+    node_change || claim || writer_change
 }
 
 fn is_write(method: &Method) -> bool {
@@ -4172,6 +4409,49 @@ mod discover_route_tests {
         assert!(is_owner_path("/v1/discover/feed"));
         assert!(is_owner_path("/v1/discover/browse"));
         assert!(is_owner_path("/v1/discover/thumb/0123456789abcdef0123"));
+    }
+
+    /// app #900: `GET /v1/diagnostics` is an owner path, so a token-guarded relay refuses it
+    /// without the token and gives the owner the report.
+    #[tokio::test]
+    async fn diagnostics_route_answers_the_owner_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn get(addr: SocketAddr, auth: Option<&str>) -> String {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let auth = auth.map_or_else(String::new, |auth| format!("Authorization: {auth}\r\n"));
+            let request = format!(
+                "GET /v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.expect("write");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.expect("read");
+            reply
+        }
+
+        let token = "t".repeat(32);
+        let api = Arc::new(Api::<crate::node::core::CoreNode>::new(Options {
+            api_token: Some(token.clone()),
+            ..Options::default()
+        }));
+        let server = api
+            .serve(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind api server");
+
+        let denied = get(server.addr(), None).await;
+        assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+
+        let reply = get(server.addr(), Some(&format!("Bearer {token}"))).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let body =
+            &reply[reply.find('{').expect("json body")..=reply.rfind('}').expect("json end")];
+        let report: Value = serde_json::from_str(body).expect("report json");
+        assert_eq!(report["format"], 1);
+        assert_eq!(report["engine"]["runtime"]["name"], "rust");
+        assert_eq!(report["channel"], Value::Null);
+        assert_eq!(report["jobs"], json!([]));
+        assert!(!reply.contains(&token));
     }
 
     #[tokio::test]

@@ -170,7 +170,11 @@ fn open(
         guest: false,
         channel,
     })
-    .map_err(|error| error.message().to_owned());
+    .map_err(|error| {
+        error
+            .code()
+            .map_or_else(|| error.message().to_owned(), str::to_owned)
+    });
     (opened, state)
 }
 
@@ -185,17 +189,25 @@ fn run_step(
             block_on(identity.identity(step["revealMnemonic"].as_bool().unwrap_or(false)))
                 .map_err(|error| error.message().to_owned())
         }
-        "claim" => block_on(identity.claim_with_mnemonic(
-            step["phrase"].as_str().expect("phrase"),
-            step["alias"].as_str().unwrap_or_default(),
-        ))
+        "claim" => identity
+            .claim_with_mnemonic(
+                step["phrase"].as_str().expect("phrase"),
+                step["alias"].as_str().unwrap_or_default(),
+            )
+            .and_then(|claim| block_on(claim.append()))
+            .map_err(|error| error.message().to_owned()),
+        "claimSeed" => identity
+            .claim_with_seed(
+                step["seed"].as_str().expect("seed"),
+                step["alias"].as_str().unwrap_or_default(),
+            )
+            .and_then(|claim| block_on(claim.append()))
+            .map_err(|error| error.message().to_owned()),
+        "rotate" => block_on(async {
+            let epoch = identity.rotate_epoch().await?.append().await?;
+            identity.rotated_epoch(epoch)
+        })
         .map_err(|error| error.message().to_owned()),
-        "claimSeed" => block_on(identity.claim_with_seed(
-            step["seed"].as_str().expect("seed"),
-            step["alias"].as_str().unwrap_or_default(),
-        ))
-        .map_err(|error| error.message().to_owned()),
-        "rotate" => block_on(identity.rotate_epoch()).map_err(|error| error.message().to_owned()),
         "addAccessKey" => block_on(identity.add_access_key(&step["request"]))
             .map_err(|error| error.message().to_owned()),
         "ensureVault" => {

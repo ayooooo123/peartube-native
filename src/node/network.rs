@@ -52,6 +52,16 @@ pub const MAX_CONTENT_BUCKETS: usize = 16;
 const EXPLICIT_LOOKUP_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
 /// How long a caller waits for one topic lookup before it goes on without the answer.
 const LOOKUP_WAIT: Duration = Duration::from_secs(5);
+/// Announcements made because a LAN peer looked a file up; they never churn the rotation.
+const LAN_SLOTS: usize = 8;
+/// At most one new LAN-wanted announcement per gap.
+const LAN_GAP_MS: u64 = 5_000;
+/// LAN tokens waiting for the gap, newest kept.
+const LAN_DEMAND_MAX: usize = 1024;
+/// A LAN token waits this long for a file this node holds.
+const LAN_DEMAND_TTL_MS: u64 = 5 * 60_000;
+/// Cached LAN tokens of blob keys before the cache starts over.
+const LAN_TOKENS_MAX: usize = 8192;
 
 /// One topic lookup: the peers that announce the topic, or `None` when the lookup failed. The
 /// DHT runs the query in its own task, and the future only waits for the answer, so a lookup
@@ -236,6 +246,14 @@ pub trait LanBinding: Send + Sync {
     ) -> Box<dyn Fn() + Send + Sync> {
         Box::new(|| {})
     }
+    /// Registers the `remote-tokens` callback: the topic tokens of every peer record, dialable or
+    /// not, including those seen before this call; returns its unregister closure.
+    fn on_remote_tokens(
+        &self,
+        _callback: crate::lan::discovery::TokenListener,
+    ) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| {})
+    }
 }
 
 /// One connection a LAN binding accepted.
@@ -255,6 +273,7 @@ struct LanState {
     binding: Arc<dyn LanBinding>,
     closer: Box<dyn Fn() + Send + Sync>,
     topic_closer: Box<dyn Fn() + Send + Sync>,
+    token_closer: Box<dyn Fn() + Send + Sync>,
 }
 
 /// A bee's wakeup that every connection must join.
@@ -279,6 +298,93 @@ pub trait ContentIndex: Send + Sync {
     fn complete_cached(&self) -> Vec<[u8; 32]>;
 }
 
+/// A LAN peer looks a file up that this node holds whole but does not announce (past
+/// `MAX_ANNOUNCED`, waiting for its turn in the rotation): it is announced now, so the peer finds
+/// this node on the LAN and the DHT. A LAN record does not say whether a token is a lookup or an
+/// announce, so other relays' announces match too: these announces take their own `LAN_SLOTS`,
+/// oldest out first, and at most one new file every `LAN_GAP_MS`. Tokens seen in the gap wait
+/// here, as mDNS may not repeat a record for a minute (`network-topics.js` `lanDemand`).
+#[derive(Default)]
+struct LanDemand {
+    /// LAN token → when a peer last advertised it, oldest first.
+    tokens: Vec<(String, u64)>,
+    /// Blob keys announced for a LAN peer, oldest first.
+    announced: Vec<[u8; 32]>,
+    last_announce: u64,
+    /// A drain is scheduled.
+    timer: bool,
+    token_of: HashMap<[u8; 32], String>,
+}
+
+impl LanDemand {
+    /// `onLanWants`: each token moves to the back, and the oldest go past the cap.
+    fn want(&mut self, tokens: &[String], now: u64) {
+        for token in tokens {
+            self.tokens.retain(|(kept, _)| kept != token);
+            self.tokens.push((token.clone(), now));
+        }
+        let excess = self.tokens.len().saturating_sub(LAN_DEMAND_MAX);
+        self.tokens.drain(..excess);
+    }
+
+    /// `scheduleLanDrain`: the wait before the next drain, unless one is scheduled or nothing waits.
+    fn arm(&mut self, now: u64) -> Option<u64> {
+        if self.timer || self.tokens.is_empty() {
+            return None;
+        }
+        self.timer = true;
+        Some((self.last_announce + LAN_GAP_MS).saturating_sub(now))
+    }
+
+    fn token(&mut self, key: &[u8; 32]) -> String {
+        if let Some(token) = self.token_of.get(key) {
+            return token.clone();
+        }
+        if self.token_of.len() >= LAN_TOKENS_MAX {
+            self.token_of.clear();
+        }
+        let token = crate::lan::mdns::topic_token(&hypercore::crypto::discovery_key(key));
+        self.token_of.insert(*key, token.clone());
+        token
+    }
+
+    /// One `drainLanDemand` step: the wanted file to announce (an owned one first, then a complete
+    /// cached copy from `cached`), and the LAN announcement it pushes out when the slots are full.
+    /// Nothing held: the tokens stay until a record brings new ones or the node starts.
+    fn next(
+        &mut self,
+        now: u64,
+        announced: &HashSet<[u8; 32]>,
+        owned: Vec<[u8; 32]>,
+        cached: impl FnOnce() -> Vec<[u8; 32]>,
+    ) -> Option<([u8; 32], Option<[u8; 32]>)> {
+        self.tokens
+            .retain(|(_, at)| now.saturating_sub(*at) <= LAN_DEMAND_TTL_MS);
+        let wanted: HashSet<String> = self.tokens.iter().map(|(t, _)| t.clone()).collect();
+        let pick = |keys: Vec<[u8; 32]>, demand: &mut Self| {
+            keys.into_iter()
+                .find(|key| !announced.contains(key) && wanted.contains(&demand.token(key)))
+        };
+        let key = match pick(owned, self) {
+            Some(key) => key,
+            None => pick(cached(), self)?,
+        };
+        let token = self.token(&key);
+        self.tokens.retain(|(kept, _)| *kept != token);
+        self.last_announce = now;
+        self.announced.retain(|held| announced.contains(held));
+        let evict = (self.announced.len() >= LAN_SLOTS).then(|| self.announced.remove(0));
+        Some((key, evict))
+    }
+
+    /// The announcement landed (a closing node announces nothing).
+    fn landed(&mut self, key: [u8; 32], announced: bool) {
+        if announced && !self.announced.contains(&key) {
+            self.announced.push(key);
+        }
+    }
+}
+
 /// One video topic this node holds, and whether it holds it as an announcement or a lookup.
 #[derive(Clone, Copy)]
 struct HeldTopic {
@@ -286,14 +392,107 @@ struct HeldTopic {
     topic: [u8; 32],
 }
 
+/// The latest lookup round of one held lookup (`lookupRound` in `src/node/network-topics.js`):
+/// the peers connected on its topic at any moment while it ran, and, once it settled, those
+/// peers as the verdict that holds while they all stay connected.
+struct LookupRound {
+    topic: [u8; 32],
+    round: u64,
+    settled: bool,
+    seen: HashSet<[u8; 32]>,
+    found: Vec<[u8; 32]>,
+}
+
+/// The latest round of each held lookup, by blob key. Each round clears the last verdict, and
+/// only the latest round may settle: an older round that finishes late says nothing about the
+/// peers now.
+#[derive(Default)]
+struct LookupRounds {
+    by_key: HashMap<[u8; 32], LookupRound>,
+    last: u64,
+}
+
+impl LookupRounds {
+    /// Starts a round for a held lookup with the peers connected on its topic now.
+    fn start(
+        &mut self,
+        key: [u8; 32],
+        topic: [u8; 32],
+        connected: impl IntoIterator<Item = [u8; 32]>,
+    ) -> u64 {
+        self.last += 1;
+        self.by_key.insert(
+            key,
+            LookupRound {
+                topic,
+                round: self.last,
+                settled: false,
+                seen: connected.into_iter().collect(),
+                found: Vec::new(),
+            },
+        );
+        self.last
+    }
+
+    /// The lookup is dropped: none of its rounds may settle.
+    fn end(&mut self, key: &[u8; 32]) {
+        self.by_key.remove(key);
+    }
+
+    fn topic(&self, key: &[u8; 32]) -> Option<[u8; 32]> {
+        self.by_key.get(key).map(|held| held.topic)
+    }
+
+    fn is_latest(&self, key: &[u8; 32], round: u64) -> bool {
+        self.by_key.get(key).is_some_and(|held| held.round == round)
+    }
+
+    /// A connection opened or closed with these topics: every round on one of them counts it.
+    fn note(&mut self, peer: [u8; 32], topics: &[[u8; 32]]) {
+        for held in self.by_key.values_mut() {
+            if topics.contains(&held.topic) {
+                held.seen.insert(peer);
+            }
+        }
+    }
+
+    /// The round finished and the swarm flushed; `connected` are the peers on its topic now.
+    fn settle(
+        &mut self,
+        key: &[u8; 32],
+        round: u64,
+        connected: impl IntoIterator<Item = [u8; 32]>,
+    ) {
+        let Some(held) = self.by_key.get_mut(key).filter(|held| held.round == round) else {
+            return;
+        };
+        held.seen.extend(connected);
+        held.found = held.seen.iter().copied().collect();
+        held.settled = true;
+    }
+
+    /// The settled round's peers and topic; `None` while the latest round runs.
+    fn verdict(&self, key: &[u8; 32]) -> Option<([u8; 32], Vec<[u8; 32]>)> {
+        self.by_key
+            .get(key)
+            .filter(|held| held.settled)
+            .map(|held| (held.topic, held.found.clone()))
+    }
+}
+
+/// A settled verdict stands while every peer its round found is still connected.
+fn verdict_stands(found: &[[u8; 32]], connected: &[[u8; 32]]) -> bool {
+    found.iter().all(|peer| connected.contains(peer))
+}
+
 /// A session's hold on one topic of the swarm that routes this node, from
 /// [`Network::join_session_topic`].
 pub enum TopicJoin {
-    /// The public swarm's join runs on a task of its own: the leave goes after it.
+    /// One of the topic's sessions that the network counts (`join_session_topic`).
     Public {
         swarm: Box<SwarmHandle>,
         topic: [u8; 32],
-        join: tokio::task::JoinHandle<()>,
+        network: Weak<Network>,
     },
     #[cfg(feature = "peeroxide-dht")]
     Private(crate::private_overlay::TopicSession),
@@ -315,11 +514,10 @@ impl TopicJoin {
     /// `sess.destroy()`: gives the topic up.
     pub fn leave(self) {
         match self {
-            Self::Public { swarm, topic, join } => {
-                tokio::spawn(async move {
-                    let _ = join.await;
-                    let _ = swarm.leave(topic).await;
-                });
+            Self::Public { topic, network, .. } => {
+                if let Some(network) = network.upgrade() {
+                    network.leave_session_topic(topic);
+                }
             }
             #[cfg(feature = "peeroxide-dht")]
             Self::Private(session) => session.destroy(),
@@ -370,6 +568,15 @@ struct BucketEntry {
     client: bool,
 }
 
+/// The swarm joins (`true`) and leaves (`false`) the topic worker ran, in its order.
+#[cfg(test)]
+static SWARM_TOPICS: Mutex<Vec<([u8; 32], bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_swarm_topic(topic: [u8; 32], join: bool) {
+    lock(&SWARM_TOPICS).push((topic, join));
+}
+
 /// One swarm operation for the ordered worker: a DHT topic, or a peer named by its key. The swarm
 /// actor handles its own command channel in send order, but two detached tasks would be polled in
 /// any order; this queue sends in the order `Network` committed the state change. So a release's
@@ -384,8 +591,25 @@ enum TopicCommand {
     Refresh {
         topic: [u8; 32],
     },
+    /// One lookup round for a held lookup: refresh its topic, flush, then settle it if it is
+    /// still the latest round.
+    Round {
+        key: [u8; 32],
+        topic: [u8; 32],
+        round: u64,
+    },
     Leave {
         topic: [u8; 32],
+    },
+    /// An overlay topic's join (`join_overlay_topic_with_topic`), then its late grants.
+    JoinOverlay {
+        topic: [u8; 32],
+    },
+    /// A session topic's join (`join_session_topic`), then `listen()` for a server.
+    JoinSession {
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
     },
     /// `swarm.joinPeer(key)`.
     JoinPeer {
@@ -582,7 +806,7 @@ impl PrivateOverlay {
     async fn destroy(&self) {}
     async fn suspend(&self) {}
     async fn resume(&self) {}
-    async fn leave_source(&self, _id: &str) {}
+    fn leave_source(&self, _id: &str) {}
     fn join_source(&self, _id: &str, _key: &[u8; 32]) {}
     fn join_peer(&self, _key: [u8; 32]) {}
 }
@@ -699,7 +923,7 @@ async fn start_private(
             ..WireBytes::default()
         };
         let mux = private_mux(stream, is_initiator, handshake_hash, peer, &bytes);
-        let handle = network.wire(
+        network.wire(
             mux,
             peer,
             false,
@@ -709,15 +933,6 @@ async fn start_private(
             Some(bytes),
             topics,
         );
-        network.private_peers.fetch_add(1, Ordering::AcqRel);
-        let watched = handle.mux().clone();
-        let weak = network.weak.clone();
-        tokio::spawn(async move {
-            watched.closed().await;
-            if let Some(network) = weak.upgrade() {
-                network.private_peers.fetch_sub(1, Ordering::AcqRel);
-            }
-        });
     });
     let topic_weak = network.weak.clone();
     let topic_hook: crate::private_overlay::swarm::PeerTopicHook = Arc::new(move |peer, topic| {
@@ -811,7 +1026,7 @@ impl ConnectionHandle {
     /// Closes the connection when `topic` is the only topic that found its peer, as the app's
     /// search and index cleanups do. The check and the `closed` flag change under the lock that
     /// `add_topic` takes, so a match that a lookup records at the same time either keeps the
-    /// connection or finds it closed. The close callback runs after the lock is released.
+    /// connection or finds it closed. The connection is destroyed after the lock is released.
     pub fn close_if_only_topic(&self, topic: &[u8; 32]) -> bool {
         {
             let topics = lock(&self.0.topics);
@@ -822,7 +1037,7 @@ impl ConnectionHandle {
                 return false;
             }
         }
-        (self.0.close)();
+        self.destroy();
         true
     }
     /// The peer's UDP address, when the transport knows it (the `/24` diversity check).
@@ -834,8 +1049,19 @@ impl ConnectionHandle {
     }
     pub fn close(&self) {
         if !self.0.closed.swap(true, Ordering::AcqRel) {
-            (self.0.close)();
+            self.destroy();
         }
+    }
+
+    /// `conn.destroy()`: ends every channel on the connection, and the replication sessions on
+    /// them, and destroys the stream so the peer and the swarm see it go, then runs the
+    /// transport's own close. A public swarm connection has no other close.
+    fn destroy(&self) {
+        self.0.mux.destroy();
+        if let Some(transport) = &self.0.transport {
+            transport.abort();
+        }
+        (self.0.close)();
     }
 
     #[doc(hidden)]
@@ -961,7 +1187,6 @@ pub struct Network {
     private: Mutex<Option<PrivateOverlay>>,
     private_rx: Arc<AtomicU64>,
     private_tx: Arc<AtomicU64>,
-    private_peers: Arc<AtomicU64>,
     connections: Mutex<Vec<ConnectionHandle>>,
     listeners: Mutex<Vec<(u64, Listener)>>,
     disconnects: Mutex<Vec<(u64, DisconnectListener)>>,
@@ -974,10 +1199,18 @@ pub struct Network {
     /// A relay's job: announce the complete copies this node caches, not only what it published.
     announce_cache: bool,
     overlay_topics: Mutex<HashMap<String, [u8; 32]>>,
+    /// The public swarm's sessions on each session topic (`join_session_topic`).
+    session_topics: Mutex<HashMap<[u8; 32], usize>>,
     /// Rate limit per overlay topic for on-demand playback refreshes (`5_000` ms).
     last_overlay_refresh: Mutex<HashMap<String, u64>>,
     /// Rate limit per content lookup topic for repeated playback attempts (`5_000` ms).
     last_lookup_refresh: Mutex<HashMap<[u8; 32], u64>>,
+    /// The latest round of each held lookup. A leaf lock: nothing else is taken while it is held.
+    rounds: Mutex<LookupRounds>,
+    /// The public swarm is suspended: a round that ends then proves nothing.
+    suspended: AtomicBool,
+    /// Files LAN peers look up, waiting to be announced. A leaf lock.
+    lan_demand: Mutex<LanDemand>,
     /// Explicit discovery topic per overlay id (e.g. `meta_discovery_topic` for `meta:*` scopes).
     overlay_disc_keys: Mutex<HashMap<String, [u8; 32]>>,
     /// Ephemeral watch-link source channels, oldest first (LRU capped at `MAX_EPHEMERAL_SOURCES`).
@@ -990,6 +1223,10 @@ pub struct Network {
     explicit_peers: Mutex<HashMap<[u8; 32], u64>>,
     /// The number of the next join that names a peer in `explicit_peers`.
     next_explicit_join: AtomicU64,
+    /// Who joined each peer by key (`join_peer`): the node API (`node`), cast (`cast`,
+    /// `cast:holder`), the relay seeder (`relay`) and each pairing dial (its LAN topic id). The
+    /// swarm leaves a peer only when its last owner leaves it, in both routing modes.
+    peer_owners: Mutex<HashMap<[u8; 32], HashSet<String>>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
     allowed: Mutex<Option<HashSet<String>>>,
@@ -1158,7 +1395,6 @@ impl Network {
             private: Mutex::new(None),
             private_rx: Arc::new(AtomicU64::new(0)),
             private_tx: Arc::new(AtomicU64::new(0)),
-            private_peers: Arc::new(AtomicU64::new(0)),
             connections: Mutex::new(Vec::new()),
             listeners: Mutex::new(Vec::new()),
             disconnects: Mutex::new(Vec::new()),
@@ -1169,13 +1405,18 @@ impl Network {
             content_index: Mutex::new(None),
             announce_cache,
             overlay_topics: Mutex::new(HashMap::new()),
+            session_topics: Mutex::new(HashMap::new()),
             last_overlay_refresh: Mutex::new(HashMap::new()),
             last_lookup_refresh: Mutex::new(HashMap::new()),
+            rounds: Mutex::default(),
+            suspended: AtomicBool::new(false),
+            lan_demand: Mutex::default(),
             overlay_disc_keys: Mutex::new(HashMap::new()),
             ephemeral_sources: Mutex::new(Vec::new()),
             content_buckets: Mutex::new(Vec::new()),
             explicit_peers: Mutex::new(HashMap::new()),
             next_explicit_join: AtomicU64::new(0),
+            peer_owners: Mutex::new(HashMap::new()),
             lan_topics: Mutex::new(HashMap::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
@@ -1211,6 +1452,7 @@ impl Network {
         // One worker drains content topic commands in the order their state changes committed.
         let worker_swarm = network.swarm.clone();
         let worker_closing = network.closing.clone();
+        let worker_network = network.weak.clone();
         tokio::spawn(async move {
             while let Some(command) = topic_worker.recv().await {
                 match command {
@@ -1222,6 +1464,8 @@ impl Network {
                         if worker_closing.load(Ordering::Acquire) {
                             continue;
                         }
+                        #[cfg(test)]
+                        record_swarm_topic(topic, true);
                         let mut opts = JoinOpts::default();
                         opts.server = server;
                         opts.client = client;
@@ -1238,8 +1482,78 @@ impl Network {
                             let _ = swarm.refresh(topic).await;
                         });
                     }
+                    TopicCommand::Round { key, topic, round } => {
+                        if worker_closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let swarm = worker_swarm.clone();
+                        let network = worker_network.clone();
+                        tokio::spawn(async move {
+                            if swarm.refresh(topic).await.is_err() {
+                                return;
+                            }
+                            let live = |network: &Weak<Network>| {
+                                network.upgrade().filter(|network| {
+                                    !network.suspended.load(Ordering::Acquire)
+                                        && network.round_is_latest(&key, round)
+                                })
+                            };
+                            if live(&network).is_none() {
+                                return;
+                            }
+                            // As in the app, a failed flush leaves the round unsettled.
+                            if let Err(err) = swarm.flush().await {
+                                eprintln!("lookup round: the swarm flush failed: {err}");
+                                return;
+                            }
+                            if let Some(network) = live(&network) {
+                                network.settle_round(&key, round);
+                            }
+                        });
+                    }
                     TopicCommand::Leave { topic } => {
+                        #[cfg(test)]
+                        record_swarm_topic(topic, false);
                         let _ = worker_swarm.leave(topic).await;
+                    }
+                    TopicCommand::JoinOverlay { topic } => {
+                        if worker_closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        record_swarm_topic(topic, true);
+                        let mut opts = JoinOpts::default();
+                        opts.server = true;
+                        opts.client = true;
+                        worker_swarm.join(topic, opts).await.ok();
+                        if let Some(network) = worker_network.upgrade() {
+                            tokio::spawn(network.grant_announcers(topic));
+                        }
+                    }
+                    TopicCommand::JoinSession {
+                        topic,
+                        server,
+                        client,
+                    } => {
+                        if worker_closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        record_swarm_topic(topic, true);
+                        let mut opts = JoinOpts::default();
+                        opts.server = server;
+                        opts.client = client;
+                        worker_swarm.join(topic, opts).await.ok();
+                        // Hyperswarm keeps listening once a server join has run, but peeroxide
+                        // stops serving the node's key when its last server topic goes unless
+                        // `listen()` ran. So a TV stays reachable by key after its QR session
+                        // ends, as in the app.
+                        if server && let Err(error) = worker_swarm.listen().await {
+                            crate::relay::log(
+                                "session topic listen failed",
+                                serde_json::json!({ "error": error.to_string() }),
+                            );
+                        }
                     }
                     TopicCommand::JoinPeer { key } => {
                         if worker_closing.load(Ordering::Acquire) {
@@ -1341,6 +1655,119 @@ impl Network {
         if lock(&self.explicit_peers).contains_key(&peer) {
             self.grant_looked_up_topics(&handle);
         }
+        // A round counts every peer connected on its topic at any moment while it runs: note
+        // the connection when it opens and again when it closes, with the topics it has then.
+        self.note_peer(&handle);
+        let weak = self.weak.clone();
+        tokio::spawn(async move {
+            handle.mux().closed().await;
+            if let Some(network) = weak.upgrade() {
+                network.note_peer(&handle);
+            }
+        });
+    }
+
+    fn note_peer(&self, connection: &ConnectionHandle) {
+        let topics = connection.topics();
+        lock(&self.rounds).note(connection.0.peer, &topics);
+    }
+
+    /// The public swarm's live connections that a lookup found on `topic`.
+    fn peers_on(&self, topic: &[u8; 32]) -> Vec<[u8; 32]> {
+        self.connections()
+            .iter()
+            .filter(|connection| {
+                !connection.is_lan() && !connection.is_private() && connection.has_topic(topic)
+            })
+            .map(|connection| connection.0.peer)
+            .collect()
+    }
+
+    /// `lookupRound`: clears the last verdict and starts a round for a held lookup. Callers hold
+    /// the content lock, so a round never starts for a lookup that has just been dropped.
+    fn start_round(&self, key: [u8; 32], topic: [u8; 32]) {
+        let connected = self.peers_on(&topic);
+        let round = lock(&self.rounds).start(key, topic, connected);
+        let _ = self
+            .topic_commands
+            .send(TopicCommand::Round { key, topic, round });
+    }
+
+    fn round_is_latest(&self, key: &[u8; 32], round: u64) -> bool {
+        lock(&self.rounds).is_latest(key, round)
+    }
+
+    fn settle_round(&self, key: &[u8; 32], round: u64) {
+        let Some(topic) = lock(&self.rounds).topic(key) else {
+            return;
+        };
+        let connected = self.peers_on(&topic);
+        lock(&self.rounds).settle(key, round, connected);
+    }
+
+    /// `isDiscoverySettled`: the latest lookup round for this blob's topic finished, and every
+    /// peer it found is still connected (a seeder that left makes the verdict stale until a later
+    /// round settles). Only a lookup settles; this never touches the DHT.
+    pub fn is_discovery_settled(&self, key: &[u8; 32]) -> bool {
+        let Some((topic, found)) = lock(&self.rounds).verdict(key) else {
+            return false;
+        };
+        verdict_stands(&found, &self.peers_on(&topic))
+    }
+
+    /// The stall guard's view of a core's peers (`src/media-stall.js`): each replicating peer
+    /// with a live connection, its received bytes, UDX RTT and retransmits, and whether the
+    /// connection carries cast control.
+    pub(crate) fn stall_peers(
+        &self,
+        stats: &[hypercore::PeerStats],
+    ) -> Vec<crate::media_session::stall::StallPeer> {
+        let connections = self.connections();
+        stats
+            .iter()
+            .filter_map(|peer| {
+                let key = peer.remote_public_key?;
+                let connection = connections
+                    .iter()
+                    .find(|c| c.0.peer == key && !c.destroyed())?;
+                let (rtt, retransmits) = connection
+                    .0
+                    .transport
+                    .as_ref()
+                    .map(|transport| transport.stats())
+                    .map_or((None, None), |(rtt, re)| (Some(rtt), Some(re)));
+                Some(crate::media_session::stall::StallPeer {
+                    key,
+                    conn: Arc::as_ptr(&connection.0) as u64,
+                    inflight: peer.inflight,
+                    processing: peer.data_processing,
+                    received: connection.0.bytes.as_ref().map_or(0, WireBytes::rx),
+                    rtt,
+                    retransmits,
+                    carries_cast: connection
+                        .mux()
+                        .is_opened(crate::control_protocol::CAST.name, None),
+                })
+            })
+            .collect()
+    }
+
+    /// `peer.stream.destroy()`: closes the connection a stall guard found wedged.
+    pub(crate) fn reset_connection(&self, conn: u64) {
+        let target = self
+            .connections()
+            .into_iter()
+            .find(|c| Arc::as_ptr(&c.0) as u64 == conn);
+        if let Some(connection) = target {
+            connection.close();
+        }
+    }
+
+    /// `discoveredPeers`: the connected peers that the swarm found on this looked-up blob's
+    /// topic; none for a blob this node does not look up.
+    pub fn discovered_peers(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
+        let topic = lock(&self.rounds).topic(key);
+        topic.map(|topic| self.peers_on(&topic)).unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1356,13 +1783,12 @@ impl Network {
         topics: Vec<[u8; 32]>,
     ) -> ConnectionHandle {
         if self.closing.load(Ordering::Acquire) {
-            close();
             let transport = bytes.as_mut().and_then(|bytes| bytes.transport.take());
-            return ConnectionHandle(Arc::new(ConnectionState {
+            let handle = ConnectionHandle(Arc::new(ConnectionState {
                 peer,
                 mux,
-                closed: AtomicBool::new(true),
-                close: Box::new(|| {}),
+                closed: AtomicBool::new(false),
+                close,
                 lan,
                 private,
                 _keepalive: keepalive,
@@ -1371,6 +1797,8 @@ impl Network {
                 topics: Mutex::new(topics),
                 explicit_topics_checked: AtomicBool::new(true),
             }));
+            handle.close();
+            return handle;
         }
         self.replication.replicate_conn(&mux, &topics);
         let transport = bytes.as_mut().and_then(|bytes| bytes.transport.take());
@@ -1543,7 +1971,9 @@ impl Network {
     }
 
     /// `joinOverlayTopic(id, keyBuf, discKey)`: join with an explicit discovery topic (used by
-    /// `meta:*` channels whose discovery topic is `meta_discovery_topic(key)`).
+    /// `meta:*` channels whose discovery topic is `meta_discovery_topic(key)`). The join is
+    /// recorded, and reaches the swarm, under the `overlay_topics` lock that a leave of the id
+    /// takes too, so the swarm sees joins and leaves of an id in the order the map does.
     pub fn join_overlay_topic_with_topic(&self, id: &str, key: [u8; 32], topic: [u8; 32]) {
         let scope = scope_of_overlay_id(id);
         if !self.can_announce() {
@@ -1555,10 +1985,8 @@ impl Network {
             let Some(private) = private else {
                 return;
             };
-            if lock(&self.overlay_topics)
-                .insert(id.to_owned(), key)
-                .is_some()
-            {
+            let mut topics = lock(&self.overlay_topics);
+            if topics.insert(id.to_owned(), key).is_some() {
                 return;
             }
             lock(&self.overlay_disc_keys).insert(id.to_owned(), topic);
@@ -1571,47 +1999,37 @@ impl Network {
             return;
         }
         topics.insert(id.to_owned(), key);
-        drop(topics);
         lock(&self.overlay_disc_keys).insert(id.to_owned(), topic);
         self.replication.register_topic(topic, &scope);
-        let swarm = self.swarm.clone();
         if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
             lan.join(topic);
         }
-        let closing = self.closing.clone();
-        let weak = self.weak.clone();
-        tokio::spawn(async move {
-            if closing.load(Ordering::Acquire) {
-                return;
-            }
-            let mut opts = JoinOpts::default();
-            opts.server = true;
-            opts.client = true;
-            let _ = swarm.join(topic, opts).await;
-            let Some(net) = weak.upgrade() else {
-                return;
-            };
-            if closing.load(Ordering::Acquire) || lock(&net.connections).is_empty() {
-                return;
-            }
-            // `peeroxide` deduplicates connections by peer public key without re-emitting an
-            // already-open connection when a new topic matches it. Query the DHT for peers
-            // announcing `topic` and grant the topic on matching existing connections (e.g.
-            // upgrading a strict search-only connection when the user later follows that relay).
-            let Some(announced) = net.announcers(topic).await else {
-                return;
-            };
-            let matched: Vec<ConnectionHandle> = lock(&net.connections)
-                .iter()
-                .filter(|conn| {
-                    !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
-                })
-                .cloned()
-                .collect();
-            for conn in matched {
-                net.grant_late_topic(&conn, topic);
-            }
-        });
+        self.topic_commands
+            .send(TopicCommand::JoinOverlay { topic })
+            .ok();
+    }
+
+    /// After an overlay join: `peeroxide` deduplicates connections by peer public key without
+    /// re-emitting an already-open connection when a new topic matches it. Query the DHT for
+    /// peers announcing `topic` and grant the topic on matching existing connections (e.g.
+    /// upgrading a strict search-only connection when the user later follows that relay).
+    async fn grant_announcers(self: Arc<Self>, topic: [u8; 32]) {
+        if self.closing.load(Ordering::Acquire) || lock(&self.connections).is_empty() {
+            return;
+        }
+        let Some(announced) = self.announcers(topic).await else {
+            return;
+        };
+        let matched: Vec<ConnectionHandle> = lock(&self.connections)
+            .iter()
+            .filter(|conn| {
+                !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
+            })
+            .cloned()
+            .collect();
+        for conn in matched {
+            self.grant_late_topic(&conn, topic);
+        }
     }
 
     /// Trigger an immediate upstream Hyperswarm discovery refresh on a joined overlay topic
@@ -1668,6 +2086,46 @@ impl Network {
         }
     }
 
+    /// Whether a hold keeps `topic` joined on the LAN.
+    #[cfg(test)]
+    pub(crate) fn lan_holds(&self, topic: [u8; 32]) -> bool {
+        lock(&self.lan_topics).values().any(|held| held == &topic)
+    }
+
+    /// How many sessions hold `topic` on the swarm.
+    #[cfg(test)]
+    pub(crate) fn session_topic_holds(&self, topic: [u8; 32]) -> usize {
+        lock(&self.session_topics).get(&topic).copied().unwrap_or(0)
+    }
+
+    /// How many connection listeners are attached.
+    #[cfg(test)]
+    pub(crate) fn connection_listener_count(&self) -> usize {
+        lock(&self.listeners).len()
+    }
+
+    /// How many owners join a peer, over all peers.
+    #[cfg(test)]
+    pub(crate) fn peer_owner_count(&self) -> usize {
+        lock(&self.peer_owners).values().map(HashSet::len).sum()
+    }
+
+    /// Wires an in-memory connection to `peer` in as the swarm wires one in: it joins the list
+    /// and the connection listeners see it.
+    #[cfg(test)]
+    pub(crate) fn attach_test_conn(&self, peer: [u8; 32], mux: Mux) -> ConnectionHandle {
+        self.wire(
+            mux,
+            peer,
+            false,
+            false,
+            Box::new(|| {}),
+            Vec::new(),
+            None,
+            Vec::new(),
+        )
+    }
+
     /// `leaveLanTopic(id)`: drops one hold on a LAN-only topic; the LAN leaves it once its last
     /// hold goes.
     pub fn release_lan_topic(&self, id: &str) {
@@ -1688,6 +2146,9 @@ impl Network {
     /// it leaves: the public swarm's join, or under `privateRouting` the private overlay's, which
     /// finds the topic's peers through the rendezvous at its guards. A private-routed node whose
     /// overlay did not start joins nothing: the public DHT is not its route.
+    ///
+    /// As Hyperswarm does, the public swarm counts a topic's sessions and leaves the topic when
+    /// the last one ends: a pairing retry joins the topic its previous attempt still holds.
     pub fn join_session_topic(
         &self,
         topic: [u8; 32],
@@ -1701,89 +2162,100 @@ impl Network {
             }
             return None;
         }
-        let swarm = self.swarm.clone();
-        let join = tokio::spawn(async move {
-            let mut opts = JoinOpts::default();
-            opts.server = server;
-            opts.client = client;
-            let _ = swarm.join(topic, opts).await;
-            // Hyperswarm keeps listening once a server join has run, but peeroxide stops serving
-            // the node's key when its last server topic goes unless `listen()` ran. So a TV
-            // stays reachable by key after its QR session ends, as in the app.
-            if server && let Err(error) = swarm.listen().await {
-                crate::relay::log(
-                    "session topic listen failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
-            }
-        });
+        let mut sessions = lock(&self.session_topics);
+        *sessions.entry(topic).or_default() += 1;
+        // Queued under the count, so the swarm sees the joins and leaves in the count's order.
+        self.topic_commands
+            .send(TopicCommand::JoinSession {
+                topic,
+                server,
+                client,
+            })
+            .ok();
         Some(TopicJoin::Public {
             swarm: Box::new(self.swarm.clone()),
             topic,
-            join,
+            network: self.weak.clone(),
         })
     }
 
-    pub async fn leave_overlay_topic(&self, id: &str) {
+    /// Ends one session on `topic`: the last one leaves it.
+    fn leave_session_topic(&self, topic: [u8; 32]) {
+        let mut sessions = lock(&self.session_topics);
+        let Some(count) = sessions.get_mut(&topic) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            sessions.remove(&topic);
+            self.queue_topic_leave(topic);
+        }
+    }
+
+    /// `leaveOverlayTopic(id)`. Synchronous: the leave reaches the swarm, through the topic worker
+    /// or the private overlay, under the `overlay_topics` lock a join of the id takes too, so a
+    /// join made after it is not undone by it.
+    pub fn leave_overlay_topic(&self, id: &str) {
+        if let Some(rest) = id.strip_prefix("source-swarm:")
+            && let Some(source_key) = parse_hex32(rest)
+        {
+            let mut list = lock(&self.ephemeral_sources);
+            list.retain(|held| held != &source_key);
+            self.leave_overlay(id);
+        } else {
+            self.leave_overlay(id);
+        }
+    }
+
+    fn leave_overlay(&self, id: &str) {
         lock(&self.last_overlay_refresh).remove(id);
-        let (topic, still_held_for_scope, still_held_on_topic) = {
+        let announce = self.can_announce();
+        let private = if announce {
+            None
+        } else {
+            lock(&self.private).clone()
+        };
+        let scope = scope_of_overlay_id(id);
+        let swarm_left = {
             let mut topics = lock(&self.overlay_topics);
             let mut discs = lock(&self.overlay_disc_keys);
             let key = topics.remove(id);
             let removed_topic = discs
                 .remove(id)
                 .or_else(|| key.map(|k| hypercore::crypto::discovery_key(&k)));
-            let scope = scope_of_overlay_id(id);
+            let held_topic = |oid: &String, held: &[u8; 32]| {
+                discs
+                    .get(oid)
+                    .copied()
+                    .unwrap_or_else(|| hypercore::crypto::discovery_key(held))
+            };
             let still_scope = removed_topic.is_some_and(|t| {
                 topics.iter().any(|(oid, held)| {
-                    let held_t = discs
-                        .get(oid)
-                        .copied()
-                        .unwrap_or_else(|| hypercore::crypto::discovery_key(held));
-                    scope_of_overlay_id(oid) == scope && held_t == t
+                    scope_of_overlay_id(oid) == scope && held_topic(oid, held) == t
                 })
             });
-            let still_topic = removed_topic.is_some_and(|t| {
-                topics.iter().any(|(oid, held)| {
-                    let held_t = discs
-                        .get(oid)
-                        .copied()
-                        .unwrap_or_else(|| hypercore::crypto::discovery_key(held));
-                    held_t == t
-                })
-            });
-            (removed_topic, still_scope, still_topic)
-        };
-        if let Some(rest) = id.strip_prefix("source-swarm:")
-            && let Some(source_key) = parse_hex32(rest)
-        {
-            lock(&self.ephemeral_sources).retain(|held| held != &source_key);
-        }
-        if let Some(topic) = topic {
-            if !still_held_for_scope {
-                self.replication
-                    .unregister_topic(topic, &scope_of_overlay_id(id));
+            let still_topic = removed_topic
+                .is_some_and(|t| topics.iter().any(|(oid, held)| held_topic(oid, held) == t));
+            if let Some(topic) = removed_topic
+                && !still_scope
+            {
+                self.replication.unregister_topic(topic, &scope);
             }
-            if !self.can_announce() {
-                let private = { lock(&self.private).clone() };
-                if let Some(private) = private {
-                    private.leave_source(id).await;
-                }
-                return;
-            }
-            if !still_held_on_topic {
-                let _ = self.swarm.leave(topic).await;
-                let still_lan = lock(&self.lan_topics).values().any(|held| held == &topic);
-                if !still_lan
-                    && let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone())
-                {
-                    lan.leave(topic);
-                }
-            }
-        } else if !self.can_announce() {
-            let private = { lock(&self.private).clone() };
             if let Some(private) = private {
-                private.leave_source(id).await;
+                private.leave_source(id);
+            }
+            let swarm_left = removed_topic.filter(|_| announce && !still_topic);
+            if let Some(topic) = swarm_left {
+                self.queue_topic_leave(topic);
+            }
+            swarm_left
+        };
+        if let Some(topic) = swarm_left {
+            let still_lan = lock(&self.lan_topics).values().any(|held| held == &topic);
+            if !still_lan
+                && let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone())
+            {
+                lan.leave(topic);
             }
         }
     }
@@ -1795,47 +2267,31 @@ impl Network {
         if self.closing.load(Ordering::Acquire) {
             return false;
         }
-        let evicted = {
-            let mut list = lock(&self.ephemeral_sources);
-            if let Some(pos) = list.iter().position(|held| held == &source_key) {
-                let item = list.remove(pos);
-                list.push(item);
-                return true;
-            }
-            list.push(source_key);
-            let mut dropped = Vec::new();
-            while list.len() > MAX_EPHEMERAL_SOURCES {
-                dropped.push(list.remove(0));
-            }
-            dropped
-        };
+        // Commit LRU and topic changes together, including across concurrent opens.
+        let mut list = lock(&self.ephemeral_sources);
+        if let Some(pos) = list.iter().position(|held| held == &source_key) {
+            let item = list.remove(pos);
+            list.push(item);
+            return true;
+        }
+        list.push(source_key);
         let id = format!("source-swarm:{}", hex(&source_key));
         self.join_overlay_topic(&id, source_key);
-        for old in evicted {
-            let Some(net) = self.weak.upgrade() else {
-                break;
-            };
-            let drop_id = format!("source-swarm:{}", hex(&old));
-            tokio::spawn(async move {
-                net.leave_overlay_topic(&drop_id).await;
-            });
+        if list.len() > MAX_EPHEMERAL_SOURCES {
+            let old = list.remove(0);
+            self.leave_overlay(&format!("source-swarm:{}", hex(&old)));
         }
         true
     }
 
     /// Leaves an ephemeral watch-link source swarm.
     pub async fn leave_ephemeral_source(&self, source_key: [u8; 32]) -> bool {
-        let removed = {
-            let mut list = lock(&self.ephemeral_sources);
-            let before = list.len();
-            list.retain(|held| held != &source_key);
-            list.len() < before
-        };
-        if !removed {
+        let mut list = lock(&self.ephemeral_sources);
+        let Some(pos) = list.iter().position(|held| held == &source_key) else {
             return false;
-        }
-        self.leave_overlay_topic(&format!("source-swarm:{}", hex(&source_key)))
-            .await;
+        };
+        list.remove(pos);
+        self.leave_overlay(&format!("source-swarm:{}", hex(&source_key)));
         true
     }
 
@@ -1943,6 +2399,80 @@ impl Network {
         let _ = self.topic_commands.send(TopicCommand::Leave { topic });
     }
 
+    /// `dropTopic(announced, hex)`: give up one announcement; a lookup of the same title stays.
+    fn drop_announced(&self, key: &[u8; 32]) {
+        let mut state = lock(&self.content);
+        let Some(position) = state.announced.iter().position(|held| &held.key == key) else {
+            return;
+        };
+        let held = state.announced.remove(position);
+        if !state.lookups.iter().any(|h| h.key == held.key) {
+            self.replication
+                .unregister_topic(held.topic, &format!("watch:{}", hex(&held.key)));
+        }
+        self.queue_topic_leave(held.topic);
+        self.leave_lan_topic(held.topic);
+    }
+
+    /// `onLanWants`: a LAN peer's record named these topic tokens.
+    fn on_lan_wants(&self, tokens: &[String]) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        lock(&self.lan_demand).want(tokens, now_ms());
+        self.schedule_lan_drain();
+    }
+
+    /// `scheduleLanDrain`: one drain at a time, at most one new announcement per `LAN_GAP_MS`.
+    /// Runs on the backend's runtime: every caller is a task or a LAN callback inside it.
+    pub(crate) fn schedule_lan_drain(&self) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(delay) = lock(&self.lan_demand).arm(now_ms()) else {
+            return;
+        };
+        let weak = self.weak.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if let Some(network) = weak.upgrade() {
+                network.drain_lan_demand();
+            }
+        });
+    }
+
+    /// `drainLanDemand`: announce one wanted file this node holds whole, then wait for the gap.
+    fn drain_lan_demand(&self) {
+        lock(&self.lan_demand).timer = false;
+        if self.closing.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
+            return;
+        }
+        let index = { lock(&self.content_index).clone() };
+        let Some(index) = index else {
+            return;
+        };
+        let announced: HashSet<[u8; 32]> = self.content_topics().into_iter().collect();
+        let owned = index.owned_videos();
+        let announce_cache = self.announce_cache;
+        let pick = lock(&self.lan_demand).next(now_ms(), &announced, owned, || {
+            if announce_cache {
+                index.complete_cached()
+            } else {
+                Vec::new()
+            }
+        });
+        let Some((key, evict)) = pick else {
+            return;
+        };
+        if let Some(oldest) = evict {
+            self.drop_announced(&oldest);
+        }
+        self.announce_content(key);
+        let held = self.has_content_topic(&key);
+        lock(&self.lan_demand).landed(key, held);
+        self.schedule_lan_drain();
+    }
+
     /// `dropTopic`'s LAN half.
     fn leave_lan_topic(&self, topic: [u8; 32]) {
         if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
@@ -1992,6 +2522,7 @@ impl Network {
         // the topic is rejoined as a server (the LAN join never left).
         if let Some(position) = state.lookups.iter().position(|held| held.key == key) {
             let held = state.lookups.remove(position);
+            lock(&self.rounds).end(&key);
             self.queue_topic_leave(held.topic);
             let _ = self.topic_commands.send(TopicCommand::Join {
                 topic: held.topic,
@@ -2020,7 +2551,6 @@ impl Network {
                 .last()
                 .map(|held| held.topic)
                 .unwrap_or_else(|| hypercore::crypto::discovery_key(&key));
-            drop(state);
             let now = now_ms();
             let should_refresh = {
                 let mut last = lock(&self.last_lookup_refresh);
@@ -2035,13 +2565,14 @@ impl Network {
                 if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
                     lan.join(topic);
                 }
-                let _ = self.topic_commands.send(TopicCommand::Refresh { topic });
+                self.start_round(key, topic);
             }
             return;
         }
         if state.lookups.len() >= MAX_LOOKUPS {
             let victim = state.lookups.remove(0);
             lock(&self.last_lookup_refresh).remove(&victim.key);
+            lock(&self.rounds).end(&victim.key);
             if !state.announced.iter().any(|h| h.key == victim.key) {
                 self.replication
                     .unregister_topic(victim.topic, &format!("watch:{}", hex(&victim.key)));
@@ -2052,6 +2583,7 @@ impl Network {
         lock(&self.last_lookup_refresh).insert(key, now_ms());
         let held = self.join_topic(key, false, true);
         state.lookups.push(held);
+        self.start_round(key, held.topic);
     }
 
     /// `wantContent`: a title about to be read. A relay announces a copy it holds whole; every
@@ -2077,6 +2609,8 @@ impl Network {
             }
             self.announce_content(key);
         }
+        // `start()`: a LAN peer may have asked for a file before the cache was known.
+        self.schedule_lan_drain();
     }
 
     /// `offerCopy`: a complete cached copy seen while the catalog is listed. A relay announces it
@@ -2100,6 +2634,7 @@ impl Network {
         if let Some(position) = state.lookups.iter().position(|held| &held.key == key) {
             let held = state.lookups.remove(position);
             lock(&self.last_lookup_refresh).remove(key);
+            lock(&self.rounds).end(key);
             self.queue_topic_leave(held.topic);
             self.leave_lan_topic(held.topic);
             dropped = Some(held.topic);
@@ -2122,6 +2657,7 @@ impl Network {
         };
         let held = state.lookups.remove(position);
         lock(&self.last_lookup_refresh).remove(key);
+        lock(&self.rounds).end(key);
         if !state.announced.iter().any(|h| h.key == held.key) {
             self.replication
                 .unregister_topic(held.topic, &format!("watch:{}", hex(key)));
@@ -2189,6 +2725,7 @@ impl Network {
         if let Some(previous) = previous {
             (previous.closer)();
             (previous.topic_closer)();
+            (previous.token_closer)();
             previous.binding.destroy().await;
             self.fold_lan_bytes();
         }
@@ -2255,6 +2792,12 @@ impl Network {
                 network.replication.grant_topics_on_conn(&mux, &[topic]);
             }
         }));
+        let token_weak = self.weak.clone();
+        let token_closer = binding.on_remote_tokens(Arc::new(move |tokens: &[String]| {
+            if let Some(network) = token_weak.upgrade() {
+                network.on_lan_wants(tokens);
+            }
+        }));
         // Replay and install under the content lock: a slice that ends during the swap must
         // not leave its topic on the new binding.
         let state = lock(&self.content);
@@ -2268,6 +2811,7 @@ impl Network {
             binding,
             closer,
             topic_closer,
+            token_closer,
         });
         Ok(())
     }
@@ -2299,12 +2843,13 @@ impl Network {
         }
     }
 
-    /// `joinPeer`: dial a peer by key and wire the resulting stream into replication.
+    /// `joinPeer`: `owner` dials a peer by key, and the resulting stream is wired into
+    /// replication. The peer stays joined until its last owner leaves it (`leave_peer`).
     ///
     /// Returns whether a dial was started. A private-routed node dials through the private
     /// overlay only, never the public DHT, and dials nothing when the overlay did not start.
-    pub fn join_peer(&self, key_hex: &str, lan_first: bool) -> bool {
-        let Some((started, _)) = self.join_peer_inner(key_hex, lan_first) else {
+    pub fn join_peer(&self, owner: &str, key_hex: &str, lan_first: bool) -> bool {
+        let Some((started, _)) = self.join_peer_inner(owner, key_hex, lan_first) else {
             return false;
         };
         started
@@ -2314,15 +2859,17 @@ impl Network {
     /// the swarm to dial.
     pub fn join_peer_with_handle(
         &self,
+        owner: &str,
         key_hex: &str,
         lan_first: bool,
     ) -> Option<tokio::task::JoinHandle<bool>> {
-        self.join_peer_inner(key_hex, lan_first)
+        self.join_peer_inner(owner, key_hex, lan_first)
             .and_then(|(_, h)| h)
     }
 
     fn join_peer_inner(
         &self,
+        owner: &str,
         key_hex: &str,
         lan_first: bool,
     ) -> Option<(bool, Option<tokio::task::JoinHandle<bool>>)> {
@@ -2330,6 +2877,10 @@ impl Network {
         if key == self.peer_key() {
             return Some((false, None));
         }
+        // Held while the swarm names the peer, so that a last owner's leave and this join name
+        // and unname the peer in the order they took their owners.
+        let mut owners = lock(&self.peer_owners);
+        owners.entry(key).or_default().insert(owner.to_owned());
         if !self.can_announce() {
             let private = { lock(&self.private).clone() }?;
             private.join_peer(key);
@@ -2357,12 +2908,21 @@ impl Network {
         Some((true, None))
     }
 
-    /// `leavePeer`: the swarm stops dialing a peer that `join_peer` named. An open connection
-    /// stays.
-    pub fn leave_peer(&self, key_hex: &str) {
+    /// `leavePeer`: `owner` no longer needs the peer it joined. The swarm stops dialing the peer
+    /// when no other owner still joins it; an owner that did not join the peer leaves nothing. An
+    /// open connection stays.
+    pub fn leave_peer(&self, owner: &str, key_hex: &str) {
         let Some(key) = parse_hex32(key_hex) else {
             return;
         };
+        let mut owners = lock(&self.peer_owners);
+        let Some(joined) = owners.get_mut(&key) else {
+            return;
+        };
+        if !joined.remove(owner) || !joined.is_empty() {
+            return;
+        }
+        owners.remove(&key);
         if !self.can_announce() {
             let private = { lock(&self.private).clone() };
             if let Some(private) = private {
@@ -2373,6 +2933,25 @@ impl Network {
         let mut named = lock(&self.explicit_peers);
         named.remove(&key);
         let _ = self.topic_commands.send(TopicCommand::LeavePeer { key });
+    }
+
+    /// Whether `join_peer` named this peer on the public swarm and no `leave_peer` came since
+    /// (`peerInfo.explicit`).
+    pub fn is_explicit_peer(&self, key_hex: &str) -> bool {
+        parse_hex32(key_hex).is_some_and(|key| lock(&self.explicit_peers).contains_key(&key))
+    }
+
+    /// Whether the swarm in use dials this peer by key: the public swarm, or with private routing
+    /// on, the private overlay.
+    pub fn names_peer(&self, key_hex: &str) -> bool {
+        let Some(key) = parse_hex32(key_hex) else {
+            return false;
+        };
+        if self.can_announce() {
+            return lock(&self.explicit_peers).contains_key(&key);
+        }
+        let private = { lock(&self.private).clone() };
+        private.is_some_and(|private| private.names_peer(key))
     }
 
     pub fn has_lan_peer(&self, peer: &[u8; 32]) -> bool {
@@ -2553,7 +3132,6 @@ impl Network {
         let (lan_rx, lan_tx) = self.lan_totals();
         let private_rx = self.private_rx.load(Ordering::Relaxed);
         let private_tx = self.private_tx.load(Ordering::Relaxed);
-        let private_peers = self.private_peers.load(Ordering::Relaxed);
         let (rx, tx) = (
             public_rx + lan_rx + private_rx,
             public_tx + lan_tx + private_tx,
@@ -2583,6 +3161,12 @@ impl Network {
         let public_peers = connections
             .iter()
             .filter(|connection| !connection.is_lan() && !connection.is_private())
+            .count() as u64;
+        // The overlay's live connections, as the app counts `swarm.connections`: a counter
+        // bumped after `wire` published a connection read zero while a pairing on it finished.
+        let private_peers = connections
+            .iter()
+            .filter(|connection| connection.is_private())
             .count() as u64;
         let public_route = traffic[0].route(public_peers, public_rx, public_tx);
         let private_route = traffic[2].route(private_peers, private_rx, private_tx);
@@ -2624,18 +3208,7 @@ impl Network {
         let Some(cache_dir) = self.dht_cache_dir.as_ref() else {
             return;
         };
-        let nodes = match tokio::time::timeout(
-            Duration::from_secs(2),
-            self.swarm.dht_nodes(super::dht_cache::MAX_DHT_NODES),
-        )
-        .await
-        {
-            Ok(nodes) => nodes,
-            Err(_) => {
-                eprintln!("dht-cache: timed out reading swarm routing table");
-                return;
-            }
-        };
+        let nodes = self.swarm.dht_nodes(super::dht_cache::MAX_DHT_NODES);
         if nodes.is_empty() {
             return;
         }
@@ -2663,6 +3236,7 @@ impl Network {
         if let Some(state) = lan {
             (state.closer)();
             (state.topic_closer)();
+            (state.token_closer)();
             state.binding.destroy().await;
         }
         let private = { lock(&self.private).take() };
@@ -2719,6 +3293,22 @@ impl super::blobs::ContentSwarm for Arc<Network> {
         }
         let _ = Network::refresh_all_overlay_topics(self);
     }
+    fn is_discovery_settled(&self, key: &[u8; 32]) -> bool {
+        Network::is_discovery_settled(self, key)
+    }
+    fn discovered_peers(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
+        Network::discovered_peers(self, key)
+    }
+    fn wake_lan_demand(&self) {
+        self.schedule_lan_drain();
+    }
+    fn hold_core(
+        &self,
+        key: [u8; 32],
+    ) -> super::blobs::SendFuture<'static, Option<super::replication::CoreHold>> {
+        let hold = self.replication.hold_core(&key);
+        Box::pin(async move { Some(hold.await) })
+    }
 }
 
 /// `Node::Swarm`: the swarm half of the node's `suspend()`/`resume()` in `src/index.js`. The
@@ -2745,6 +3335,7 @@ impl super::api::Swarm for NetworkSwarm {
         for connection in self.network.connections() {
             connection.close();
         }
+        self.network.suspended.store(true, Ordering::Release);
         self.network.swarm.suspend().await.map_err(io_error)?;
         let private = { lock(&self.network.private).clone() };
         if let Some(private) = private {
@@ -2755,6 +3346,7 @@ impl super::api::Swarm for NetworkSwarm {
 
     async fn resume(&self) -> Result<(), Self::Error> {
         self.network.swarm.resume().await.map_err(io_error)?;
+        self.network.suspended.store(false, Ordering::Release);
         let private = { lock(&self.network.private).clone() };
         if let Some(private) = private {
             private.resume().await;
@@ -2770,6 +3362,208 @@ impl super::api::Swarm for NetworkSwarm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BLOB: [u8; 32] = [1; 32];
+    const TOPIC: [u8; 32] = [2; 32];
+    const SEEDER: [u8; 32] = [3; 32];
+
+    fn settled(rounds: &LookupRounds, connected: &[[u8; 32]]) -> bool {
+        rounds
+            .verdict(&BLOB)
+            .is_some_and(|(_, found)| verdict_stands(&found, connected))
+    }
+
+    /// App `test/network-discovery-settle.test.js` ("a refresh clears the verdict, and an older
+    /// round that finishes late does not settle the blob").
+    #[test]
+    fn a_refresh_clears_the_verdict_and_a_late_older_round_does_not_settle() {
+        let mut rounds = LookupRounds::default();
+        let first = rounds.start(BLOB, TOPIC, []);
+        rounds.settle(&BLOB, first, []);
+        assert!(settled(&rounds, &[]), "the first round settles");
+        let second = rounds.start(BLOB, TOPIC, []);
+        assert!(!settled(&rounds, &[]), "a refresh clears the last verdict");
+        // A third round starts (its DHT query fails, so it never settles); then the second
+        // round's flush finishes late.
+        rounds.start(BLOB, TOPIC, []);
+        rounds.settle(&BLOB, second, []);
+        assert!(
+            !settled(&rounds, &[]),
+            "a late older round does not settle the blob"
+        );
+    }
+
+    /// App `test/network-discovery-settle.test.js` ("a settled lookup goes stale when its seeder
+    /// leaves") and ("a settled lookup lists the connected peers it found").
+    #[test]
+    fn a_settled_lookup_goes_stale_when_its_seeder_leaves() {
+        let mut rounds = LookupRounds::default();
+        let round = rounds.start(BLOB, TOPIC, []);
+        rounds.settle(&BLOB, round, [SEEDER]);
+        assert_eq!(
+            rounds.verdict(&BLOB).map(|(_, found)| found),
+            Some(vec![SEEDER]),
+            "the seeder that the lookup found and connected is listed"
+        );
+        assert!(
+            settled(&rounds, &[SEEDER]),
+            "the lookup that found the seeder settles"
+        );
+        assert!(
+            !settled(&rounds, &[]),
+            "a seeder that left makes the verdict stale"
+        );
+        assert_eq!(
+            rounds.topic(&[9; 32]),
+            None,
+            "a blob with no lookup lists no peers"
+        );
+    }
+
+    fn lan_token_of(n: u8) -> String {
+        crate::lan::mdns::topic_token(&hypercore::crypto::discovery_key(&[n; 32]))
+    }
+
+    /// App `test/lan-wanted.test.js` ("a relay announces each wanted whole copy in turn, also
+    /// those asked for within the gap").
+    #[test]
+    fn a_relay_announces_each_wanted_whole_copy_in_turn_also_those_asked_for_within_the_gap() {
+        let (first, second) = ([2; 32], [3; 32]);
+        let held = || vec![first, second];
+        let mut demand = LanDemand::default();
+        let mut announced = HashSet::new();
+        demand.want(&[lan_token_of(2)], 1_000_000);
+        demand.want(&[lan_token_of(3)], 1_000_000);
+        assert_eq!(
+            demand.arm(1_000_000),
+            Some(0),
+            "the first wanted file goes at once"
+        );
+        let (key, evict) = demand
+            .next(1_000_000, &announced, Vec::new(), held)
+            .expect("a wanted whole copy");
+        assert_eq!((key, evict), (first, None));
+        announced.insert(key);
+        demand.landed(key, true);
+        demand.timer = false;
+        assert_eq!(
+            demand.arm(1_000_000),
+            Some(LAN_GAP_MS),
+            "the next one waits for the gap"
+        );
+        // No record repeats: mDNS may not send the peer's record again for a minute.
+        let (key, _) = demand
+            .next(1_000_000 + LAN_GAP_MS, &announced, Vec::new(), held)
+            .expect("the second wanted file after the gap");
+        assert_eq!(key, second);
+        announced.insert(key);
+        demand.landed(key, true);
+        demand.timer = false;
+        assert_eq!(
+            demand.arm(1_000_000 + LAN_GAP_MS),
+            None,
+            "nothing else waits"
+        );
+    }
+
+    /// App `test/lan-wanted.test.js` ("a relay announces a file a LAN peer asked for before the
+    /// cache hydrated, once the node starts").
+    #[test]
+    fn a_file_asked_for_before_the_cache_hydrated_is_announced_once_the_node_starts() {
+        let film = [4; 32];
+        let mut demand = LanDemand::default();
+        let announced = HashSet::new();
+        demand.want(&[lan_token_of(4)], 1_000_000);
+        assert_eq!(demand.arm(1_000_000), Some(0));
+        assert_eq!(
+            demand.next(1_000_000, &announced, Vec::new(), Vec::new),
+            None,
+            "nothing to announce before the cache hydrates"
+        );
+        demand.timer = false;
+        assert_eq!(
+            demand.arm(1_000_200),
+            Some(0),
+            "the start wakes the waiting token"
+        );
+        assert_eq!(
+            demand.next(1_000_200, &announced, Vec::new(), || vec![film]),
+            Some((film, None)),
+            "the film is announced once the node starts"
+        );
+    }
+
+    /// `network-topics.js` `drainLanDemand`: owned files go before cached copies, the LAN
+    /// announcements hold `LAN_SLOTS` with the oldest out first, and a token past its TTL is gone.
+    #[test]
+    fn lan_wanted_announces_keep_their_own_slots_and_forget_old_tokens() {
+        let mut demand = LanDemand::default();
+        let mut announced = HashSet::new();
+        let mut now = 10_000;
+        demand.want(&[lan_token_of(1), lan_token_of(2)], now);
+        let (key, _) = demand
+            .next(now, &announced, vec![[2; 32]], || vec![[1; 32]])
+            .expect("a file to announce");
+        assert_eq!(key, [2; 32], "an owned file goes first");
+        announced.insert(key);
+        demand.landed(key, true);
+        for n in 10..(10 + LAN_SLOTS as u8) {
+            now += LAN_GAP_MS;
+            demand.want(&[lan_token_of(n)], now);
+            let (key, evict) = demand
+                .next(now, &announced, Vec::new(), || vec![[n; 32]])
+                .expect("a file to announce");
+            if n == 10 + LAN_SLOTS as u8 - 1 {
+                assert_eq!(
+                    evict,
+                    Some([2; 32]),
+                    "the oldest LAN announcement makes room"
+                );
+                announced.remove(&[2; 32]);
+            } else {
+                assert_eq!(evict, None);
+            }
+            announced.insert(key);
+            demand.landed(key, true);
+        }
+        assert_eq!(demand.announced.len(), LAN_SLOTS);
+        // The cached copy of [1; 32] waited behind the owned file; its token expires.
+        now += LAN_DEMAND_TTL_MS + 1;
+        assert_eq!(
+            demand.next(now, &announced, Vec::new(), || vec![[1; 32]]),
+            None
+        );
+        assert!(demand.tokens.is_empty());
+    }
+
+    /// App `test/network-discovery-settle.test.js` ("a seeder that leaves before the flush ends
+    /// keeps the round from settling").
+    #[test]
+    fn a_seeder_that_leaves_before_the_flush_ends_keeps_the_round_from_settling() {
+        let mut rounds = LookupRounds::default();
+        let round = rounds.start(BLOB, TOPIC, []);
+        // The round connects to the seeder, which leaves before the flush ends.
+        rounds.note(SEEDER, &[TOPIC]);
+        rounds.note(SEEDER, &[TOPIC]);
+        rounds.settle(&BLOB, round, []);
+        assert!(
+            !settled(&rounds, &[]),
+            "a seeder lost before the flush ended keeps the blob discovering"
+        );
+        // A peer on another topic is no part of this round.
+        let round = rounds.start(BLOB, TOPIC, []);
+        rounds.note([4; 32], &[[5; 32]]);
+        rounds.settle(&BLOB, round, []);
+        assert!(settled(&rounds, &[]), "an unrelated peer does not count");
+        // A dropped lookup's round never settles.
+        let round = rounds.start(BLOB, TOPIC, []);
+        rounds.end(&BLOB);
+        rounds.settle(&BLOB, round, []);
+        assert!(
+            rounds.verdict(&BLOB).is_none(),
+            "a dropped lookup never settles"
+        );
+    }
 
     /// A node announces only what it published: the title being watched is looked up, so the DHT
     /// (and a LAN peer who hears the lookup's hashed topic) never learns this address holds it.
@@ -3038,6 +3832,86 @@ mod tests {
             .expect("the network closes");
     }
 
+    /// The swarm joins (`true`) and leaves (`false`) of `topic` so far.
+    fn swarm_topic_ops(topic: &[u8; 32]) -> Vec<bool> {
+        lock(&SWARM_TOPICS)
+            .iter()
+            .filter(|(held, _)| held == topic)
+            .map(|(_, join)| *join)
+            .collect()
+    }
+
+    /// Waits until the topic worker ran `count` swarm operations on `topic`, then lets any
+    /// operation still due land.
+    async fn swarm_topic_settled(topic: &[u8; 32], count: usize) -> Vec<bool> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while swarm_topic_ops(topic).len() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the topic worker runs the operations");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        swarm_topic_ops(topic)
+    }
+
+    /// Two sessions on one pairing topic, as a dialer's retry of an invite holds while the
+    /// attempt before it still ends: the first one's leave keeps the topic the second holds.
+    #[tokio::test]
+    async fn a_session_leave_keeps_the_topic_another_session_holds() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let topic = [0x5a; 32];
+        let first = network
+            .join_session_topic(topic, false, true)
+            .expect("a public session");
+        swarm_topic_settled(&topic, 1).await;
+        let second = network
+            .join_session_topic(topic, false, true)
+            .expect("a public session");
+        first.leave();
+        let ops = swarm_topic_settled(&topic, 2).await;
+        assert_eq!(
+            ops.last(),
+            Some(&true),
+            "the first session's leave left the topic the second holds: {ops:?}"
+        );
+        second.leave();
+        let ops = swarm_topic_settled(&topic, ops.len() + 1).await;
+        assert_eq!(
+            ops.last(),
+            Some(&false),
+            "the last session leaves the topic"
+        );
+        close_within(&network).await;
+    }
+
+    /// A watch link to the channel an eviction just dropped joins its swarm again. Left on a
+    /// task of its own, the eviction's leave ran after the rejoin found the topic still held,
+    /// and took the topic out of the map, the swarm and the watch-link list.
+    #[tokio::test]
+    async fn a_watch_link_reopened_after_its_eviction_keeps_its_swarm() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let keys: Vec<[u8; 32]> = (0..=MAX_EPHEMERAL_SOURCES)
+            .map(|i| [0xe0 + i as u8; 32])
+            .collect();
+        for key in &keys {
+            assert!(network.join_ephemeral_source(*key));
+        }
+        // The last join evicted keys[0]: open it again before the eviction's work could run.
+        assert!(network.join_ephemeral_source(keys[0]));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let id = format!("source-swarm:{}", hex(&keys[0]));
+        assert!(
+            lock(&network.overlay_topics).contains_key(&id),
+            "the eviction's leave dropped the topic of the reopened watch link"
+        );
+        assert!(
+            lock(&network.ephemeral_sources).contains(&keys[0]),
+            "the eviction's leave dropped the reopened watch link"
+        );
+        close_within(&network).await;
+    }
+
     /// A connection that `network`'s replication serves, as `accept` attaches one, with the
     /// remote mux that keeps it open.
     fn scoped_test_conn(
@@ -3069,9 +3943,9 @@ mod tests {
         let key = hex(&peer);
 
         let left = network
-            .join_peer_with_handle(&key, true)
+            .join_peer_with_handle("cast", &key, true)
             .expect("a LAN-first join defers its public dial");
-        network.leave_peer(&key);
+        network.leave_peer("cast", &key);
         assert!(
             !fallback_dialed(left).await,
             "the fallback of a left peer does not dial"
@@ -3079,11 +3953,11 @@ mod tests {
         assert!(!lock(&network.explicit_peers).contains_key(&peer));
 
         let stale = network
-            .join_peer_with_handle(&key, true)
+            .join_peer_with_handle("cast", &key, true)
             .expect("a LAN-first join defers its public dial");
-        network.leave_peer(&key);
+        network.leave_peer("cast", &key);
         let fresh = network
-            .join_peer_with_handle(&key, true)
+            .join_peer_with_handle("cast", &key, true)
             .expect("a LAN-first join defers its public dial");
         assert!(
             !fallback_dialed(stale).await,
@@ -3094,6 +3968,89 @@ mod tests {
             "the fallback of the new join dials when no LAN peer connected"
         );
         assert!(lock(&network.explicit_peers).contains_key(&peer));
+
+        close_within(&network).await;
+    }
+
+    /// A pairing dial's end leaves the peer only with its last dial, and a peer that another
+    /// part of the node joined stays named.
+    #[tokio::test]
+    async fn a_pairing_dial_leaves_only_the_peer_it_named() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let key = hex(&[56u8; 32]);
+
+        network.join_peer("pair:join:1", &key, false);
+        network.join_peer("pair:join:2", &key, false);
+        network.leave_peer("pair:join:1", &key);
+        assert!(
+            network.is_explicit_peer(&key),
+            "the dial beside it still holds the peer"
+        );
+        network.leave_peer("pair:join:2", &key);
+        assert!(
+            !network.is_explicit_peer(&key),
+            "the last dial's end leaves the peer"
+        );
+
+        network.join_peer("node", &key, false);
+        network.join_peer("pair:join:3", &key, false);
+        network.leave_peer("pair:join:3", &key);
+        assert!(
+            network.is_explicit_peer(&key),
+            "a peer named elsewhere stays named"
+        );
+
+        close_within(&network).await;
+    }
+
+    /// Each part of the node that joins a peer leaves only its own join: pairing's end keeps
+    /// cast's join and its pending LAN-first fallback, whichever joined first, and the swarm
+    /// leaves the peer with its last owner.
+    #[tokio::test]
+    async fn a_peer_stays_joined_until_its_last_owner_leaves() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let key = hex(&[56u8; 32]);
+
+        // Pairing first, then cast.
+        network.join_peer("pair:join:1", &key, false);
+        let fallback = network
+            .join_peer_with_handle("cast", &key, true)
+            .expect("a LAN-first join defers its public dial");
+        network.leave_peer("pair:join:1", &key);
+        assert!(network.names_peer(&key), "pairing's end left cast's join");
+        assert!(
+            fallback_dialed(fallback).await,
+            "pairing's end cancelled cast's LAN-first fallback"
+        );
+        network.leave_peer("cast", &key);
+        assert!(
+            !network.names_peer(&key),
+            "the last owner's leave left the peer"
+        );
+
+        // Cast first, then pairing.
+        let fallback = network
+            .join_peer_with_handle("cast", &key, true)
+            .expect("a LAN-first join defers its public dial");
+        network.join_peer("pair:join:2", &key, false);
+        network.leave_peer("pair:join:2", &key);
+        assert!(network.names_peer(&key), "pairing's end left cast's join");
+        assert!(
+            fallback_dialed(fallback).await,
+            "pairing's end cancelled cast's LAN-first fallback"
+        );
+
+        // An owner that did not join the peer leaves nothing.
+        network.leave_peer("pair:join:3", &key);
+        assert!(
+            network.names_peer(&key),
+            "a leave without a join left the peer"
+        );
+        network.leave_peer("cast", &key);
+        assert!(
+            !network.names_peer(&key),
+            "the last owner's leave left the peer"
+        );
 
         close_within(&network).await;
     }
@@ -3395,5 +4352,58 @@ mod tests {
             "closing network must not register late connections"
         );
         network.close().await;
+    }
+
+    /// `peer.stream.destroy()`: a stall guard's reset of a public swarm connection, whose
+    /// transport close does nothing, still ends the connection: its mux and the replication
+    /// channels on it close, the peer sees the stream end, and the disconnect listeners run.
+    #[tokio::test]
+    async fn reset_connection_destroys_a_public_swarm_connection() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let peer = [57u8; 32];
+        let gone = Arc::new(tokio::sync::Notify::new());
+        let unlisten = network.on_disconnect(Arc::new({
+            let gone = gone.clone();
+            move |left| {
+                if left == peer {
+                    gone.notify_one();
+                }
+            }
+        }));
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let mux = Mux::new(
+            ar,
+            aw,
+            StreamInfo {
+                is_initiator: true,
+                ..StreamInfo::default()
+            },
+        );
+        let remote = Mux::new(br, bw, StreamInfo::default());
+        // As `accept` wires a public swarm connection: no transport close of its own.
+        let conn = network.wire(
+            mux,
+            peer,
+            false,
+            false,
+            Box::new(|| {}),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+
+        network.reset_connection(Arc::as_ptr(&conn.0) as u64);
+
+        tokio::time::timeout(Duration::from_secs(10), conn.mux().closed())
+            .await
+            .expect("the reset destroys the connection's mux");
+        tokio::time::timeout(Duration::from_secs(10), remote.closed())
+            .await
+            .expect("the peer sees the connection end");
+        tokio::time::timeout(Duration::from_secs(10), gone.notified())
+            .await
+            .expect("the disconnect listeners run");
+        unlisten();
+        close_within(&network).await;
     }
 }

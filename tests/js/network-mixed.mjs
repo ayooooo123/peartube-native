@@ -8,6 +8,7 @@
 //
 // Ops mirror the app's own API so a Rust test asserts the same things the JS tests assert.
 
+import './stdout-for-replies.mjs'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { dirname, join, resolve } from 'node:path'

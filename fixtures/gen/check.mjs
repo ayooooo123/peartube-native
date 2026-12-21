@@ -41,6 +41,7 @@ const sources = [
   { file: 'settings-reference.json', script: 'fixtures/gen/settings.mjs' },
   { file: 'similar-reference.json', script: 'fixtures/gen/similar.mjs' },
   { file: 'soulseek-reference.json', script: 'fixtures/gen/soulseek.mjs' },
+  { file: 'storage-format-reference.json', script: 'fixtures/gen/storage-format.mjs' },
   { file: 'tags-reference.json', script: 'fixtures/gen/tags.mjs' }
 ]
 

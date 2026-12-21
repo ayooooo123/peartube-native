@@ -29,7 +29,8 @@ use super::media::Media;
 use super::pairing::{PairLimiter, ReceiverIdentity, random_hex, safe_equal};
 use super::state::{self, CastState, num, report_patch, truthy};
 use super::traits::{
-    CastPeer, ChangeSink, ClearCacheOptions, CommandSink, LanEndpoint, PeerConn, PeerStatus,
+    CastPeer, ChangeSink, ClearCacheOptions, CommandSink, HolderStop, LanEndpoint, PeerConn,
+    PeerStatus,
 };
 use super::{CastError, LOW_DISK_BOOT_BYTES, LOW_DISK_STREAM_BYTES, REMEMBERED_STREAMS, disk};
 use crate::control_protocol::Body as Payload;
@@ -88,11 +89,34 @@ impl Default for ReceiverOptions {
     }
 }
 
+/// A load the TV shows no sign of playing for this long ends: no state report from its player and
+/// no read of its film. The TV's players and the desktop's video player report at least every
+/// 1.2 s, paused too.
+const LOAD_IDLE: Duration = Duration::from_secs(120);
+
 /// A load's resolved media, before it becomes the active stream.
 struct Prepared {
+    /// Which load this is (`loads` when it began).
+    load: u64,
     entry: Value,
     mode: &'static str,
     stream_url: String,
+    /// The node's own key for the film: a player on the media session reads it like any library
+    /// entry.
+    media_key: Option<String>,
+}
+
+/// What the load now playing reads, and whether the TV still plays it.
+struct LoadState {
+    /// The command seq of the load now playing (`0`: none); the player's reports that end it name
+    /// it.
+    seq: u64,
+    /// When the TV last showed it plays the current load.
+    seen_at: Instant,
+    /// The active stream's last read, HTTP and media session, as the steer tick saw it.
+    last_read: String,
+    /// Stops reading from the peers the loaded link names as holding the film.
+    holders: Vec<HolderStop>,
 }
 
 struct Inner {
@@ -107,6 +131,9 @@ struct Inner {
     active: Mutex<Option<Arc<Media>>>,
     streams: Mutex<Vec<Arc<Media>>>,
     seq: AtomicU64,
+    /// Counts loads and stops, so a load another one or a stop overtook dials no one.
+    loads: AtomicU64,
+    load: Mutex<LoadState>,
     controls: Mutex<Vec<Control>>,
     subscribers: Mutex<Vec<Control>>,
     // Per queued subscriber: whether a newer state arrived while waiting for drain.
@@ -341,8 +368,52 @@ impl Inner {
             .cloned()
     }
 
-    async fn prepare_media_load(self: &Arc<Self>, cmd: &Value) -> Result<Prepared, CastError> {
+    /// `endLoad`: ends what the current load reads: the peers its link names as holders (with
+    /// their busy-relay retries) and its read-ahead. Every place that ends or replaces the load
+    /// calls this.
+    fn end_load(&self) {
+        let holders = {
+            let mut load = lock(&self.load);
+            load.seq = 0;
+            std::mem::take(&mut load.holders)
+        };
+        for leave in holders {
+            leave();
+        }
         *lock(&self.active) = None;
+    }
+
+    /// A load that fails before it plays leaves the holders it joined: it never gets a seq, so the
+    /// idle check never ends it. A newer load or a stop already left them (`end_load`), and the
+    /// holders are then the newer load's own.
+    fn leave_failed_load(&self, load: u64) {
+        let holders = {
+            let mut current = lock(&self.load);
+            if self.loads.load(Ordering::Acquire) != load {
+                return;
+            }
+            std::mem::take(&mut current.holders)
+        };
+        for leave in holders {
+            leave();
+        }
+    }
+
+    /// `checkLoad`: a load that a newer load, a stop or close overtook while it waited goes no
+    /// further: it must not install its film or start the player after them.
+    fn check_load(&self, load: u64) -> Result<(), CastError> {
+        if self.loads.load(Ordering::Acquire) != load || self.closing.load(Ordering::Acquire) {
+            return Err(CastError::new(
+                "A newer load or stop replaced this one",
+                409,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn prepare_media_load(self: &Arc<Self>, cmd: &Value) -> Result<Prepared, CastError> {
+        let load = self.loads.fetch_add(1, Ordering::AcqRel) + 1;
+        self.end_load();
         let entry = load_entry(cmd);
         let magnet = cmd
             .get("magnetUrl")
@@ -359,20 +430,22 @@ impl Inner {
                 ));
             }
             return Ok(Prepared {
+                load,
                 entry,
                 mode: "http",
                 stream_url: magnet.to_owned(),
+                media_key: None,
             });
         }
         let watch = if magnet.starts_with("peartube://watch/") {
             match parse_uri(magnet) {
-                Ok(ParsedUri::Watch { entry, .. }) => Some(entry),
+                Ok(ParsedUri::Watch { entry, peers, .. }) => Some((entry, peers)),
                 _ => None,
             }
         } else {
             None
         };
-        let Some(watch) = watch else {
+        let Some((watch, peers)) = watch else {
             return Err(CastError::bad_request(
                 "A cast load needs a peartube://watch link or HTTP stream URL",
             ));
@@ -396,10 +469,30 @@ impl Inner {
                     keep_blobs_hex: keep,
                 })
                 .await;
+            self.check_load(load)?;
         }
         *lock(&self.last_loaded_blobs) = blobs.clone();
-        self.peer.open_uri(magnet, true).await?;
-        let core = self.peer.blob_core(&blobs).await?;
+        let opened = self.peer.open_uri(magnet, true).await?;
+        {
+            // Checked under the lock `end_load` takes, so a newer load or stop frees these too.
+            let mut current = lock(&self.load);
+            self.check_load(load)?;
+            // A link without a channel names the relays that answered the sender's global search
+            // with this film; they hold it whole. Read from until the next load, a stop or close,
+            // and only for this file.
+            current.holders = peers
+                .iter()
+                .map(|hex| self.peer.join_holder(hex, &watch))
+                .collect();
+        }
+        let core = match self.peer.blob_core(&blobs).await {
+            Ok(core) => core,
+            Err(err) => {
+                self.leave_failed_load(load);
+                return Err(err);
+            }
+        };
+        self.check_load(load)?;
         let token = random_hex(16);
         let media = Arc::new(Media::new(
             token.clone(),
@@ -413,6 +506,7 @@ impl Inner {
         self.remember_stream(media.clone());
         *lock(&self.active) = Some(media);
         Ok(Prepared {
+            load,
             entry,
             mode: if self.peer.private_routing() {
                 "private-p2p"
@@ -420,6 +514,11 @@ impl Inner {
                 "p2p"
             },
             stream_url: format!("http://127.0.0.1:{}/cast/v1/p2p/{token}", self.port()),
+            media_key: opened
+                .as_ref()
+                .and_then(|opened| opened.entry.get("key"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
     }
 
@@ -442,6 +541,7 @@ impl Inner {
                 Some(media) => media.cached_bytes().await,
                 None => 0,
             };
+            self.check_load(prepared.load)?;
             let status = self.peer.status();
             let p2p_peers = status.peers + status.lan_peers;
             let mut patch = Map::new();
@@ -461,14 +561,23 @@ impl Inner {
             patch.insert("subtitle".into(), Value::Null);
             patch.insert("error".into(), Value::Null);
             self.update_state(patch);
-            let full = json!({
-                "seq": self.seq.fetch_add(1, Ordering::AcqRel) + 1,
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            {
+                let mut load = lock(&self.load);
+                load.seq = seq;
+                load.seen_at = Instant::now();
+            }
+            let mut full = json!({
+                "seq": seq,
                 "action": "load",
                 "entry": prepared.entry,
                 "mode": prepared.mode,
                 "streamUrl": prepared.stream_url,
                 "startPositionMs": start_position_ms
             });
+            if let Some(media_key) = prepared.media_key {
+                full["mediaKey"] = json!(media_key);
+            }
             if let Some(on_command) = self.on_command.as_ref() {
                 on_command(full);
             }
@@ -476,7 +585,8 @@ impl Inner {
         }
         if action == "stop" {
             // Keep the cached video in Corestore, so this TV remains a normal swarm peer.
-            *lock(&self.active) = None;
+            self.loads.fetch_add(1, Ordering::AcqRel);
+            self.end_load();
             let full = json!({
                 "seq": self.seq.fetch_add(1, Ordering::AcqRel) + 1,
                 "action": "stop"
@@ -631,7 +741,14 @@ impl Inner {
         // Only the playing load has a duration; another stream's is its own average bitrate.
         let duration_ms = duration.filter(|_| active).map(|value| value as u64);
         let rate = media.rate(duration_ms);
-        let playhead = media.lead_byte(&state, duration_ms);
+        // A player reading the blocks over the media session is no HTTP reader: the node knows
+        // the byte it last read.
+        let direct = if media.reader_count() == 0 {
+            self.peer.stream_progress(&media.core_key_hex)
+        } else {
+            None
+        };
+        let playhead = direct.unwrap_or_else(|| media.lead_byte(&state, duration_ms));
         media.steer_window(free, rate, playhead);
         let Some(plan) = super::media::evict_plan(free, rate, playhead) else {
             return;
@@ -669,6 +786,7 @@ impl Inner {
         if self.steering.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.check_load_idle();
         let streams = lock(&self.streams).clone();
         let active = lock(&self.active).clone();
         super::media::steer_newest_first(
@@ -684,6 +802,29 @@ impl Inner {
         )
         .await;
         self.steering.store(false, Ordering::Release);
+    }
+
+    /// A player reading the film, over HTTP or the media session, plays the load; a load the TV
+    /// shows no sign of playing for `LOAD_IDLE` ends.
+    fn check_load_idle(&self) {
+        let active = lock(&self.active).clone();
+        let mut load = lock(&self.load);
+        if let Some(media) = active {
+            let read = format!(
+                "{:?}:{:?}",
+                media.last_reader_at(),
+                self.peer.stream_progress(&media.core_key_hex)
+            );
+            if read != load.last_read {
+                load.seen_at = Instant::now();
+            }
+            load.last_read = read;
+        }
+        let idle = load.seq != 0 && load.seen_at.elapsed() > LOAD_IDLE;
+        drop(load);
+        if idle {
+            self.end_load();
+        }
     }
 
     /// The status loop's peer/cache counters while something plays.
@@ -883,7 +1024,9 @@ impl Receiver {
         let identity = ReceiverIdentity::load_or_create(&options.storage, &options.name)
             .map_err(|error| CastError::bad_request(error.to_string()))?;
         let peer_root =
-            disk::resolve_peer_storage(options.peer_storage.as_deref(), &options.storage).await;
+            disk::resolve_peer_storage(options.peer_storage.as_deref(), &options.storage)
+                .await
+                .map_err(CastError::bad_request)?;
         let public_key = peer.peer_key();
         peer.join_lan_topic("cast", cast_lan_topic());
         let inner = Arc::new(Inner {
@@ -898,6 +1041,13 @@ impl Receiver {
             active: Mutex::new(None),
             streams: Mutex::new(Vec::new()),
             seq: AtomicU64::new(0),
+            loads: AtomicU64::new(0),
+            load: Mutex::new(LoadState {
+                seq: 0,
+                seen_at: Instant::now(),
+                last_read: String::new(),
+                holders: Vec::new(),
+            }),
             controls: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
             backpressured: Mutex::new(HashMap::new()),
@@ -1011,6 +1161,22 @@ impl Receiver {
         if !patch.is_object() {
             return self.inner.state();
         }
+        // The player stopped (idle) or could not start (failed). A report that names its load by
+        // `seq` ends only that load: it frees the peers read for it and stops reading ahead, and a
+        // report for an older load changes nothing. One without `seq`, from an older player, acts
+        // as before.
+        let ends = patch.get("idle").is_some_and(truthy) || patch.get("failed").is_some_and(truthy);
+        let seq = patch.get("seq").filter(|seq| !seq.is_null());
+        {
+            let mut load = lock(&self.inner.load);
+            if seq.is_some_and(|seq| num(seq) != load.seq as f64) {
+                return self.inner.state();
+            }
+            load.seen_at = Instant::now();
+        }
+        if ends && seq.is_some() {
+            self.inner.end_load();
+        }
         if patch.get("idle").is_some_and(truthy) {
             *lock(&self.inner.active) = None;
             // `updateState(idleCastState())` again: a spread, not a replacement.
@@ -1044,11 +1210,11 @@ impl Receiver {
         for timer in std::mem::take(&mut *lock(&self.inner.timers)) {
             timer.abort();
         }
-        *lock(&self.inner.active) = None;
         for media in lock(&self.inner.streams).iter() {
             media.clear_window();
         }
         lock(&self.inner.streams).clear();
+        self.inner.end_load();
         if let Some(ad) = lock(&self.inner.ad).take() {
             ad.stop();
         }
@@ -1088,6 +1254,444 @@ pub fn receiver_key_pair_json(storage: &Path) -> Result<Value, CastError> {
 mod tests {
     use super::*;
     use crate::cast::records::{DiscoveredReceiver, SavedReceiver, SavedReceivers};
+    use crate::cast::traits::{EvictOptions, LanAddress, OpenedMedia};
+    use futures_util::future::BoxFuture;
+    use hypercore::Core;
+
+    /// A node whose `open_uri` waits until the test lets it go, and that records the holders a
+    /// load reads from and leaves.
+    struct SlowPeer {
+        connection: Mutex<Option<PeerConn>>,
+        gate: tokio::sync::Semaphore,
+        joined: Mutex<Vec<String>>,
+        left: Arc<Mutex<Vec<String>>>,
+        /// The film whose core does not open, once `core_gate` lets its open go.
+        failing_core: Option<String>,
+        core_gate: tokio::sync::Semaphore,
+        /// Told when the failing film's open starts waiting.
+        core_waiting: tokio::sync::Notify,
+    }
+
+    impl SlowPeer {
+        fn new(opens: usize) -> Arc<Self> {
+            Arc::new(Self::build(opens, None, 0))
+        }
+
+        fn failing_core(blobs: &str, core_opens: usize) -> Arc<Self> {
+            Arc::new(Self::build(16, Some(blobs.to_owned()), core_opens))
+        }
+
+        fn build(opens: usize, failing_core: Option<String>, core_opens: usize) -> Self {
+            Self {
+                connection: Mutex::default(),
+                gate: tokio::sync::Semaphore::new(opens),
+                joined: Mutex::default(),
+                left: Arc::default(),
+                failing_core,
+                core_gate: tokio::sync::Semaphore::new(core_opens),
+                core_waiting: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    struct SenderConn(protomux::Mux);
+
+    impl crate::cast::traits::PeerConnection for SenderConn {
+        fn id(&self) -> u64 {
+            1
+        }
+        fn remote_public_key(&self) -> String {
+            "22".repeat(32)
+        }
+        fn is_lan(&self) -> bool {
+            true
+        }
+        fn destroyed(&self) -> bool {
+            self.0.is_destroyed()
+        }
+        fn mux(&self) -> protomux::Mux {
+            self.0.clone()
+        }
+        fn closed(&self) -> BoxFuture<'static, ()> {
+            let mux = self.0.clone();
+            Box::pin(async move { mux.closed().await })
+        }
+        fn close(&self) {
+            self.0.destroy();
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_stop_keeps_the_accepted_load_until_dispatch() {
+        use crate::cast::{CastController, ControllerOptions};
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+        let limit = Duration::from_secs(3);
+        for control in [false, true] {
+            let storage = tempfile::tempdir().expect("storage");
+            let receiver = Arc::new(
+                Receiver::start(ReceiverOptions {
+                    storage: storage.path().to_owned(),
+                    port: 0,
+                    peer: Some(SlowPeer::new(0)),
+                    ..Default::default()
+                })
+                .await
+                .expect("receiver"),
+            );
+            let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+            let peer = SlowPeer::new(0);
+            *lock(&peer.connection) = Some(Arc::new(SenderConn(protomux::Mux::new(
+                ar,
+                aw,
+                Default::default(),
+            ))));
+            let mux = protomux::Mux::new(br, bw, Default::default());
+            let loaded = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let handler: RequestHandler = {
+                let tv = receiver.clone();
+                let loaded = loaded.clone();
+                let release = release.clone();
+                Arc::new(move |_, body, _| {
+                    let tv = tv.clone();
+                    let loaded = loaded.clone();
+                    let release = release.clone();
+                    Box::pin(async move {
+                        let Payload::CastCommand(command) = body else {
+                            return Ok(state_to_wire(&tv.state()).into());
+                        };
+                        let request = command_from_wire(command);
+                        let state = tv.command(&request).await.map_err(|e| e.message)?;
+                        if request["action"] == "load" {
+                            loaded.notify_one();
+                            timeout(limit, release.notified())
+                                .await
+                                .expect("Load released");
+                        }
+                        Ok(state_to_wire(&state).into())
+                    })
+                })
+            };
+            let _server = serve_control(
+                &mux,
+                ControlHandlers {
+                    on_request: Some(handler),
+                    ..Default::default()
+                },
+            );
+            let mut saved = SavedReceivers::default();
+            saved.set(SavedReceiver {
+                id: "tv".into(),
+                name: "TV".into(),
+                public_key: "22".repeat(32),
+                token: "t".into(),
+            });
+            saved.save(storage.path()).expect("saved");
+            let cast = Arc::new(
+                CastController::start(ControllerOptions {
+                    storage: storage.path().to_owned(),
+                    get_node: Arc::new(move || Some(peer.clone())),
+                    ..Default::default()
+                })
+                .await
+                .expect("controller"),
+            );
+            let (intent, record_stop) =
+                crate::backend::queued_cast_stop(control).expect("Play needs an ingress intent");
+            let sender = cast.clone();
+            let load = tokio::spawn(crate::backend::CAST_INTENT.scope(intent, async move {
+                sender
+                    .cast_play(&json!({"receiverId":"tv","streamUrl":"https://media.example/A"}))
+                    .await
+            }));
+            timeout(limit, loaded.notified())
+                .await
+                .expect("Load delivered");
+            assert_eq!(receiver.state()["playing"], true);
+            record_stop();
+            release.notify_one();
+            let accepted = timeout(limit, load)
+                .await
+                .expect("Load reply")
+                .expect("task");
+            let stopped = if control {
+                cast.cast_control(&json!({"action":"stop"})).await
+            } else {
+                cast.cast_stop(true).await
+            };
+            assert_eq!(
+                receiver.state()["playing"],
+                false,
+                "queued Stop lost its channel"
+            );
+            accepted.expect("Load accepted before dispatch");
+            stopped.expect("Stop dispatched");
+            assert!(cast.status()["session"].is_null());
+            cast.close().await;
+            receiver.close().await;
+        }
+    }
+
+    impl CastPeer for SlowPeer {
+        fn peer_key(&self) -> String {
+            "11".repeat(32)
+        }
+        fn private_routing(&self) -> bool {
+            false
+        }
+        fn has_lan(&self) -> bool {
+            false
+        }
+        fn lan_endpoint(&self) -> Option<LanEndpoint> {
+            None
+        }
+        fn status(&self) -> PeerStatus {
+            PeerStatus::default()
+        }
+        fn join_lan_topic(&self, _id: &str, _topic: [u8; 32]) {}
+        fn peer_connections(&self) -> Vec<PeerConn> {
+            Vec::new()
+        }
+        fn on_connection(
+            &self,
+            _callback: Arc<dyn Fn(PeerConn) + Send + Sync>,
+        ) -> Box<dyn Fn() + Send + Sync> {
+            Box::new(|| {})
+        }
+        fn connect_peer(
+            &self,
+            _key: &str,
+            _owner: &str,
+            _lan: Option<LanAddress>,
+            _timeout: Duration,
+        ) -> BoxFuture<'_, Result<PeerConn, CastError>> {
+            Box::pin(async {
+                lock(&self.connection)
+                    .clone()
+                    .ok_or_else(|| CastError::bad_request("no peers here"))
+            })
+        }
+        fn open_uri(
+            &self,
+            _uri: &str,
+            _join_source: bool,
+        ) -> BoxFuture<'_, Result<Option<OpenedMedia>, CastError>> {
+            Box::pin(async {
+                let _permit = self.gate.acquire().await;
+                Ok(Some(OpenedMedia {
+                    action: "watch".into(),
+                    stream_url: None,
+                    entry: json!({ "key": "local:film" }),
+                    blob: None,
+                }))
+            })
+        }
+        fn blob_core(&self, blobs_hex: &str) -> BoxFuture<'_, Result<Option<Core>, CastError>> {
+            let fails = self.failing_core.as_deref() == Some(blobs_hex);
+            Box::pin(async move {
+                if !fails {
+                    return Ok(None);
+                }
+                self.core_waiting.notify_one();
+                let _permit = self.core_gate.acquire().await;
+                Err(CastError::new("The film's core did not open", 503))
+            })
+        }
+        fn clear_cache(&self, _opts: ClearCacheOptions) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn evict_behind(
+            &self,
+            _core_key_hex: &str,
+            _blob: BlobId,
+            _opts: EvictOptions,
+        ) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn find_entry(&self, _key: &str) -> BoxFuture<'_, Option<Value>> {
+            Box::pin(async { None })
+        }
+        fn search(&self, _id: &str) -> BoxFuture<'_, Vec<Value>> {
+            Box::pin(async { Vec::new() })
+        }
+        fn warm(&self, _raw: &Value) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn join_holder(&self, key_hex: &str, _entry: &crate::protocol::ParsedEntry) -> HolderStop {
+            lock(&self.joined).push(key_hex.to_owned());
+            let left = self.left.clone();
+            let key = key_hex.to_owned();
+            Box::new(move || lock(&left).push(key))
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    async fn slow_receiver(dir: &Path, peer: Arc<SlowPeer>) -> (Receiver, Arc<Mutex<Vec<Value>>>) {
+        let commands: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = commands.clone();
+        let receiver = Receiver::start(ReceiverOptions {
+            storage: dir.to_path_buf(),
+            port: 0,
+            peer: Some(peer),
+            on_command: Some(Arc::new(move |cmd| lock(&seen).push(cmd))),
+            ..ReceiverOptions::default()
+        })
+        .await
+        .expect("receiver starts");
+        (receiver, commands)
+    }
+
+    /// The film `test/cast-search-holder.test.js` casts: a global-search hit, with the relay that
+    /// answered it as its holder.
+    fn held_link(relay: &str) -> String {
+        film_link(&"ab".repeat(32), relay)
+    }
+
+    fn film_link(blobs: &str, relay: &str) -> String {
+        format!(
+            "peartube://watch/{blobs}:0:1:0:9?id=imdb%3Att0111161&title=Harbour%20Light&peers={relay}"
+        )
+    }
+
+    fn load_cmd(link: &str) -> Value {
+        json!({
+            "action": "load",
+            "entry": { "id": "imdb:tt0111161", "title": "Harbour Light" },
+            "magnetUrl": link
+        })
+    }
+
+    /// A load whose film's core does not open leaves the relays it joined: it never plays, so no
+    /// stop and no idle check would end it.
+    #[tokio::test]
+    async fn a_load_whose_film_does_not_open_leaves_its_holders() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let peer = SlowPeer::failing_core(&"ab".repeat(32), 1);
+        let (tv, commands) = slow_receiver(dir.path(), peer.clone()).await;
+        let relay = "cd".repeat(32);
+        let failed = tv.command(&load_cmd(&held_link(&relay))).await;
+        assert_eq!(failed.map_err(|error| error.status).err(), Some(503));
+        assert_eq!(*lock(&peer.joined), vec![relay.clone()]);
+        assert_eq!(*lock(&peer.left), vec![relay]);
+        assert!(
+            lock(&commands).iter().all(|cmd| cmd["action"] != "load"),
+            "the player never got the failed load"
+        );
+        tv.close().await;
+    }
+
+    /// A load whose film fails after a newer load replaced it leaves the newer load's relays.
+    #[tokio::test]
+    async fn a_failed_load_keeps_the_relays_of_the_load_that_replaced_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let peer = SlowPeer::failing_core(&"ab".repeat(32), 0);
+        let (tv, _commands) = slow_receiver(dir.path(), peer.clone()).await;
+        let tv = Arc::new(tv);
+        let old_relay = "cd".repeat(32);
+        let new_relay = "ef".repeat(32);
+        let failing = {
+            let tv = tv.clone();
+            let cmd = load_cmd(&held_link(&old_relay));
+            tokio::spawn(async move { tv.command(&cmd).await })
+        };
+        peer.core_waiting.notified().await;
+        tv.command(&load_cmd(&film_link(&"12".repeat(32), &new_relay)))
+            .await
+            .expect("newer load");
+        assert_eq!(*lock(&peer.left), vec![old_relay.clone()]);
+
+        peer.core_gate.add_permits(1);
+        let failed = failing.await.expect("load task");
+        assert_eq!(failed.map_err(|error| error.status).err(), Some(503));
+        assert_eq!(*lock(&peer.joined), vec![old_relay.clone(), new_relay]);
+        assert_eq!(
+            *lock(&peer.left),
+            vec![old_relay],
+            "the newer load still reads from its relay"
+        );
+        tv.close().await;
+    }
+
+    /// `a load that a stop overtook starts no playback` (`test/cast-search-holder.test.js`).
+    #[tokio::test]
+    async fn a_load_that_a_stop_overtook_starts_no_playback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let peer = SlowPeer::new(0);
+        let (tv, commands) = slow_receiver(dir.path(), peer.clone()).await;
+        let tv = Arc::new(tv);
+        let loading = {
+            let tv = tv.clone();
+            let cmd = json!({
+                "action": "load",
+                "entry": { "id": "imdb:tt0111161", "title": "Harbour Light" },
+                "magnetUrl": held_link(&"cd".repeat(32))
+            });
+            tokio::spawn(async move { tv.command(&cmd).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tv.command(&json!({ "action": "stop" }))
+            .await
+            .expect("stop");
+        peer.gate.add_permits(1);
+        let overtaken = loading.await.expect("load task");
+        let played: Vec<_> = lock(&commands)
+            .iter()
+            .filter(|cmd| cmd["action"] == "load")
+            .cloned()
+            .collect();
+        assert!(played.is_empty(), "the player never got the stopped load");
+        assert_eq!(
+            overtaken.map_err(|error| error.status).err(),
+            Some(409),
+            "A newer load or stop replaced this one"
+        );
+        assert_eq!(
+            tv.command(&json!({ "action": "status" }))
+                .await
+                .expect("status")["status"],
+            "idle"
+        );
+        assert!(lock(&peer.joined).is_empty(), "a stopped load dials no one");
+        tv.close().await;
+    }
+
+    /// `a stop the TV reports for the playing load closes the connection, an older or unnamed
+    /// one does not` (`test/cast-search-holder.test.js`), with the player's `mediaKey`.
+    #[tokio::test]
+    async fn a_reported_stop_ends_only_the_load_it_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let peer = SlowPeer::new(16);
+        let (tv, commands) = slow_receiver(dir.path(), peer.clone()).await;
+        let relay = "cd".repeat(32);
+        let load = json!({
+            "action": "load",
+            "entry": { "id": "imdb:tt0111161", "title": "Harbour Light" },
+            "magnetUrl": held_link(&relay)
+        });
+        tv.command(&load).await.expect("load");
+        let seq = {
+            let commands = lock(&commands);
+            let sent = commands.last().expect("the player got the load");
+            assert_eq!(sent["mediaKey"], "local:film");
+            sent["seq"].as_u64().expect("load seq")
+        };
+        assert_eq!(*lock(&peer.joined), vec![relay.clone()]);
+
+        tv.report_state(&json!({ "idle": true, "seq": seq + 7 }));
+        tv.report_state(&json!({ "failed": true }));
+        assert!(
+            lock(&peer.left).is_empty(),
+            "an older or unnamed stop keeps the relay"
+        );
+
+        tv.report_state(&json!({ "idle": true, "seq": seq }));
+        assert_eq!(*lock(&peer.left), vec![relay]);
+        assert_eq!(tv.state()["status"], "idle");
+        tv.close().await;
+    }
 
     /// `refreshMdns` returns without an advertisement when the receiver has no LAN host; the
     /// `h` fallback to `127.0.0.1` belongs to an injected adapter, which this port's host does

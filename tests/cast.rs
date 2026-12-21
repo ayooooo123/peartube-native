@@ -283,6 +283,7 @@ impl CastPeer for FakePeer {
     fn connect_peer(
         &self,
         key: &str,
+        _owner: &str,
         _lan: Option<LanAddress>,
         _timeout: Duration,
     ) -> BoxFuture<'_, Result<PeerConn, peartube_native::cast::CastError>> {

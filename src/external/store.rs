@@ -5,10 +5,11 @@
 //! Corestore; they sync across linked devices solely via the encrypted Account Autobee
 //! (`external:config`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1016,104 +1017,213 @@ fn needs_legacy_recovery(cfg: &ExternalConfig) -> bool {
 }
 
 fn inspect_config_file(file: &Path) -> ConfigFileState {
-    let meta = match fs::metadata(file) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // A quarantined file must stay blocked: a fresh read must not fall through to the
-            // default and silently overwrite the quarantined bytes. A failed lookup blocks too.
-            return match find_quarantine_backup(file) {
-                Ok(None) => ConfigFileState::Uninitialized,
-                Ok(Some(_)) | Err(_) => ConfigFileState::Corrupt,
-            };
-        }
-        // The destination's parent is a file, not a folder: recovery must not call this "corrupt"
-        // and swallow the write — the later write surfaces the real ENOTDIR.
-        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
-            return ConfigFileState::Uninitialized;
-        }
-        Err(_) => {
-            quarantine_corrupt_file(file);
-            return ConfigFileState::Corrupt;
-        }
-    };
-    if meta.len() == 0 {
+    // The destination's parent is a file, not a folder: recovery must not call this "corrupt" and
+    // swallow the write — the later write surfaces the real ENOTDIR.
+    if let Err(e) = fs::metadata(file)
+        && e.kind() == std::io::ErrorKind::NotADirectory
+    {
         return ConfigFileState::Uninitialized;
     }
-    let raw_text = match fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ConfigFileState::Uninitialized;
-        }
-        Err(_) => {
-            quarantine_corrupt_file(file);
-            return ConfigFileState::Corrupt;
-        }
-    };
-    if raw_text.trim().is_empty() {
-        return ConfigFileState::Uninitialized;
-    }
-    let raw_val = match serde_json::from_str::<Value>(&raw_text) {
-        Ok(v) => v,
-        Err(_) => {
-            quarantine_corrupt_file(file);
-            return ConfigFileState::Corrupt;
-        }
-    };
-    if !raw_val.is_object() {
-        quarantine_corrupt_file(file);
+
+    // Provider recovery can precede cast startup. Even loading a bad config can quarantine it.
+    if let Some(dir) = file.parent()
+        && let Err(err) = crate::storage_format::assert_storage_format(dir)
+    {
+        eprintln!("external config kept as found: {err}");
         return ConfigFileState::Corrupt;
     }
-    match merge_update(&ExternalConfig::default(), &raw_val, false) {
-        Ok(cfg) => ConfigFileState::Loaded(Box::new(cfg)),
-        Err(_) => {
-            quarantine_corrupt_file(file);
-            ConfigFileState::Corrupt
-        }
-    }
+    let loaded = load_json_state(
+        file,
+        || ConfigFileState::Uninitialized,
+        |bytes| {
+            let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+            if js_trim(text).is_empty() {
+                return Ok(ConfigFileState::Uninitialized);
+            }
+            let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+            if !value.is_object() {
+                return Err("external config must be an object".to_owned());
+            }
+            let cfg = merge_update(&ExternalConfig::default(), &value, false)
+                .map_err(|error| error.message)?;
+            Ok(ConfigFileState::Loaded(Box::new(cfg)))
+        },
+    );
+    loaded.unwrap_or_else(|error| {
+        eprintln!("external config load failed: {}", error.message());
+        ConfigFileState::Corrupt
+    })
 }
 
-pub(crate) fn quarantine_corrupt_file(path: &Path) {
-    // G3-compliant shared loader: atomic quarantine for corrupt/unreadable (not NotFound).
-    // Matches reviewed JS quarantineStateFile with unique name, dir sync; blocks silent defaults by moving the bad file aside before any default write.
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let dir = path.parent().unwrap_or(path);
-    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
-    let mut i = 0;
-    loop {
-        let suffix = if i == 0 {
-            format!("corrupt-{}", timestamp)
-        } else {
-            format!("corrupt-{}-{}", timestamp, i)
+// ==== Durable state-file quarantine (shared by every production state-file writer) ====
+//
+// Ported from the app's `src/state-file.js` (`readJsonState`, `writeJsonState`,
+// `quarantineStateFile`, `findQuarantineBackup`). Every JSON state file must load through
+// `load_json_state` and write through `write_json_state`, so a corrupt or unreadable file is
+// quarantined (or kept in place) and never silently overwritten with a default. The device + inode
+// of the file is captured before parsing so a quarantine can prove it still moves the same file —
+// never a replacement that a concurrent process installed after the read.
+
+/// Paths whose load failed in this process. Writes to them refuse until the path is recovered
+/// (a missing file with no `.corrupt-*` backup, or a successful load/write).
+static BLOCKED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn blocked_paths() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    BLOCKED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn block_path(path: &Path) {
+    blocked_paths().insert(path.to_path_buf());
+}
+
+fn unblock_path(path: &Path) {
+    blocked_paths().remove(path);
+}
+
+/// `explicitlyCleared`: paths whose block a recovery path cleared on purpose. A missing file is then
+/// a first run again, even with a `.corrupt-*` backup beside it, until the next load or write.
+static CLEARED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn cleared_paths() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    CLEARED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A failed load: writes refuse, and an earlier explicit clear no longer applies.
+fn fail_path(path: &Path) {
+    cleared_paths().remove(path);
+    block_path(path);
+}
+
+/// A good load or write: the path is recovered.
+fn recover_path(path: &Path) {
+    cleared_paths().remove(path);
+    unblock_path(path);
+}
+
+/// `clearStateFileBlock`: lets a recovery path (a derived cache, a regenerated key) write `path`
+/// again after its corrupt bytes were moved aside.
+pub(crate) fn clear_state_file_block(path: &Path) {
+    unblock_path(path);
+    cleared_paths().insert(path.to_path_buf());
+}
+
+/// Identity of the exact file that failed validation (device + inode on Unix), captured before
+/// parsing. Compared after the quarantine rename to prove the same file was moved.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ms: u128,
+}
+
+impl FileIdentity {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
         };
-        let qpath = dir.join(format!("{}.{}", base, suffix));
-        if !qpath.exists() {
-            if let Err(e) = fs::rename(path, &qpath) {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    return;
-                }
-                // quarantine failed; corrupt remains but load fails loudly in caller (no silent default)
-                return;
-            }
-            if let Err(_e) = fs::File::open(dir).and_then(|f| f.sync_all()) {
-                // Best-effort directory fsync: the rename already moved the corrupt file aside,
-                // so a missing dir sync only loses crash durability, never the quarantined bytes.
-            }
-            return;
-        }
-        i += 1;
-        if i > 100 {
-            return;
+        #[cfg(not(unix))]
+        let (dev, ino) = (0u64, 0u64);
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        Self {
+            dev,
+            ino,
+            size: meta.len(),
+            mtime_ms,
         }
     }
 }
 
-/// The newest `<file>.corrupt-*` backup beside `path`. Loaders consult it on a missing file so a
-/// quarantine survives repeat reads and a fresh restart. A folder or entry that cannot be read is an
-/// error, never "no backup": a caller that took it as "no backup" would create fresh state over it.
-pub(crate) fn find_quarantine_backup(path: &Path) -> std::io::Result<Option<PathBuf>> {
+/// `sameFileIdentity`: device + inode when both are known, otherwise size + mtime.
+fn same_file_identity(a: &FileIdentity, b: &FileIdentity) -> bool {
+    #[cfg(unix)]
+    {
+        if a.ino != 0 && b.ino != 0 {
+            return a.dev == b.dev && a.ino == b.ino;
+        }
+    }
+    a.size == b.size && a.mtime_ms == b.mtime_ms
+}
+
+/// Why a durable state-file load failed, mirroring the app's `StateFileError` codes.
+#[derive(Debug)]
+pub(crate) enum StateReadError {
+    /// The file exists but cannot be read (EACCES, EISDIR, EIO, ...). Kept in place; writes blocked.
+    Unreadable { source: std::io::Error },
+    /// The file was read but failed to parse/validate. Moved aside to `backup` (if any); writes blocked.
+    Corrupt {
+        backup: Option<PathBuf>,
+        message: String,
+    },
+    /// The file is missing but an earlier quarantine left `backup`; recovery is required first.
+    Quarantined { backup: PathBuf },
+}
+
+impl StateReadError {
+    fn corrupt(path: &Path, backup: Option<PathBuf>, message: impl Into<String>) -> Self {
+        let _ = path;
+        Self::Corrupt {
+            backup,
+            message: message.into(),
+        }
+    }
+
+    fn unreadable(source: std::io::Error) -> Self {
+        Self::Unreadable { source }
+    }
+
+    /// The backup that holds the bytes of `path` (the app's `quarantinePath`), when the bytes were
+    /// moved aside. `None` when the file stayed in place or no backup exists.
+    pub(crate) fn quarantine_path(&self, path: &Path) -> Option<&Path> {
+        match self {
+            Self::Corrupt {
+                backup: Some(backup),
+                ..
+            } => Some(backup),
+            Self::Quarantined { backup } if backup != path => Some(backup),
+            _ => None,
+        }
+    }
+
+    /// Human-readable message, mirroring the app's `StateFileError`.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Unreadable { source } => format!("Failed to read state file: {source}"),
+            Self::Corrupt { backup, message } => match backup {
+                Some(backup) => {
+                    format!(
+                        "Corrupt state file (moved aside to {}): {message}",
+                        backup.display()
+                    )
+                }
+                None => {
+                    format!("Corrupt state file (file kept in place): {message}")
+                }
+            },
+            Self::Quarantined { backup } => {
+                format!(
+                    "State file is quarantined awaiting recovery ({})",
+                    backup.display()
+                )
+            }
+        }
+    }
+}
+
+/// The newest `<name>.corrupt-*` backup for `path`, if any. A missing directory means no backup;
+/// any other directory-read failure is an error (fail closed, never "no backup").
+pub(crate) fn find_quarantine_backup(path: &Path) -> Result<Option<PathBuf>, StateReadError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let Some(base) = path.file_name().and_then(|name| name.to_str()) else {
         return Ok(None);
@@ -1122,11 +1232,11 @@ pub(crate) fn find_quarantine_backup(path: &Path) -> std::io::Result<Option<Path
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(StateReadError::unreadable(e)),
     };
     let mut newest = None;
     for entry in entries {
-        let entry = entry?;
+        let entry = entry.map_err(StateReadError::unreadable)?;
         if entry
             .file_name()
             .as_encoded_bytes()
@@ -1136,6 +1246,407 @@ pub(crate) fn find_quarantine_backup(path: &Path) -> std::io::Result<Option<Path
         }
     }
     Ok(newest)
+}
+
+/// The raw bytes of a state file that exists and was readable, with its identity.
+#[derive(Debug)]
+pub(crate) enum StateRead {
+    Missing,
+    Loaded {
+        bytes: Vec<u8>,
+        identity: FileIdentity,
+    },
+}
+
+/// Opens and reads `path` fully, capturing its identity. A missing file is `Missing` only when no
+/// `.corrupt-*` backup is present; a missing file with a backup is `Quarantined`, and any other
+/// read failure is `Unreadable` (the file stays in place and writes stay blocked).
+pub(crate) fn read_state_bytes(path: &Path) -> Result<StateRead, StateReadError> {
+    use std::io::Read;
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if cleared_paths().contains(path) {
+                unblock_path(path);
+                return Ok(StateRead::Missing);
+            }
+            return match find_quarantine_backup(path)? {
+                Some(backup) => {
+                    block_path(path);
+                    Err(StateReadError::Quarantined { backup })
+                }
+                None if blocked_paths().contains(path) => Err(StateReadError::Quarantined {
+                    backup: path.to_path_buf(),
+                }),
+                None => Ok(StateRead::Missing),
+            };
+        }
+        Err(e) => {
+            fail_path(path);
+            return Err(StateReadError::unreadable(e));
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            fail_path(path);
+            return Err(StateReadError::unreadable(e));
+        }
+    };
+    if meta.is_dir() {
+        fail_path(path);
+        return Err(StateReadError::unreadable(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "state file path is a directory",
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(1 << 20) as usize);
+    if let Err(e) = file.read_to_end(&mut bytes) {
+        fail_path(path);
+        return Err(StateReadError::unreadable(e));
+    }
+    Ok(StateRead::Loaded {
+        bytes,
+        identity: FileIdentity::of(&meta),
+    })
+}
+
+/// Loads a JSON state file through the durable quarantine. `on_missing` supplies the first-run
+/// default; `parse` deserializes and validates the bytes. A parse failure quarantines the file
+/// (moving it aside) and blocks writes until it is recovered.
+pub(crate) fn load_json_state<T>(
+    path: &Path,
+    on_missing: impl FnOnce() -> T,
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, StateReadError> {
+    match read_state_bytes(path)? {
+        StateRead::Missing => Ok(on_missing()),
+        StateRead::Loaded { bytes, identity } => match parse(&bytes) {
+            Ok(value) => {
+                recover_path(path);
+                Ok(value)
+            }
+            Err(message) => {
+                // The app records the write block before quarantining, so even a quarantine that
+                // cannot move the file still refuses every later write to it.
+                fail_path(path);
+                let backup = match quarantine_state_file(path, &identity, &bytes) {
+                    Ok(backup) => backup,
+                    Err(StateReadError::Corrupt {
+                        backup: Some(backup),
+                        ..
+                    }) => {
+                        // The file was moved aside, but the directory fsync failed: still block,
+                        // and report where the bytes were preserved.
+                        return Err(StateReadError::corrupt(
+                            path,
+                            Some(backup),
+                            format!("{message}; directory sync failed"),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(StateReadError::corrupt(
+                            path,
+                            None,
+                            format!("{message}; quarantine failed: {}", err.message()),
+                        ));
+                    }
+                };
+                Err(StateReadError::corrupt(path, backup, message))
+            }
+        },
+    }
+}
+
+/// `readJsonState(path, { quarantine: false })`: like [`load_json_state`], but a file that fails
+/// to parse stays in place, byte for byte, and writes to it refuse until it is recovered.
+pub(crate) fn load_json_state_in_place<T>(
+    path: &Path,
+    on_missing: impl FnOnce() -> T,
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, StateReadError> {
+    match read_state_bytes(path)? {
+        StateRead::Missing => Ok(on_missing()),
+        StateRead::Loaded { bytes, .. } => match parse(&bytes) {
+            Ok(value) => {
+                recover_path(path);
+                Ok(value)
+            }
+            Err(message) => {
+                fail_path(path);
+                Err(StateReadError::corrupt(path, None, message))
+            }
+        },
+    }
+}
+
+/// Atomically moves a corrupt state file out of `path` into a uniquely reserved
+/// `<path>.corrupt-<ts>` backup, proving (via `expected`) that it still moves the file that failed
+/// validation. When a concurrent process has already replaced the file, the read bytes are
+/// preserved in a backup instead of clobbering the replacement. Fails closed when the parent
+/// directory cannot be read or fsynced.
+pub(crate) fn quarantine_state_file(
+    path: &Path,
+    expected: &FileIdentity,
+    raw_bytes: &[u8],
+) -> Result<Option<PathBuf>, StateReadError> {
+    let timestamp = now_ms();
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+    // Publish the exact bytes before moving anything. Even a crash with a file in staging
+    // must not let the next open mistake a missing live path for first run.
+    let backup = write_unique_backup(path, timestamp, raw_bytes)?;
+    sync_dir_with_quarantine(dir, &backup)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if same_file_identity(&FileIdentity::of(&meta), expected) => {}
+        Ok(_) => return Ok(Some(backup)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(backup)),
+        Err(error) => return Err(StateReadError::unreadable(error)),
+    }
+
+    let stage_dir = create_exclusive_stage_dir(path)?;
+    let staged = stage_dir.join("data");
+    if let Err(error) = fs::rename(path, &staged) {
+        fs::remove_dir(&stage_dir).ok();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(Some(backup));
+        }
+        return Err(StateReadError::unreadable(error));
+    }
+    // An in-place repair can retain the inode. Never discard an unverified staged file.
+    let unchanged = fs::symlink_metadata(&staged)
+        .is_ok_and(|meta| same_file_identity(&FileIdentity::of(&meta), expected))
+        && fs::read(&staged).is_ok_and(|bytes| bytes == raw_bytes);
+    if !unchanged {
+        restore_staged_to_live(&staged, path, timestamp)?;
+    }
+    fs::remove_file(&staged).map_err(StateReadError::unreadable)?;
+    fs::remove_dir(&stage_dir).map_err(StateReadError::unreadable)?;
+    sync_dir_with_quarantine(dir, &backup)?;
+    Ok(Some(backup))
+}
+
+fn sync_dir_with_quarantine(dir: &Path, quarantine_path: &Path) -> Result<(), StateReadError> {
+    sync_parent_dir(dir).map_err(|e| StateReadError::Corrupt {
+        backup: Some(quarantine_path.to_path_buf()),
+        message: format!("directory sync failed: {e}"),
+    })
+}
+
+/// `syncParentDir`: a directory fsync is required for the rename to survive a crash; it fails
+/// closed. The app tolerates filesystems that cannot fsync a directory; those errnos are ignored.
+pub(crate) fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
+    let file = fs::File::open(dir)?;
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if dir_sync_unsupported(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn dir_sync_unsupported(error: &std::io::Error) -> bool {
+    // EINVAL, EBADF, EPERM, EISDIR, ENOSYS: directories that cannot be fsynced.
+    matches!(
+        error.raw_os_error(),
+        Some(code) if matches!(code, 22 | 9 | 1 | 21 | 78)
+    )
+}
+
+#[cfg(not(unix))]
+fn dir_sync_unsupported(_error: &std::io::Error) -> bool {
+    false
+}
+
+fn create_exclusive_stage_dir(path: &Path) -> Result<PathBuf, StateReadError> {
+    for _ in 0..10_000u32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut os = path.as_os_str().to_os_string();
+        os.push(format!(".quarantine-stage-{}-{seq}", std::process::id()));
+        let stage = PathBuf::from(os);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(StateReadError::unreadable(e)),
+        }
+    }
+    Err(StateReadError::corrupt(
+        path,
+        None,
+        "Could not allocate exclusive quarantine stage dir",
+    ))
+}
+
+fn write_unique_backup(
+    path: &Path,
+    timestamp: u64,
+    bytes: &[u8],
+) -> Result<PathBuf, StateReadError> {
+    let base = format!("{}.corrupt-{timestamp}", path.display());
+    for i in 0..=10_000u32 {
+        let candidate = if i == 0 {
+            PathBuf::from(&base)
+        } else {
+            PathBuf::from(format!("{base}-{i}"))
+        };
+        match write_raw_exclusive(&candidate, bytes) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(StateReadError::unreadable(e)),
+        }
+    }
+    Err(StateReadError::corrupt(
+        path,
+        None,
+        "Could not allocate unique quarantine path",
+    ))
+}
+
+/// `writeRawBytesExclusive`: create-new with mode 0600, write, fsync; removes the file on failure.
+fn write_raw_exclusive(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(dest)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(e) = result {
+        fs::remove_file(dest).ok();
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Never replace a newer live file. Preserve both replacements if a second writer won the race.
+fn restore_staged_to_live(
+    staged: &Path,
+    path: &Path,
+    timestamp: u64,
+) -> Result<(), StateReadError> {
+    match fs::hard_link(staged, path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes = fs::read(staged).map_err(StateReadError::unreadable)?;
+            write_unique_backup(path, timestamp, &bytes)?;
+        }
+        Err(error) => return Err(StateReadError::unreadable(error)),
+    }
+    sync_parent_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(StateReadError::unreadable)
+}
+
+/// Refuses a write when `path` is quarantined (a `.corrupt-*` backup exists, or this process
+/// already blocked it) or the existing target is unreadable/a directory.
+pub(crate) fn guard_state_write(path: &Path) -> Result<(), StateReadError> {
+    if blocked_paths().contains(path) {
+        let backup = find_quarantine_backup(path)?.unwrap_or_else(|| path.to_path_buf());
+        return Err(StateReadError::Quarantined { backup });
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                block_path(path);
+                return Err(StateReadError::unreadable(std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    "state file path is a directory",
+                )));
+            }
+            match fs::File::open(path) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    block_path(path);
+                    Err(StateReadError::unreadable(e))
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if cleared_paths().contains(path) {
+                return Ok(());
+            }
+            match find_quarantine_backup(path)? {
+                Some(backup) => {
+                    block_path(path);
+                    Err(StateReadError::Quarantined { backup })
+                }
+                None => Ok(()),
+            }
+        }
+        Err(e) => {
+            block_path(path);
+            Err(StateReadError::unreadable(e))
+        }
+    }
+}
+
+/// Durably writes a JSON state file (temp file + fsync + rename + directory fsync, mode 0600),
+/// refusing when the path is quarantined or its current target is unreadable. The caller appends
+/// the trailing newline that `writeJsonState` always adds.
+pub(crate) fn write_json_state(path: &Path, bytes: &[u8]) -> Result<(), StateReadError> {
+    write_json_state_mode(path, bytes, Some(0o600))
+}
+
+/// `writeJsonState` with the app's `mode` option: `None` creates the file with mode 0666 less the
+/// umask, as the app does when it passes no mode.
+pub(crate) fn write_json_state_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), StateReadError> {
+    #[cfg(not(unix))]
+    let _ = mode;
+    guard_state_write(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(StateReadError::unreadable)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+
+    let write = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode.unwrap_or(0o666));
+        }
+        let mut handle = options.open(&tmp)?;
+        handle.write_all(bytes)?;
+        handle.sync_all()?;
+        drop(handle);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            ignore_non_posix_chmod_error(fs::set_permissions(
+                &tmp,
+                fs::Permissions::from_mode(mode),
+            ))?;
+        }
+        fs::rename(&tmp, path)?;
+        sync_parent_dir(parent)
+    })();
+
+    if let Err(e) = write {
+        fs::remove_file(&tmp).ok();
+        return Err(StateReadError::unreadable(e));
+    }
+    recover_path(path);
+    Ok(())
 }
 
 fn serialize_config(cfg: &ExternalConfig) -> Result<String, ExternalError> {
@@ -1209,45 +1720,16 @@ fn merge_legacy_candidates(
 }
 
 fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| ExternalError::new(500, format!("Failed to create config dir: {e}")))?;
+    // Patch and sync can run long after open. Check the current target, not only the cached state.
+    if matches!(inspect_config_file(path), ConfigFileState::Corrupt) {
+        return Err(ExternalError::new(500, "External config needs recovery"));
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
-    let tmp = PathBuf::from(tmp_os);
-
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut handle = options.open(&tmp)?;
-        handle.write_all(text.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ignore_non_posix_chmod_error(
-                handle.set_permissions(fs::Permissions::from_mode(0o600)),
-            )?;
-        }
-        drop(handle);
-        fs::rename(&tmp, path)
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(ExternalError::new(
+    write_json_state(path, text.as_bytes()).map_err(|err| {
+        ExternalError::new(
             500,
-            format!("Failed to persist external config: {err}"),
-        ));
-    }
-    Ok(())
+            format!("Failed to persist external config: {}", err.message()),
+        )
+    })
 }
 
 pub struct ExternalStore {
@@ -2243,5 +2725,213 @@ mod tests {
             backup_content, corrupt_content,
             "original corrupt content preserved in backup; no silent default written"
         );
+    }
+
+    #[test]
+    fn corrupt_load_quarantines_exact_bytes_and_blocks_repeat_and_fresh_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("state.json");
+        let corrupt: &[u8] = b"{ not json ";
+        fs::write(&file, corrupt).expect("write corrupt");
+
+        let parse = |bytes: &[u8]| -> Result<Value, String> {
+            serde_json::from_slice(bytes).map_err(|err| err.to_string())
+        };
+
+        let first = load_json_state(&file, || Value::Null, parse).expect_err("corrupt load");
+        match &first {
+            StateReadError::Corrupt {
+                backup: Some(backup),
+                ..
+            } => assert_eq!(fs::read(backup).expect("read backup"), corrupt),
+            other => unreachable!("expected corrupt with backup, got {other:?}"),
+        }
+        assert!(!file.exists(), "corrupt file must be moved aside");
+
+        // A repeat read and a fresh read (no in-memory block, only the on-disk backup) both fail.
+        let second = load_json_state(&file, || Value::Null, parse).expect_err("repeat read");
+        assert!(matches!(second, StateReadError::Quarantined { .. }));
+        unblock_path(&file);
+        let third = load_json_state(&file, || Value::Null, parse).expect_err("fresh read");
+        assert!(matches!(third, StateReadError::Quarantined { .. }));
+    }
+
+    #[test]
+    fn write_is_blocked_after_corrupt_load_until_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("state.json");
+        fs::write(&file, b"not json").expect("write corrupt");
+        let parse = |bytes: &[u8]| -> Result<Value, String> {
+            serde_json::from_slice(bytes).map_err(|err| err.to_string())
+        };
+        let _ = load_json_state(&file, || Value::Null, parse).expect_err("corrupt load");
+
+        // A subsequent real mutation refuses instead of overwriting the quarantined bytes.
+        let write = write_json_state(&file, b"{\"ok\":true}\n").expect_err("blocked write");
+        assert!(matches!(write, StateReadError::Quarantined { .. }));
+
+        // Recovery: remove the backup and clear the block, then a write lands with exact bytes.
+        let backup = find_quarantine_backup(&file)
+            .expect("backup")
+            .expect("some backup");
+        fs::remove_file(backup).expect("remove backup");
+        unblock_path(&file);
+        write_json_state(&file, b"{\"ok\":true}\n").expect("recovered write");
+        assert_eq!(fs::read(&file).expect("read live"), b"{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn genuinely_missing_path_writes_and_reads_back_exactly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("state.json");
+        let parse = |bytes: &[u8]| -> Result<Value, String> {
+            serde_json::from_slice(bytes).map_err(|err| err.to_string())
+        };
+
+        let default = load_json_state(&file, || json!({ "default": true }), parse)
+            .expect("missing load returns default");
+        assert_eq!(default, json!({ "default": true }));
+
+        write_json_state(&file, b"{\"a\":1}\n").expect("first write");
+        assert_eq!(fs::read(&file).expect("read live"), b"{\"a\":1}\n");
+        let again = load_json_state(&file, || Value::Null, parse).expect("reload written file");
+        assert_eq!(again, json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn concurrent_replacement_is_not_moved_and_read_bytes_are_preserved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("state.json");
+        let original: &[u8] = b"{ corrupt ";
+        fs::write(&file, original).expect("write corrupt");
+
+        let StateRead::Loaded { bytes, identity } = read_state_bytes(&file).expect("read bytes")
+        else {
+            unreachable!("expected a loaded file");
+        };
+
+        // A concurrent process installs a replacement (a distinct inode) after our read.
+        let replacement: &[u8] = b"{\"replacement\":true}\n";
+        let staged = dir.path().join("replacement.tmp");
+        fs::write(&staged, replacement).expect("write replacement");
+        fs::rename(&staged, &file).expect("install replacement");
+
+        let backup = quarantine_state_file(&file, &identity, &bytes)
+            .expect("quarantine")
+            .expect("a backup");
+        assert_eq!(
+            fs::read(&file).expect("read live"),
+            replacement,
+            "the concurrent replacement must stay in place"
+        );
+        assert_eq!(
+            fs::read(&backup).expect("read backup"),
+            original,
+            "the bytes that failed validation are preserved"
+        );
+    }
+
+    #[test]
+    fn patch_and_sync_refuse_late_corruption_until_a_valid_reload() {
+        for sync_first in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = ExternalStore::open(dir.path());
+            let file = store.file_path();
+            let patch = json!({"ranking":{"maxResolution":"720p"},"updatedAt":100});
+            store.update(&patch).expect("initial write");
+            let original = fs::read(file).expect("saved config");
+            let next = json!({"ranking":{"maxResolution":"1080p"},"updatedAt":200});
+            fs::write(file, b"[]").expect("corrupt after open");
+            if sync_first {
+                assert!(!store.import_from_sync(&next));
+            } else {
+                assert_eq!(store.update(&next).expect_err("corrupt patch").status, 500);
+            }
+            assert_eq!(store.get().ranking.max_resolution, "720p");
+            assert!(!file.exists());
+            let backup = find_quarantine_backup(file).expect("scan").expect("backup");
+            unblock_path(file);
+            let fresh = ExternalStore::open(dir.path());
+            assert!(fresh.update(&next).is_err());
+            assert!(!fresh.import_from_sync(&next));
+            assert!(!file.exists());
+            assert_eq!(fs::read(&backup).expect("backup bytes"), b"[]");
+            fs::write(file, &original).expect("repair");
+            let recovered = ExternalStore::open(dir.path());
+            assert!(recovered.import_from_sync(&next));
+            assert_eq!(
+                ExternalStore::open(dir.path()).get().ranking.max_resolution,
+                "1080p"
+            );
+            assert_eq!(fs::read(backup).expect("retained backup"), b"[]");
+        }
+    }
+
+    #[test]
+    fn in_place_repair_and_competing_publication_preserve_each_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("state.json");
+        fs::write(&file, b"bad").expect("original");
+        let StateRead::Loaded { bytes, identity } = read_state_bytes(&file).expect("read") else {
+            unreachable!("expected live file")
+        };
+        fs::write(&file, b"{}").expect("repair in place");
+        let backup = quarantine_state_file(&file, &identity, &bytes)
+            .expect("preserve")
+            .expect("backup");
+        assert_eq!(fs::read(backup).expect("original"), b"bad");
+        assert_eq!(fs::read(&file).expect("live"), b"{}");
+
+        let staged = dir.path().join("staged");
+        fs::write(&staged, b"first").expect("first replacement");
+        let existing = write_unique_backup(&file, 42, b"previous").expect("collision");
+        restore_staged_to_live(&staged, &file, 42).expect("competing writers");
+        assert_eq!(fs::read(&file).expect("newest live"), b"{}");
+        assert_eq!(fs::read(existing).expect("existing backup"), b"previous");
+        assert_eq!(
+            fs::read(dir.path().join("state.json.corrupt-42-1")).expect("displaced"),
+            b"first"
+        );
+    }
+
+    #[test]
+    fn backup_inspection_failure_fails_closed() {
+        // A path whose parent is a regular file cannot be scanned for backups: fail closed, never
+        // "no backup" (which would let a write recreate a live file beside an unresolved backup).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("parent");
+        fs::write(&blocker, b"i am a file").expect("write blocker");
+        let file = blocker.join("state.json");
+        let err = find_quarantine_backup(&file).expect_err("read dir must fail closed");
+        assert!(matches!(err, StateReadError::Unreadable { .. }));
+    }
+
+    #[test]
+    fn read_state_distinguishes_unreadable_from_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("state.json");
+        fs::write(&file, b"{}").expect("write file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).expect("chmod");
+            if fs::File::open(&file).is_err() {
+                match read_state_bytes(&file).expect_err("unreadable") {
+                    StateReadError::Unreadable { .. } => {}
+                    other => unreachable!("expected unreadable, got {other:?}"),
+                }
+                assert!(
+                    file.exists(),
+                    "an unreadable file is kept in place, never moved aside"
+                );
+                // Restore so tempdir cleanup can proceed.
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("restore");
+            }
+        }
+        let missing = dir.path().join("absent.json");
+        assert!(matches!(
+            read_state_bytes(&missing).expect("missing"),
+            StateRead::Missing
+        ));
     }
 }

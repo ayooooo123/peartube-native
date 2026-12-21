@@ -28,7 +28,8 @@ use crate::account_apply::{
 };
 use crate::app_settings::js_number;
 use crate::control_channel::{
-    Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
+    Control, ControlHandlers, OpenHandler, RequestHandler, ServeHandle, Spec, open_channel,
+    serve_channel,
 };
 use crate::control_protocol::Body;
 use crate::mnemonic::Identity as VaultIdentity;
@@ -132,6 +133,32 @@ async fn select_namespace(
     Ok((ns, local_hex, has_local))
 }
 
+/// `storeSignsGenesis(ns, keyHex)`: this store already opened the base `key_hex` as its genesis
+/// writer, so Autobee recorded the genesis core as its own local writer. A store that joined
+/// records its own writer core there. A missing core is not created by the probe: a core created by
+/// key never learns its signer.
+async fn store_signs_genesis(ns: &Corestore, key_hex: &str) -> Result<bool, String> {
+    let Some(key) = parse_hex32(key_hex) else {
+        return Ok(false);
+    };
+    let discovery = hypercore::crypto::discovery_key(&key);
+    if !ns
+        .storage()
+        .has_core(&discovery)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    let mut opts = StoreGetOptions::key(key);
+    opts.inactive = true;
+    let core = ns.get(opts).await.map_err(|e| e.to_string())?;
+    let local = core.user_data("autobee/local");
+    core.close();
+    Ok(local
+        .map_err(|e| e.to_string())?
+        .is_some_and(|local| local[..] == key[..]))
+}
+
 /// The namespace's `local` core: its key, whether it has blocks, and its `referrer` (hex, or
 /// empty).
 pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String), String> {
@@ -147,6 +174,13 @@ pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String)
         .map(|bytes| hex_encode(&bytes))
         .unwrap_or_default();
     Ok((local_hex, has_local, ref_hex))
+}
+
+/// What a put or a delete wrote.
+struct Written {
+    slot_key: String,
+    rev: u64,
+    ts: u64,
 }
 
 /// `accountSyncStatus()` reply shape.
@@ -221,7 +255,11 @@ pub struct AccountOptions {
     pub storage: PathBuf,
     pub wal: bool,
     pub join: bool,
-    pub has_tracker: bool,
+    /// `opts.tracker`, trimmed and lowercase (empty when none).
+    pub tracker: String,
+    /// `opts.found`: "Create channel" names its own channel as the tracker and founds the account
+    /// too.
+    pub found: bool,
     pub blind_mirror_account: bool,
     pub account_key: String,
     pub account_auth_key: Option<[u8; 32]>,
@@ -256,11 +294,24 @@ struct State {
     current_topic: Option<[u8; 32]>,
     writer_cores: HashMap<String, Session>,
     auth_peers: HashSet<u64>,
-    pending_nonces: HashMap<u64, ([u8; 32], [u8; 32])>,
+    pending_nonces: HashMap<u64, PendingAuth>,
     served: HashMap<u64, ServeHandle>,
 }
 
 type ChangeListener = Box<dyn Fn() + Send + Sync>;
+
+/// The nonces of an auth that a peer began, and the session (bee) it began in.
+type PendingAuth = ([u8; 32], [u8; 32], Arc<Autobee>);
+
+/// An auth this device began on a connection under a session: on every way it ends, a restart
+/// that outran it starts it again (`reauth_if_stale`).
+struct ReauthOnEnd<'a>(&'a AccountSync, &'a ConnectionHandle, Arc<Autobee>);
+
+impl Drop for ReauthOnEnd<'_> {
+    fn drop(&mut self) {
+        self.0.reauth_if_stale(self.1, &self.2);
+    }
+}
 
 /// Private Account Sync Autobee subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +332,9 @@ pub struct AccountSync {
     /// notifications and rejects stale/provisional provider-config sync until pairing commits or
     /// rolls back.
     epoch: Mutex<AccountEpoch>,
+    /// `lockEpoch`: bumped by every vault lock before it waits for the lifecycle lock, so an open
+    /// that is still running stops before it joins the swarm.
+    lock_epoch: AtomicU64,
     changes: watch::Sender<u64>,
     listeners: Mutex<Vec<(u64, ChangeListener)>>,
     next_listener: AtomicU64,
@@ -358,6 +412,7 @@ impl AccountSync {
                 generation: 1,
                 provisional_owner: None,
             }),
+            lock_epoch: AtomicU64::new(0),
             changes,
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
@@ -468,22 +523,42 @@ impl AccountSync {
         None
     }
 
-    fn attach_replicated_conn(&self, conn: &ConnectionHandle) {
+    /// Lists `conn_id` among the authenticated peers of the open session, unless it is not
+    /// `session`, the one its auth began in: an auth that a close or a rollback outlived never
+    /// joins the session after it.
+    fn join_session(
+        &self,
+        conn_id: u64,
+        session: &Arc<Autobee>,
+    ) -> Option<(Corestore, Arc<Autobee>, Arc<WakeupSwarm>, bool)> {
+        let mut st = lock(&self.state);
+        let (Some(store), Some(bee), Some(wakeup)) =
+            (st.store.clone(), st.bee.clone(), st.wakeup.clone())
+        else {
+            return None;
+        };
+        if !Arc::ptr_eq(&bee, session) {
+            return None;
+        }
+        let inserted = st.auth_peers.insert(conn_id);
+        Some((store, bee, wakeup, inserted))
+    }
+
+    fn attach_replicated_conn(&self, conn: &ConnectionHandle, session: &Arc<Autobee>) -> bool {
         if conn.destroyed() {
-            return;
+            return false;
         }
         let conn_id = conn.id();
-        let (store, bee, inserted) = {
-            let mut st = lock(&self.state);
-            let (Some(store), Some(bee)) = (st.store.clone(), st.bee.clone()) else {
-                return;
-            };
-            let inserted = st.auth_peers.insert(conn_id);
-            (store, bee, inserted)
+        let Some((store, bee, wakeup, inserted)) = self.join_session(conn_id, session) else {
+            return false;
         };
         if inserted {
-            store.replicate(conn.mux());
-            bee.wakeup.add_stream(conn.mux());
+            self.host.network().replication().attach_secondary_store(
+                conn.mux(),
+                &store,
+                &wakeup,
+                |mux| bee.wakeup.add_stream(mux),
+            );
             let weak = self.weak.clone();
             let mux = conn.mux().clone();
             tokio::spawn(async move {
@@ -502,6 +577,7 @@ impl AccountSync {
             let _ = bee_update.update().await;
         });
         self.notify_change();
+        true
     }
 
     fn serve_auth_on_conn(&self, conn: &ConnectionHandle) {
@@ -515,11 +591,15 @@ impl AccountSync {
                 return;
             }
         }
+        // The session the served handshake began in.
+        let began: Arc<Mutex<Option<Arc<Autobee>>>> = Arc::default();
         let weak = self.weak.clone();
         let conn_for_handler = conn.clone();
+        let began_in = Arc::clone(&began);
         let on_request: RequestHandler = Arc::new(move |op, body, _ctrl: Control| {
             let weak = weak.clone();
             let conn = conn_for_handler.clone();
+            let began = Arc::clone(&began_in);
             Box::pin(async move {
                 let Some(acc) = weak.upgrade() else {
                     return Err("Account sync unavailable".to_owned());
@@ -529,18 +609,21 @@ impl AccountSync {
                         let Some(mut auth_key) = acc.auth_key_for_session() else {
                             return Err("Account sync unavailable".to_owned());
                         };
-                        let has_store = lock(&acc.state).store.is_some();
+                        let session = {
+                            let st = lock(&acc.state);
+                            st.bee.clone().filter(|_| st.store.is_some())
+                        };
                         let remote_pub = crate::traffic::Connection::remote_public_key(&conn);
-                        if !has_store || remote_pub.is_none() {
+                        let (Some(session), Some(remote_pub)) = (session, remote_pub) else {
                             auth_key.zeroize();
                             return Err("Account sync unavailable".to_owned());
-                        }
-                        let remote_pub = remote_pub.expect("checked above");
+                        };
                         let local_pub = acc.host.network().peer_key();
                         let nonce_b: [u8; 32] = rand::random();
+                        *lock(&began) = Some(session.clone());
                         lock(&acc.state)
                             .pending_nonces
-                            .insert(conn.id(), (nonce_a, nonce_b));
+                            .insert(conn.id(), (nonce_a, nonce_b, session));
                         let mac = compute_account_auth_mac(
                             &auth_key,
                             "resp",
@@ -569,7 +652,7 @@ impl AccountSync {
                         let Some(mut auth_key) = acc.auth_key_for_session() else {
                             return Ok(AccountAuthAck { ok: false }.into());
                         };
-                        let (Some((saved_a, saved_b)), Some(remote_pub)) =
+                        let (Some((saved_a, saved_b, session)), Some(remote_pub)) =
                             (saved, crate::traffic::Connection::remote_public_key(&conn))
                         else {
                             auth_key.zeroize();
@@ -595,14 +678,23 @@ impl AccountSync {
                         if !ct_eq_32(&expected, &mac) {
                             return Ok(AccountAuthAck { ok: false }.into());
                         }
-                        acc.attach_replicated_conn(&conn);
-                        Ok(AccountAuthAck { ok: true }.into())
+                        let ok = acc.attach_replicated_conn(&conn, &session);
+                        Ok(AccountAuthAck { ok }.into())
                     }
                     _ => Err("Unknown account auth op".to_owned()),
                 }
             })
         });
 
+        let on_close: OpenHandler = {
+            let weak = self.weak.clone();
+            let conn = conn.clone();
+            Arc::new(move |_: Control| {
+                if let (Some(acc), Some(session)) = (weak.upgrade(), lock(&began).take()) {
+                    acc.reauth_if_stale(&conn, &session);
+                }
+            })
+        };
         let handle = serve_channel(
             conn.mux(),
             &ACCOUNT_AUTH_SPEC,
@@ -611,7 +703,7 @@ impl AccountSync {
                 on_request: Some(on_request),
                 on_event: None,
                 on_open: None,
-                on_close: None,
+                on_close: Some(on_close),
             },
         );
         {
@@ -635,6 +727,25 @@ impl AccountSync {
         });
     }
 
+    /// A handshake begun under `session` that a restart outran attaches nothing, and the
+    /// restart's own auth found its channel still open: once that channel closed, auth starts
+    /// again under the current session.
+    fn reauth_if_stale(&self, conn: &ConnectionHandle, session: &Arc<Autobee>) {
+        let stale = {
+            let st = lock(&self.state);
+            st.store.is_some()
+                && !st.auth_peers.contains(&conn.id())
+                && st
+                    .bee
+                    .as_ref()
+                    .is_some_and(|bee| !Arc::ptr_eq(bee, session))
+        };
+        if stale && let Some(acc) = self.weak.upgrade() {
+            let conn = conn.clone();
+            tokio::spawn(async move { acc.initiate_auth_on_conn(conn, true).await });
+        }
+    }
+
     async fn initiate_auth_on_conn(&self, conn: ConnectionHandle, force: bool) {
         if conn.destroyed() {
             return;
@@ -642,18 +753,20 @@ impl AccountSync {
         let Some(mut auth_key) = self.auth_key_for_session() else {
             return;
         };
-        let ready = {
+        let session = {
             let st = lock(&self.state);
-            st.store.is_some() && !st.auth_peers.contains(&conn.id())
+            st.bee
+                .clone()
+                .filter(|_| st.store.is_some() && !st.auth_peers.contains(&conn.id()))
         };
-        let Some(remote_pub) = crate::traffic::Connection::remote_public_key(&conn) else {
+        let (Some(session), Some(remote_pub)) = (
+            session,
+            crate::traffic::Connection::remote_public_key(&conn),
+        ) else {
             auth_key.zeroize();
             return;
         };
-        if !ready {
-            auth_key.zeroize();
-            return;
-        }
+        let _reauth = ReauthOnEnd(self, &conn, session.clone());
         let local_pub = self.host.network().peer_key();
         if !force && local_pub <= remote_pub {
             auth_key.zeroize();
@@ -724,7 +837,7 @@ impl AccountSync {
             Ok(Body::AccountAuthAck(AccountAuthAck { ok: true }))
         );
         if ok {
-            self.attach_replicated_conn(&conn);
+            self.attach_replicated_conn(&conn, &session);
         }
         ctrl.close();
     }
@@ -851,6 +964,12 @@ impl AccountSync {
             c.close();
         }
         if let Some(wk) = wakeup {
+            if !self.host.closing() {
+                self.host
+                    .network()
+                    .replication()
+                    .detach_secondary_store(&wk);
+            }
             wk.destroy();
         }
         if let Some(bee) = bee {
@@ -899,7 +1018,17 @@ impl AccountSync {
                 return Ok(());
             }
         }
+        // A vault lock or a node close that lands during this open stops it before it keeps a
+        // store or joins the swarm.
+        let epoch = self.lock_epoch.load(Ordering::Acquire);
+        let cancelled = || self.host.closing() || self.lock_epoch.load(Ordering::Acquire) != epoch;
         self.close_unlocked().await;
+        if cancelled() {
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
 
         let acc_dir = self.opts.storage.join("account-store");
         let store = match Corestore::open_with_options(
@@ -917,7 +1046,14 @@ impl AccountSync {
                 return Err(err.to_string());
             }
         };
-        let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+        if cancelled() {
+            store.close().await;
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
+        let account_wakeup = self.host.network().replication().routed_wakeup_swarm();
 
         let vault_channel_key = id_vault.as_ref().map(|v| v.channel_key.clone());
         let (ns, local_hex, has_local) = match select_namespace(
@@ -938,21 +1074,43 @@ impl AccountSync {
                 return Err(err);
             }
         };
+        if cancelled() {
+            account_wakeup.destroy();
+            ns.close().await;
+            store.close().await;
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
 
         // The app also requires `!identity.isGuest()` here; a guest has no vault, so
-        // `use_founder` is already false for it.
-        let is_existing_founder = has_local && local_hex == target_acc_key;
-        let founded_vault_channel =
-            !founded.is_empty() && vault_channel_key.as_deref() == Some(founded.as_str());
+        // `use_founder` is already false for it. A Create retried over an account first opened
+        // by key founded it there, and that core never stores its signer.
+        let is_existing_founder = (has_local && local_hex == target_acc_key)
+            || match store_signs_genesis(&ns, &target_acc_key).await {
+                Ok(signs) => signs,
+                Err(err) => {
+                    account_wakeup.destroy();
+                    ns.close().await;
+                    store.close().await;
+                    if let Some(mut v) = id_vault.take() {
+                        v.zeroize();
+                    }
+                    return Err(err);
+                }
+            };
+        // A home relay or a content tracker does not join another device's account; a `tracker`
+        // naming this vault's own channel does, unless this start founds it ("Create channel").
+        let joining_own_channel = !self.opts.found
+            && !self.opts.tracker.is_empty()
+            && vault_channel_key.as_deref() == Some(self.opts.tracker.as_str());
         // `isNewFounder`: no `local` core yet, and not a device that pairing links (`join`).
-        // Port only: a device that founded its vault's channel is a new founder even with a
-        // `tracker`, which the native apps pass when they found a channel. The `local` check also
-        // holds for this rule, because the port marks a channel founded on any device that can
-        // write to it: a linked device that writes to the account as a joiner keeps its own core.
         let is_new_founder = !has_local
             && !self.opts.join
             && !join
-            && (founded_vault_channel || (!self.opts.has_tracker && founded.is_empty()));
+            && !joining_own_channel
+            && (founded.is_empty() || vault_channel_key.as_deref() == Some(founded.as_str()));
         let use_founder =
             !can_blind && id_vault.is_some() && (is_existing_founder || is_new_founder);
 
@@ -993,10 +1151,24 @@ impl AccountSync {
                 return Err(err.to_string());
             }
         };
+        if cancelled() {
+            if let Err(err) = bee.close().await {
+                eprintln!("closing the account bee of a cancelled open failed: {err}");
+            }
+            account_wakeup.destroy();
+            store.close().await;
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
 
+        // `signsGenesis(accountBee)`: a retried Create reopens a bootstrap first opened by key,
+        // whose session stays read-only, while its local writer signs the genesis core.
         if use_founder
             && bee.local.length() == 0
-            && bee.bootstrap.writable()
+            && bee.local.writable()
+            && *bee.local.key() == bee.key
             && let Some(v) = &id_vault
         {
             let init_op = json!({ "type": "init", "owner": v.owner_public_key });
@@ -1023,6 +1195,16 @@ impl AccountSync {
         }
         if let Some(mut v) = id_vault.take() {
             v.zeroize();
+        }
+        // The lock's or the close's cleanup waits behind this open, but the swarm can already be
+        // gone.
+        if cancelled() {
+            if let Err(err) = bee.close().await {
+                eprintln!("closing the account bee of a cancelled open failed: {err}");
+            }
+            account_wakeup.destroy();
+            store.close().await;
+            return Ok(());
         }
 
         let topic = account_topic(&target_acc_key).map_err(|e| e.to_string())?;
@@ -1073,6 +1255,7 @@ impl AccountSync {
 
     /// Called when the vault locks: closes the Account Sync store & Autobee immediately.
     pub async fn on_vault_lock(&self) {
+        self.lock_epoch.fetch_add(1, Ordering::AcqRel);
         let _guard = self.lifecycle.lock().await;
         self.close_unlocked().await;
     }
@@ -1133,6 +1316,21 @@ impl AccountSync {
         self.close_unlocked().await;
     }
 
+    /// Runs a pre-append read of the account view until it ends or the account closes. A read of
+    /// a block no peer serves waits with no limit; `appendOp` in `src/node/account.js` reads a view
+    /// snapshot that the closing session ends.
+    async fn until_closed<T>(&self, read: impl Future<Output = T>) -> Result<T, String> {
+        let mut read = std::pin::pin!(read);
+        loop {
+            if self.host.closing() || lock(&self.state).bee.is_none() {
+                return Err("Account sync closed before write was durable".to_owned());
+            }
+            if let Ok(done) = tokio::time::timeout(APPLIED_TIMEOUT, read.as_mut()).await {
+                return Ok(done);
+            }
+        }
+    }
+
     async fn append_op(&self, op: Value) -> Result<(), String> {
         self.append_op_with_generation(op, None).await
     }
@@ -1183,9 +1381,9 @@ impl AccountSync {
         // Pre-append `dry_run` guard: prevent invalid, unauthorized, or stale-rev no-op ops
         // from growing the account writer core.
         if writable {
-            let would_mutate = bee
-                .dry_run(vec![raw.clone()], false)
-                .await
+            let would_mutate = self
+                .until_closed(bee.dry_run(vec![raw.clone()], false))
+                .await?
                 .map_err(|e| e.to_string())?;
             if !would_mutate {
                 return Err(format!(
@@ -1193,18 +1391,16 @@ impl AccountSync {
                 ));
             }
         } else if bee.view.view().head().is_some_and(|head| head.length > 0)
-            && bee
-                .view
-                .view()
-                .get(b"meta/owner")
-                .await
+            && self
+                .until_closed(bee.view.view().get(b"meta/owner"))
+                .await?
                 .ok()
                 .flatten()
                 .is_some()
         {
-            let would_mutate = bee
-                .dry_run(vec![raw.clone()], true)
-                .await
+            let would_mutate = self
+                .until_closed(bee.dry_run(vec![raw.clone()], true))
+                .await?
                 .map_err(|e| e.to_string())?;
             if !would_mutate {
                 return Err(format!(
@@ -1239,11 +1435,9 @@ impl AccountSync {
         Ok(())
     }
 
-    async fn read_current_rev(&self, slot_key: &str) -> u64 {
-        let Some(bee) = lock(&self.state).bee.clone() else {
-            return 0;
-        };
-        applied(&bee).await;
+    /// `readCurrentRev(bee, slotKey)`: read from the Autobee that the write checked.
+    async fn read_current_rev(bee: &Autobee, slot_key: &str) -> u64 {
+        applied(bee).await;
         let path = format!("a/{slot_key}");
         let Ok(Some(entry)) = bee.view.view().get(path.as_bytes()).await else {
             return 0;
@@ -1275,99 +1469,106 @@ impl AccountSync {
         value: Value,
         expected_gen: Option<u64>,
     ) -> Result<AccountPutResult, String> {
-        self.check_generation(expected_gen)?;
-        if self.host.is_vault_locked() {
-            return Err("Vault is locked".to_owned());
-        }
-        if self.host.vault().is_none() {
-            return Err("Vault is locked".to_owned());
-        }
-        self.open().await?;
-        self.check_generation(expected_gen)?;
-        let Some(mut id_vault) = self.host.vault() else {
-            return Err("Vault is locked".to_owned());
-        };
-        let acc_key = lock(&self.state).account_key.clone();
-        if let Err(err) = self.check_generation(expected_gen) {
-            id_vault.zeroize();
-            return Err(err);
-        }
-        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
-        {
-            Ok(s) => s,
-            Err(err) => {
-                id_vault.zeroize();
-                return Err(err.to_string());
-            }
-        };
-        let rev = self.read_current_rev(&slot_key).await + 1;
-        let ts = now_ms();
-        let op = encrypt_account_value(
-            &id_vault.account_encryption_key,
-            &acc_key,
-            logical_key,
-            false,
-            Some(&value),
-            rev,
-            ts,
-            None,
-        );
-        id_vault.zeroize();
-        let op = op.map_err(|e| e.to_string())?;
-        let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-        self.append_op_with_generation(op_val, expected_gen).await?;
+        let written = self.write(logical_key, Some(&value), expected_gen).await?;
         Ok(AccountPutResult {
             key: logical_key.to_owned(),
-            slot_key,
-            rev,
-            ts,
+            slot_key: written.slot_key,
+            rev: written.rev,
+            ts: written.ts,
         })
     }
 
     /// Encrypts and appends a deletion tombstone `set` op (`d: true`, `rev = cur + 1`).
     pub async fn del(&self, logical_key: &str) -> Result<AccountDeleteResult, String> {
+        let written = self.write(logical_key, None, None).await?;
+        Ok(AccountDeleteResult {
+            key: logical_key.to_owned(),
+            slot_key: written.slot_key,
+            rev: written.rev,
+            ts: written.ts,
+            deleted: true,
+        })
+    }
+
+    /// `write(logicalKey, value, deleted)`: a put (`value`) or a tombstone (`None`). The write
+    /// belongs to the identity that is current when it starts; a close, a lock or a replaced
+    /// identity that lands during the open wait or the version read refuses it before any op is
+    /// appended.
+    async fn write(
+        &self,
+        logical_key: &str,
+        value: Option<&Value>,
+        expected_gen: Option<u64>,
+    ) -> Result<Written, String> {
+        if self.host.closing() {
+            return Err("Node closing".to_owned());
+        }
+        self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() {
             return Err("Vault is locked".to_owned());
         }
-        if self.host.vault().is_none() {
-            return Err("Vault is locked".to_owned());
-        }
-        self.open().await?;
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Vault is locked".to_owned());
         };
-        let acc_key = lock(&self.state).account_key.clone();
-        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
-        {
-            Ok(s) => s,
-            Err(err) => {
-                id_vault.zeroize();
-                return Err(err.to_string());
-            }
+        let result = self
+            .write_as(&id_vault, logical_key, value, expected_gen)
+            .await;
+        id_vault.zeroize();
+        result
+    }
+
+    async fn write_as(
+        &self,
+        id_vault: &VaultIdentity,
+        logical_key: &str,
+        value: Option<&Value>,
+        expected_gen: Option<u64>,
+    ) -> Result<Written, String> {
+        self.open().await?;
+        let (bee, acc_key) = {
+            let st = lock(&self.state);
+            (st.bee.clone(), st.account_key.clone())
         };
-        let rev = self.read_current_rev(&slot_key).await + 1;
+        let ensure_open = || -> Result<Arc<Autobee>, String> {
+            if self.host.closing() {
+                return Err("Node closing".to_owned());
+            }
+            let current_bee = lock(&self.state).bee.clone();
+            let current = (!self.host.is_vault_locked())
+                .then(|| self.host.vault())
+                .flatten();
+            let same_bee = matches!((&bee, &current_bee), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+            let Some(mut current) = current.filter(|_| same_bee) else {
+                return Err("Account sync unavailable while locked or suspended".to_owned());
+            };
+            let same_owner = current.account_key == id_vault.account_key;
+            current.zeroize();
+            if !same_owner {
+                return Err("Account changed during the write".to_owned());
+            }
+            self.check_generation(expected_gen)?;
+            Ok(current_bee.expect("checked above"))
+        };
+        let bee = ensure_open()?;
+        let slot_key = derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
+            .map_err(|err| err.to_string())?;
+        let rev = Self::read_current_rev(&bee, &slot_key).await + 1;
+        ensure_open()?;
         let ts = now_ms();
         let op = encrypt_account_value(
             &id_vault.account_encryption_key,
             &acc_key,
             logical_key,
-            true,
-            None,
+            value.is_none(),
+            value,
             rev,
             ts,
             None,
-        );
-        id_vault.zeroize();
-        let op = op.map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
         let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-        self.append_op(op_val).await?;
-        Ok(AccountDeleteResult {
-            key: logical_key.to_owned(),
-            slot_key,
-            rev,
-            ts,
-            deleted: true,
-        })
+        self.append_op_with_generation(op_val, expected_gen).await?;
+        Ok(Written { slot_key, rev, ts })
     }
 
     /// Hex public key of this device's local Account Sync writer core, if open.
@@ -1578,9 +1779,21 @@ impl AccountSync {
         }
     }
 
-    /// Flushes drained `sealed-pending.ndjson` records into the Account Sync Autobee.
+    /// Flushes drained `sealed-pending.ndjson` records into the Account Sync Autobee. A close or a
+    /// replaced identity stops it, so the next record does not go to another account.
     pub async fn flush_pending(&self, pending: &[Value]) {
+        let owner_key = |host: &dyn AccountHost| {
+            host.vault().map(|mut vault| {
+                let key = std::mem::take(&mut vault.account_key);
+                vault.zeroize();
+                key
+            })
+        };
+        let owner = owner_key(self.host.as_ref());
         for item in pending {
+            if self.host.closing() || owner.is_none() || owner_key(self.host.as_ref()) != owner {
+                break;
+            }
             let Some(rec) = item.get("record").filter(|r| r.is_object()) else {
                 continue;
             };
@@ -1683,6 +1896,268 @@ mod tests {
             local, own_local,
             "another founder's legacy namespace is left alone"
         );
+    }
+
+    /// A host with no vault, for a blind mirror of one account.
+    struct BlindHost(Arc<Network>);
+
+    impl AccountHost for BlindHost {
+        fn closing(&self) -> bool {
+            false
+        }
+        fn vault(&self) -> Option<VaultIdentity> {
+            None
+        }
+        fn is_vault_locked(&self) -> bool {
+            false
+        }
+        fn founded_key(&self) -> String {
+            String::new()
+        }
+        fn network(&self) -> Arc<Network> {
+            self.0.clone()
+        }
+        fn update(&self) {}
+    }
+
+    /// An auth that began before a pairing rollback reopened the account never joins the session
+    /// after it.
+    #[tokio::test]
+    async fn an_auth_from_a_rolled_back_session_never_joins_the_next() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_blackhole, network, acc) = blind_account(dir.path()).await;
+        let before = lock(&acc.state).bee.clone().expect("open");
+        acc.enter_provisional(1);
+        acc.reconcile_after_rollback(1, true, false)
+            .await
+            .expect("rollback");
+        assert!(
+            acc.join_session(9, &before).is_none(),
+            "an auth of the rolled back session does not join"
+        );
+        assert!(lock(&acc.state).auth_peers.is_empty());
+        let after = lock(&acc.state).bee.clone().expect("reopened");
+        assert!(
+            acc.join_session(9, &after).is_some(),
+            "an auth of the open session joins it"
+        );
+        acc.close().await;
+        network.close().await;
+    }
+
+    const HAND: [u8; 32] = [0xff; 32];
+
+    /// A blind mirror of one account whose auth key is `[7; 32]`, on a network that reaches
+    /// nobody (the socket is its bootstrap).
+    async fn blind_account(
+        dir: &std::path::Path,
+    ) -> (tokio::net::UdpSocket, Arc<Network>, Arc<AccountSync>) {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole");
+        let network = Network::open(
+            Corestore::open(&dir.join("network")).expect("store"),
+            vec![blackhole.local_addr().expect("address").to_string()],
+            None,
+            0,
+            None,
+            None,
+            false,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .expect("network");
+        let acc = AccountSync::create(
+            AccountOptions {
+                storage: dir.join("account"),
+                wal: false,
+                join: false,
+                tracker: String::new(),
+                found: false,
+                blind_mirror_account: true,
+                account_key: "ab".repeat(32),
+                account_auth_key: Some([7; 32]),
+            },
+            Arc::new(BlindHost(network.clone())),
+        )
+        .await
+        .expect("account");
+        (blackhole, network, acc)
+    }
+
+    /// A connection that `acc` serves to a device played by hand, which answers the account auth
+    /// channel with `on_request`: the hand's end, the connection and the hand's serve.
+    fn hand_conn(
+        network: &Network,
+        acc: &AccountSync,
+        on_request: RequestHandler,
+    ) -> (protomux::Mux, ConnectionHandle, ServeHandle) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let hand = protomux::Mux::new(
+            ar,
+            aw,
+            protomux::StreamInfo {
+                is_initiator: true,
+                ..protomux::StreamInfo::default()
+            },
+        );
+        let conn = network.attach_test_conn(
+            HAND,
+            protomux::Mux::new(br, bw, protomux::StreamInfo::default()),
+        );
+        acc.serve_auth_on_conn(&conn);
+        let served = serve_channel(
+            &hand,
+            &ACCOUNT_AUTH_SPEC,
+            ControlHandlers {
+                handled: 0b11,
+                on_request: Some(on_request),
+                ..ControlHandlers::default()
+            },
+        );
+        (hand, conn, served)
+    }
+
+    /// Waits up to 5 s for `hellos` to pass `seen`; whether it did.
+    async fn hello_after(hellos: &AtomicU64, seen: u64) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hellos.load(Ordering::SeqCst) <= seen {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A handshake that a restart of the account outran fails; once its channel closes, this
+    /// device authenticates the connection again in the restarted account.
+    #[tokio::test]
+    async fn a_handshake_a_restart_outran_begins_again_once_its_channel_closes()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_blackhole, network, acc) = blind_account(dir.path()).await;
+        let hellos = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&hellos);
+        let on_request: RequestHandler = Arc::new(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("a hand device".to_owned()) })
+        });
+        let (hand, _conn, _served) = hand_conn(&network, &acc, on_request);
+        let ctrl = open_channel(
+            &hand,
+            &ACCOUNT_AUTH_SPEC,
+            ControlHandlers::default(),
+            AUTH_TIMEOUT,
+        )
+        .await
+        .expect("auth channel");
+        let nonce_a = [1; 32];
+        let Ok(Body::AccountAuthChallenge(challenge)) = ctrl
+            .call(0, AccountAuthHello { nonce: nonce_a }.into(), AUTH_TIMEOUT)
+            .await
+        else {
+            return Err("the account answers the hello".to_owned());
+        };
+        acc.enter_provisional(1);
+        acc.reconcile_after_rollback(1, true, false)
+            .await
+            .expect("restart");
+        let nonce_b = challenge.nonce;
+        let mac = compute_account_auth_mac(
+            &[7; 32],
+            "init",
+            &HAND,
+            &network.peer_key(),
+            &nonce_a,
+            &nonce_b,
+        );
+        let ack = ctrl
+            .call(
+                1,
+                AccountAuthConfirm {
+                    nonce_a,
+                    nonce_b,
+                    mac,
+                }
+                .into(),
+                AUTH_TIMEOUT,
+            )
+            .await;
+        assert!(
+            matches!(ack, Ok(Body::AccountAuthAck(AccountAuthAck { ok: false }))),
+            "the restart outran the handshake"
+        );
+        let seen = hellos.load(Ordering::SeqCst);
+        ctrl.close();
+        assert!(
+            hello_after(&hellos, seen).await,
+            "the connection authenticates again in the restarted account"
+        );
+        acc.close().await;
+        network.close().await;
+        Ok(())
+    }
+
+    /// An auth this device began before a restart of the account ends unlisted; it then
+    /// authenticates the connection again in the restarted account.
+    #[tokio::test]
+    async fn an_auth_begun_before_a_restart_begins_again_in_the_restarted_account() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_blackhole, network, acc) = blind_account(dir.path()).await;
+        let local = network.peer_key();
+        let hellos = Arc::new(AtomicU64::new(0));
+        let confirmed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let on_request: RequestHandler = {
+            let (hellos, confirmed, release) = (
+                Arc::clone(&hellos),
+                Arc::clone(&confirmed),
+                Arc::clone(&release),
+            );
+            Arc::new(move |op, body, _| {
+                let (hellos, confirmed, release) = (
+                    Arc::clone(&hellos),
+                    Arc::clone(&confirmed),
+                    Arc::clone(&release),
+                );
+                Box::pin(async move {
+                    if let (0, Body::AccountAuthHello(AccountAuthHello { nonce: nonce_a })) =
+                        (op, body)
+                    {
+                        hellos.fetch_add(1, Ordering::SeqCst);
+                        let nonce = [2; 32];
+                        let mac = compute_account_auth_mac(
+                            &[7; 32], "resp", &local, &HAND, &nonce_a, &nonce,
+                        );
+                        return Ok(AccountAuthChallenge { nonce, mac }.into());
+                    }
+                    confirmed.notify_one();
+                    release.notified().await;
+                    Ok(AccountAuthAck { ok: true }.into())
+                })
+            })
+        };
+        let (_hand, conn, _served) = hand_conn(&network, &acc, on_request);
+        let initiating = tokio::spawn({
+            let acc = Arc::clone(&acc);
+            async move { acc.initiate_auth_on_conn(conn, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), confirmed.notified())
+            .await
+            .expect("the confirm reaches the hand device");
+        acc.enter_provisional(1);
+        acc.reconcile_after_rollback(1, true, false)
+            .await
+            .expect("restart");
+        release.notify_one();
+        initiating.await.expect("initiate task");
+        assert!(
+            hello_after(&hellos, 1).await,
+            "this device authenticates the connection again in the restarted account"
+        );
+        acc.close().await;
+        network.close().await;
     }
 
     #[test]

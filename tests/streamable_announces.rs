@@ -667,7 +667,7 @@ impl CatalogBlobs for TrapCatalogBlobs {
         Box::pin(async { 0 })
     }
 
-    fn resolve_video_key(&self, _entry: &Announce) -> bool {
+    fn resolve_video_key(&self, _source: &str, _entry: &Announce) -> bool {
         false
     }
 
@@ -781,10 +781,11 @@ fn catalog_search_never_probes_or_marks_local_zero_size_kept_blob() {
                 closing: closing.clone(),
                 update: Arc::new(|| {}),
                 join_topic: Arc::new(|_| {}),
-                leave_topic: Arc::new(|_| {}),
+                leave_topic: Arc::new(|_| Box::pin(async {})),
                 make_apply: Arc::new(|key| Apply::new(key.to_owned())),
                 flush: Arc::new(|| Box::pin(async {})),
                 release_landing: Arc::new(|_, _| Box::pin(async {})),
+                add_access_key: Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
                 cache_file,
                 worklet: true,
                 cap: 4,
@@ -799,7 +800,7 @@ fn catalog_search_never_probes_or_marks_local_zero_size_kept_blob() {
             })],
         );
 
-        let catalog = Catalog::new(channel.clone(), sources, blobs.clone(), None, None);
+        let catalog = Catalog::new(channel.clone(), sources, blobs.clone(), None, None, false);
 
         // Also append the zero-byte kept-blob announce directly into the primary channel so it
         // reaches Catalog::collect's raw probe and emit loops even outside catalog-cache.json.
@@ -1279,10 +1280,11 @@ async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
             closing: closing.clone(),
             update: Arc::new(|| {}),
             join_topic: Arc::new(|_| {}),
-            leave_topic: Arc::new(|_| {}),
+            leave_topic: Arc::new(|_| Box::pin(async {})),
             make_apply: Arc::new(|key| Apply::new(key.to_owned())),
             flush: Arc::new(|| Box::pin(async {})),
             release_landing: Arc::new(|_, _| Box::pin(async {})),
+            add_access_key: Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
             cache_file: cache_file.clone(),
             worklet: true,
             cap: 4,
@@ -1468,6 +1470,7 @@ async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
         trap_blobs,
         None,
         None,
+        false,
     );
 
     let bad_followed_key =

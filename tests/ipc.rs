@@ -582,7 +582,14 @@ mod fake {
         async fn close(&self) {}
     }
 
+    pub struct LanWait {
+        pub entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        pub resume: tokio::sync::Notify,
+        pub played: std::sync::atomic::AtomicBool,
+    }
+
     pub struct FakeCast {
+        pub lan: Option<Arc<LanWait>>,
         pub fixtures: Value,
         pub on_change: Arc<dyn Fn() + Send + Sync>,
     }
@@ -595,7 +602,15 @@ mod fake {
 
     impl Cast for FakeCast {
         fn set_lan_host(&self, _host: Option<String>) -> BoxFuture<'_, ()> {
-            Box::pin(async {})
+            Box::pin(async {
+                if let Some(lan) = &self.lan {
+                    let first = lan.entered.lock().expect("gate").take();
+                    if let Some(entered) = first {
+                        entered.send(()).expect("LAN entered");
+                        lan.resume.notified().await;
+                    }
+                }
+            })
         }
         fn status(&self) -> Value {
             self.fixture("castStatus")
@@ -611,7 +626,12 @@ mod fake {
             self.fixture("castStatus")
         }
         fn cast_play<'a>(&'a self, _params: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
-            Box::pin(async move { Ok(self.fixture("castPlay")) })
+            Box::pin(async move {
+                if let Some(lan) = &self.lan {
+                    lan.played.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(self.fixture("castPlay"))
+            })
         }
         fn cast_attach<'a>(&'a self, _params: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
             Box::pin(async move { Ok(self.fixture("castAttach")) })
@@ -644,24 +664,32 @@ mod fake {
     }
 
     pub struct FakeCastFactory {
+        pub lan: Option<Arc<LanWait>>,
         pub fixtures: Value,
     }
 
     impl CastFactory<FakeNode> for FakeCastFactory {
         async fn create(&self, options: CastOptions<FakeNode>) -> Result<Arc<dyn Cast>, String> {
             Ok(Arc::new(FakeCast {
+                lan: self.lan.clone(),
                 fixtures: self.fixtures.clone(),
                 on_change: options.on_change,
             }))
         }
-        async fn peer_storage(&self, candidate: Option<&str>, fallback: &str) -> String {
-            candidate
+        async fn peer_storage(
+            &self,
+            candidate: Option<&str>,
+            fallback: &str,
+        ) -> Result<String, String> {
+            Ok(candidate
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("{fallback}/peer"))
+                .unwrap_or_else(|| format!("{fallback}/peer")))
         }
-        fn reclaim(&self, _storage: &str) {}
-        fn receiver_key_pair(&self, _storage: &str) -> Option<Value> {
-            None
+        fn open_storage(&self, _storage: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn receiver_key_pair(&self, _storage: &str) -> Result<Option<Value>, String> {
+            Ok(None)
         }
     }
 
@@ -789,6 +817,7 @@ fn run_scenario(scenario: &Value) -> Vec<String> {
                 events: Arc::default(),
             })),
             cast: Some(Arc::new(FakeCastFactory {
+                lan: None,
                 fixtures: fixtures.clone(),
             })),
         },
@@ -889,6 +918,13 @@ const BLOCKED: std::time::Duration = std::time::Duration::from_millis(300);
 /// A started backend over the fakes, whose node store is `gate`; the lines it writes arrive
 /// on the receiver.
 fn gated_backend(gate: &Arc<Gate>) -> (Backend, std::sync::mpsc::Receiver<Value>) {
+    backend_with_lan_wait(gate, None)
+}
+
+fn backend_with_lan_wait(
+    gate: &Arc<Gate>,
+    lan: Option<Arc<LanWait>>,
+) -> (Backend, std::sync::mpsc::Receiver<Value>) {
     let fixtures = scenario()["fixtures"].clone();
     let (sink, lines) = std::sync::mpsc::channel();
     let backend = Backend::spawn_with(
@@ -908,7 +944,7 @@ fn gated_backend(gate: &Arc<Gate>) -> (Backend, std::sync::mpsc::Receiver<Value>
                 notified: Mutex::new(Vec::new()),
                 events: Arc::clone(&gate.events),
             })),
-            cast: Some(Arc::new(FakeCastFactory { fixtures })),
+            cast: Some(Arc::new(FakeCastFactory { fixtures, lan })),
         },
         move |line: String| {
             let _ = sink.send(serde_json::from_str(line.trim()).expect("a JSON line"));
@@ -921,6 +957,43 @@ fn gated_backend(gate: &Arc<Gate>) -> (Backend, std::sync::mpsc::Receiver<Value>
     let started = reply(&lines, 1, LONG).expect("start answers");
     assert!(started.get("error").is_none(), "start failed: {started}");
     (backend, lines)
+}
+
+#[test]
+fn stop_during_lan_setup_prevents_play_dispatch() {
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let lan = Arc::new(LanWait {
+        entered: Mutex::new(Some(entered)),
+        resume: tokio::sync::Notify::new(),
+        played: Default::default(),
+    });
+    let (backend, lines) = backend_with_lan_wait(&Arc::default(), Some(lan.clone()));
+    let dir = tempfile::tempdir().expect("storage");
+    backend
+        .send(&json!({"id":2,"method":"init","params":{"castStorage":dir.path()}}).to_string())
+        .expect("init");
+    reply(&lines, 2, LONG).expect("init reply");
+    backend
+        .send(r#"{"id":3,"method":"castPlay","params":{"receiverId":"tv"}}"#)
+        .expect("play");
+    waiting.recv_timeout(LONG).expect("blocked in LAN setup");
+    backend
+        .send(r#"{"id":4,"method":"castStop","params":{}}"#)
+        .expect("stop");
+    // Diagnostics bypasses the app loop: its reply proves Stop reached the queue.
+    backend
+        .send(r#"{"id":5,"method":"diagnostics","params":{}}"#)
+        .expect("diagnostics");
+    let received = reply(&lines, 5, LONG);
+    lan.resume.notify_one();
+    received.expect("ingress drained");
+    let play = reply(&lines, 3, LONG).expect("play reply");
+    reply(&lines, 4, LONG).expect("stop reply");
+    assert!(
+        !lan.played.load(std::sync::atomic::Ordering::Acquire),
+        "Play reached the controller after Stop"
+    );
+    assert_eq!(play["error"], "A newer cast or stop replaced this one");
 }
 
 /// The response to `id`, skipping other lines, if it comes within `wait`.

@@ -248,7 +248,10 @@ impl CandidateHost {
             .filter(|&ms| ms > 0)
             .unwrap_or(PAIR_CANDIDATE_REVEAL_TIMEOUT_MS)
             .clamp(100, 120_000);
-        let net = self.ctx.network();
+        let net = self
+            .ctx
+            .network()
+            .ok_or_else(|| CodedError::new("Node closed"))?;
         let lan = net.lan_endpoint();
         let mut invite = create_pair_candidate_invite(
             None,
@@ -427,17 +430,17 @@ impl CandidateHost {
         };
         let on_event: EventHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_op, body, _control| {
+            Arc::new(move |_op, body, control: Control| {
                 if let (Some(host), Body::PairCandidateResult(res)) = (weak.upgrade(), body) {
-                    host.on_remote_result(conn_id, res);
+                    host.on_remote_result(control.id(), res);
                 }
             })
         };
         let on_close: OpenHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_control| {
+            Arc::new(move |control: Control| {
                 if let Some(host) = weak.upgrade() {
-                    host.on_peer_close(conn_id);
+                    host.on_peer_close(control.id());
                 }
             })
         };
@@ -450,27 +453,29 @@ impl CandidateHost {
         }
     }
 
-    /// The generation of the running session when `conn_id` is its phone and no deliver runs.
-    /// A deliver in flight ignores the phone's close and `result` (it ends the session itself).
-    fn idle_peer_session(&self, conn_id: u64) -> Option<u64> {
+    /// The generation of the running session when `channel` is the one its phone's offer came
+    /// on and no deliver runs. A deliver in flight ignores the phone's close and `result` (it
+    /// ends the session itself); another channel's, even on the same connection, is not the
+    /// phone's.
+    fn idle_peer_session(&self, channel: u64) -> Option<u64> {
         lock(&self.state)
             .active
             .as_ref()
             .filter(|cur| {
-                !cur.delivering && cur.peer.as_ref().is_some_and(|p| p.conn_id == conn_id)
+                !cur.delivering && cur.peer.as_ref().is_some_and(|p| p.control.id() == channel)
             })
             .map(|cur| cur.generation)
     }
 
-    fn on_peer_close(&self, conn_id: u64) {
-        if let Some(generation) = self.idle_peer_session(conn_id) {
+    fn on_peer_close(&self, channel: u64) {
+        if let Some(generation) = self.idle_peer_session(channel) {
             self.fail_active(generation, "disconnected", "connection", false, false);
         }
         self.peer_closes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    fn on_remote_result(&self, conn_id: u64, res: PairCandidateResult) {
-        let Some(generation) = self.idle_peer_session(conn_id) else {
+    fn on_remote_result(&self, channel: u64, res: PairCandidateResult) {
+        let Some(generation) = self.idle_peer_session(channel) else {
             return;
         };
         let reason = if res.reason.is_empty() {
@@ -489,7 +494,10 @@ impl CandidateHost {
         req: PairCandidateOffer,
         control: Control,
     ) -> PairCandidateOfferAck {
-        let local_pub = self.ctx.network().peer_key();
+        let Some(net) = self.ctx.network() else {
+            return reject_offer("node_closed");
+        };
+        let local_pub = net.peer_key();
         let (ack, event) = {
             let mut st = lock(&self.state);
             let Some(cur) = st.active.as_mut().filter(|cur| now_ms() <= cur.expires_at) else {
@@ -606,7 +614,10 @@ impl CandidateHost {
     }
 
     fn handle_reveal(&self, conn_id: u64, req: PairCandidateReveal) -> PairCandidateRevealAck {
-        let local_pub = self.ctx.network().peer_key();
+        let Some(net) = self.ctx.network() else {
+            return reveal_ack("node_closed");
+        };
+        let local_pub = net.peer_key();
         let event = {
             let mut st = lock(&self.state);
             let Some(cur) = st.active.as_mut().filter(|cur| now_ms() <= cur.expires_at) else {
@@ -667,7 +678,10 @@ impl CandidateHost {
     /// The checks of `deliver` up to the seed switch, all under one lock so that nothing ends
     /// the session between them.
     fn gate_deliver(&self, conn_id: u64, req: &PairCandidateDeliver) -> DeliverGate {
-        let local_pub = self.ctx.network().peer_key();
+        let Some(net) = self.ctx.network() else {
+            return DeliverGate::Reply(deliver_result(false, "node_closed", false));
+        };
+        let local_pub = net.peer_key();
         let mut st = lock(&self.state);
         let Some(cur) = st.active.as_mut() else {
             return DeliverGate::Reply(deliver_result(false, "invalid_session", false));
@@ -957,8 +971,9 @@ impl CandidateHost {
             );
             peer.control.close();
         }
-        let net = self.ctx.network();
-        net.release_lan_topic(HOST_LAN_TOPIC_ID);
+        if let Some(net) = self.ctx.network() {
+            net.release_lan_topic(HOST_LAN_TOPIC_ID);
+        }
         if let Some(join) = cur.join.take()
             && !self.ctx.closing()
         {
