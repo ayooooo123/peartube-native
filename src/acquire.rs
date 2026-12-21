@@ -1842,21 +1842,26 @@ where
 
     /// Persist through the 0600 rename. A failed write is the disk's problem, not the job's.
     fn save(&self) {
+        self.save_held(&self.jobs.lock().expect("acquirer jobs"));
+    }
+
+    /// `save()` for a caller that holds the jobs lock. Every write of `jobs.json` holds that lock,
+    /// so the file follows the jobs in the order of their changes, and no write lands after close.
+    fn save_held(&self, jobs: &[Job]) {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        let body = Self::jobs_json(self.jobs.lock().expect("acquirer jobs").iter());
-        if let Err(error) = self.files.write_jobs(&body) {
+        if let Err(error) = self.files.write_jobs(&Self::jobs_json(jobs.iter())) {
             eprintln!("jobs save failed: {error}");
         }
     }
 
-    /// `save(nextJobs)` for a change that a client waits on: the caller commits the change only
-    /// after `jobs.json` holds it, and keeps the jobs as they were when the write fails. After close
-    /// nothing is written, as in `save`.
+    /// `save(nextJobs)` for a change that a client waits on. The caller holds the jobs lock, commits
+    /// the change only after `jobs.json` holds it, and keeps the jobs as they were when the write
+    /// fails. A closed acquirer writes nothing, so it refuses the change.
     fn persist<'a>(&self, jobs: impl Iterator<Item = &'a Job>) -> Result<(), AcquireError> {
         if self.closed.load(Ordering::SeqCst) {
-            return Ok(());
+            return Err(AcquireError::Message("Acquirer is closed".into()));
         }
         self.files
             .write_jobs(&Self::jobs_json(jobs))
@@ -2967,10 +2972,14 @@ where
         inner.next();
     }
 
-    /// `close`: leave `jobs.json` as it was at close so the next boot re-queues in-flight work.
+    /// `close`: leave `jobs.json` as it was at close so the next boot re-queues in-flight work. The
+    /// last write and the `closed` mark share one hold of the jobs lock, so no later change reaches
+    /// the file: a later `cancel` fails, and a later save writes nothing.
     pub fn close(&self) {
-        self.inner.save();
+        let jobs = self.inner.jobs.lock().expect("acquirer jobs");
+        self.inner.save_held(&jobs);
         self.inner.closed.store(true, Ordering::SeqCst);
+        drop(jobs);
         let cancels: Vec<Arc<Cancel>> = self
             .inner
             .running
