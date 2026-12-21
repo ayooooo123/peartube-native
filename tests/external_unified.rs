@@ -96,6 +96,7 @@ impl ExternalNode for MockUnifiedNode {
         _query: &'a str,
         _id: Option<&'a str>,
         _limit: usize,
+        _background: bool,
     ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
         Box::pin(async { Ok(Vec::new()) })
     }

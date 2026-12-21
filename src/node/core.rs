@@ -3387,13 +3387,16 @@ impl Node for CoreNode {
         Ok(self.catalog().search(id, options).await)
     }
 
-    async fn search_global(
+    async fn search_global_with_mode(
         &self,
         query: &str,
         id: Option<&Value>,
         limit: usize,
+        mode: crate::search::SearchMode,
     ) -> Result<Vec<Value>, String> {
-        CoreNode::search_global(self, query, id, limit).await
+        self.global_search()
+            .search_with_mode(query, id, limit, mode)
+            .await
     }
 
     fn serve_search(&self, is_media: Option<crate::search::IsMedia>) {

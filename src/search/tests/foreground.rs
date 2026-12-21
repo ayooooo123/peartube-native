@@ -18,40 +18,19 @@ const OTHERS: [&str; 8] = [
     "hh episode",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Mode {
-    Foreground,
-    Prewarm,
-    Cached,
-}
-use Mode::{Cached, Foreground, Prewarm};
+use SearchMode::{Cached, Foreground, Prewarm};
 
-impl Mode {
-    fn other(self) -> Self {
-        if self == Foreground {
-            Prewarm
-        } else {
-            Foreground
-        }
+fn other(mode: SearchMode) -> SearchMode {
+    if mode == Foreground {
+        Prewarm
+    } else {
+        Foreground
     }
 }
 
-/// What `mode` asks of this engine: it has no prewarm and no cached read yet, so a prewarm is a
-/// plain search and a cached read is the run kept for these words and id.
-async fn search(gs: &GlobalSearch, query: &str, id: Option<&str>, mode: Mode) -> Vec<Value> {
-    if mode == Cached {
-        let mid = valid_id(id).unwrap_or_default();
-        let key = format!("{}\n{mid}", words(query).join(" "));
-        let state = lock(&gs.inner.state);
-        let run = state.runs.iter().find(|(held, _)| *held == key);
-        return run
-            .map(|(_, run)| lock(run))
-            .filter(|run| run.at.elapsed() <= FRESH)
-            .map(|run| rows(&run, MAX_HITS))
-            .unwrap_or_default();
-    }
+async fn search(gs: &GlobalSearch, query: &str, id: Option<&str>, mode: SearchMode) -> Vec<Value> {
     let id = id.map(|id| json!(id));
-    gs.search_global(query, id.as_ref(), 0)
+    gs.search_with_mode(query, id.as_ref(), 0, mode)
         .await
         .expect("the call settles")
 }
@@ -59,14 +38,8 @@ async fn search(gs: &GlobalSearch, query: &str, id: Option<&str>, mode: Mode) ->
 /// Makes every run, the last refresh and every refusal `by` older; no timer fires.
 fn age(gs: &GlobalSearch, by: Duration) {
     let mut state = lock(&gs.inner.state);
-    let mut runs: Vec<Arc<Mutex<Run>>> = Vec::new();
-    for run in state.runs.iter().map(|(_, run)| run).chain(&state.current) {
-        if !runs.iter().any(|seen| Arc::ptr_eq(seen, run)) {
-            runs.push(run.clone());
-        }
-    }
-    for run in runs {
-        lock(&run).at -= by;
+    for run in state.held_runs() {
+        lock(run).at -= by;
     }
     state.last_refresh = state.last_refresh.map(|at| at - by);
     for until in state.refused_conns.values_mut() {
@@ -75,17 +48,21 @@ fn age(gs: &GlobalSearch, by: Duration) {
 }
 
 /// The search of `SELECTED` with its id, as the titles it returned.
-async fn selected(gs: &GlobalSearch, mode: Mode) -> Vec<String> {
+async fn selected(gs: &GlobalSearch, mode: SearchMode) -> Vec<String> {
     titles(&search(gs, SELECTED, Some(ID), mode).await)
 }
 
-fn start(gs: &GlobalSearch, mode: Mode) -> JoinHandle<Vec<String>> {
+fn start(gs: &GlobalSearch, mode: SearchMode) -> JoinHandle<Vec<String>> {
     let gs = gs.clone();
     tokio::spawn(async move { selected(&gs, mode).await })
 }
 
 /// `start` for other words, without an id.
-fn start_words(gs: &GlobalSearch, query: &'static str, mode: Mode) -> JoinHandle<Vec<String>> {
+fn start_words(
+    gs: &GlobalSearch,
+    query: &'static str,
+    mode: SearchMode,
+) -> JoinHandle<Vec<String>> {
     let gs = gs.clone();
     tokio::spawn(async move { titles(&search(&gs, query, None, mode).await) })
 }
@@ -270,7 +247,7 @@ enum When {
 
 #[derive(Clone, Copy, Debug)]
 struct Cell {
-    first: Mode,
+    first: SearchMode,
     /// The first call returned before the second starts.
     returned: bool,
     peer: When,
@@ -300,7 +277,7 @@ async fn run_cell(cell: Cell) -> Outcome {
     if cell.peer == When::Between {
         relay = Some(connect());
     }
-    let b = start(&gs, cell.first.other());
+    let b = start(&gs, other(cell.first));
     sleep(ms(50)).await;
     let relay = relay.unwrap_or_else(connect);
     let got_a = match got_a {
@@ -391,7 +368,7 @@ async fn both_callers_get_the_hit_of_a_slow_relay_after_another_answered_empty()
                 }
                 let a = start(&gs, first);
                 sleep(ms(join)).await;
-                let b = start(&gs, first.other());
+                let b = start(&gs, other(first));
                 let cell = (renewed, first, join);
                 assert_eq!(
                     b.await.expect("the call settles"),

@@ -37,11 +37,17 @@ impl ExternalNode for CoreExternalNode {
         query: &'a str,
         id: Option<&'a str>,
         limit: usize,
+        background: bool,
     ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+        let mode = if background {
+            crate::search::SearchMode::Prewarm
+        } else {
+            crate::search::SearchMode::Foreground
+        };
         let id_val = id.map(|s| Value::String(s.to_owned()));
         Box::pin(async move {
             self.0
-                .search_global(query, id_val.as_ref(), limit)
+                .search_global_with_mode(query, id_val.as_ref(), limit, mode)
                 .await
                 .map_err(|e| e.to_string())
         })
