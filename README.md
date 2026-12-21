@@ -77,6 +77,23 @@ The UI and web player come from `PEARTUBE_WEB_DIR` (default: `web/` beside the b
 `relay.Dockerfile` builds the image from this stack and the app's `src/ui.js` and
 `web/assets`.
 
+### Relay image
+
+Each push to `main` whose tests pass publishes `ghcr.io/ayooooo123/peartube-relay-rs` for
+linux/amd64 and linux/arm64, built from the `STACK.lock` crates and the app at `JS_REF`.
+The JS relay stays at `ghcr.io/ayooooo123/peartube-relay`.
+
+| Tag | Moves |
+| --- | --- |
+| `sha-<commit>` | never to another commit: use it to pin a relay or roll it back |
+| `main`, `latest` | to the newest `main` commit, once its tests pass |
+
+    podman pull ghcr.io/ayooooo123/peartube-relay-rs:latest
+    podman image inspect -f '{{json .Labels}}' ghcr.io/ayooooo123/peartube-relay-rs:latest
+
+The labels name the build: `org.opencontainers.image.revision` is this repo's commit and
+`io.github.ayooooo123.peartube.js-ref` is the app commit.
+
 ## Module map
 
 Paths on the right are in the PearTube app unless otherwise stated.
