@@ -596,16 +596,28 @@ pub async fn open_channel(
 ) -> Result<Control, ControlError> {
     let control =
         create_channel(mux, spec, handlers).ok_or_else(|| ControlError::new(spec.duplicate))?;
+    // Closes the channel unless it is returned open: also when the caller stops waiting (a Stop's
+    // bound), since its reader keeps a clone, and an open channel refuses the next one on this
+    // connection.
+    struct Unreturned<'a>(&'a Control, bool);
+    impl Drop for Unreturned<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.close();
+            }
+        }
+    }
+    let mut unreturned = Unreturned(&control, true);
     match tokio::time::timeout(timeout, control.opened()).await {
-        Ok(()) if control.is_opened() => Ok(control),
+        Ok(()) if control.is_opened() => {
+            unreturned.1 = false;
+            Ok(control.clone())
+        }
         // The channel closed before it opened. On a live connection the other side refused
         // the protocol (another version); a connection that went is only a closed connection.
         Ok(()) if mux.is_destroyed() => Err(control.closed_error()),
         Ok(()) => Err(ControlError::new(spec.refused)),
-        Err(_) => {
-            control.close();
-            Err(ControlError::new(spec.timed_out))
-        }
+        Err(_) => Err(ControlError::new(spec.timed_out)),
     }
 }
 

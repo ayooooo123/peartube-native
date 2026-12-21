@@ -98,6 +98,22 @@ impl PeerConnection for Conn {
 // ---------------------------------------------------------------------------------------------
 // CastPeer over CoreNode
 
+/// A dial's connection listener and its LAN-first fallback. Dropped, it ends both, also when a
+/// Stop's bound drops the dial before the dial's own timeout ends.
+struct Listening(
+    Box<dyn Fn() + Send + Sync>,
+    Option<tokio::task::JoinHandle<bool>>,
+);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        if let Some(handle) = self.1.take() {
+            handle.abort();
+        }
+        (self.0)();
+    }
+}
+
 /// The node a receiver or controller drives, as [`CastPeer`] sees it.
 pub struct NodePeer {
     node: Arc<CoreNode>,
@@ -207,12 +223,9 @@ impl CastPeer for NodePeer {
                     public_key: key.clone(),
                 });
             }
-            let cancel_lan_first = net.join_peer_with_handle(&owner, &key, had_lan);
+            let listening = Listening(unlisten, net.join_peer_with_handle(&owner, &key, had_lan));
             let result = tokio::time::timeout(timeout, rx).await;
-            if let Some(handle) = cancel_lan_first {
-                handle.abort();
-            }
-            unlisten();
+            drop(listening);
             match result {
                 Ok(Ok(handle)) => Ok(Arc::new(Conn::new(handle)) as PeerConn),
                 _ => {

@@ -132,10 +132,12 @@ async fn find_pair_conn(
 }
 
 /// `openPairProtoChannel`: opens `dial.spec` on the dial's device, skipping connections that
-/// closed under it; without a target it also moves on from a refusal or a timeout.
+/// closed under it; without a target it also moves on from a refusal or a timeout. A dial that
+/// `ended` while it waited for a connection fails with that error and opens nothing.
 pub(super) async fn open_pair_proto_channel(
     net: &Arc<Network>,
     closing: impl Fn() -> bool,
+    ended: impl Fn() -> Option<CodedError>,
     dial: &PairDial,
     skip: &mut HashSet<u64>,
     handlers: impl Fn(&ConnectionHandle) -> ControlHandlers,
@@ -147,6 +149,9 @@ pub(super) async fn open_pair_proto_channel(
             return Err(CodedError::new(dial.spec.timed_out));
         }
         let conn = find_pair_conn(net, dial, skip, remaining.min(Duration::from_secs(30))).await?;
+        if let Some(error) = ended() {
+            return Err(error);
+        }
         if conn.destroyed() {
             skip.insert(conn.id());
             continue;

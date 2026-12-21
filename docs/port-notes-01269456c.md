@@ -477,3 +477,13 @@ start, the fallback folder when the drive is offline: it names no other folder.
   waits on it during the writer grant; a second scan of a TV QR whose accept still connects joins
   that accept (`DevicePairing::accept`). App `633a680b6`: an account auth that a restart outran,
   on either side, starts again under the open session once it ends (`reauth_if_stale`).
+  App `2f2afd74a`: a plan entry whose file was edited in place keeps its SHA-256 when it forgets
+  the identity (`held_by_plan`), so a second restart or a retry never claims the edited file; a
+  cancel, the vault lock and the close let a later scan start its own accept
+  (`DevicePairing::cancel`), each accept fails with its own end reason, and an ended accept opens
+  no channel once it finds its TV (`open_pair_proto_channel`'s `ended`). The port's own fixes for
+  a Stop whose ten-second bound cuts the Stop-only dial: the dial's connection listener and its
+  LAN-first fallback end when the dial is dropped (`Listening`), and a channel open that the
+  caller stops waiting on closes (`open_channel`). The app has neither defect: its `connectPeer`
+  ends its listener on its own timer, and a late open fails `stillCurrent` and closes in
+  `withReceiver`.

@@ -6,7 +6,7 @@
 //! the sealed vault.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -92,11 +92,30 @@ impl Accepting {
 struct DialerState {
     accepting: Option<Accepting>,
     next_generation: u64,
-    /// Why the last generation ended: `replaced` by a newer accept, a cancel's reason,
-    /// `vault_locked` or `node_closed`.
-    ended_by: String,
+    /// Why the live generation ended, once it does: `replaced` by a newer accept, a cancel's
+    /// reason, `vault_locked` or `node_closed`. Each generation has its own, so a cancelled
+    /// accept fails with the cancel even when a newer accept started since.
+    ended_by: Arc<OnceLock<String>>,
     /// The last dial's number, which names its LAN topic hold.
     dials: u64,
+}
+
+impl DialerState {
+    /// Ends the live generation with `reason` and starts the next.
+    fn end_generation(&mut self, reason: &str) {
+        self.next_generation += 1;
+        self.ended_by.get_or_init(|| reason.to_owned());
+        self.ended_by = Arc::default();
+    }
+}
+
+/// The error an accept that `reason` ended fails with.
+fn ended_error(reason: &str) -> CodedError {
+    if reason == "vault_locked" {
+        CodedError::vault_locked()
+    } else {
+        CodedError::coded(reason)
+    }
 }
 
 /// What the handshake learned from the TV.
@@ -249,8 +268,7 @@ impl CandidateDialer {
     /// tells its TV `reason` and fails with it.
     fn end_current(&self, reason: &str) -> Option<Accepting> {
         let mut st = lock(&self.state);
-        st.next_generation += 1;
-        st.ended_by = reason.to_owned();
+        st.end_generation(reason);
         st.accepting.take()
     }
 
@@ -351,11 +369,14 @@ impl CandidateDialer {
         };
         // The generation is this accept's before it dials: one that started later, a cancel, a
         // vault lock or the node's close supersedes it, whichever finishes first.
-        let (generation, replaced) = {
+        let (generation, ended_by, replaced) = {
             let mut st = lock(&self.state);
-            st.next_generation += 1;
-            st.ended_by = "replaced".to_owned();
-            (st.next_generation, st.accepting.take())
+            st.end_generation("replaced");
+            (
+                st.next_generation,
+                Arc::clone(&st.ended_by),
+                st.accepting.take(),
+            )
         };
         if let Some(prev) = replaced {
             self.teardown(prev, "replaced");
@@ -383,6 +404,7 @@ impl CandidateDialer {
         let outcome = self
             .handshake(
                 &dial,
+                &ended_by,
                 &invite.session_id,
                 &keys,
                 &phone_name,
@@ -444,16 +466,12 @@ impl CandidateDialer {
                 st.accepting = Some(acc);
                 None
             } else {
-                Some((acc, st.ended_by.clone()))
+                Some((acc, ended_by.get().cloned().unwrap_or_default()))
             }
         };
         if let Some((acc, reason)) = superseded {
             self.teardown(acc, &reason);
-            return Err(if reason == "vault_locked" {
-                CodedError::vault_locked()
-            } else {
-                CodedError::coded(&reason)
-            });
+            return Err(ended_error(&reason));
         }
         self.hooks.emit(json!({
             "type": "sas",
@@ -470,9 +488,11 @@ impl CandidateDialer {
 
     /// `offer` until a connection answers it, then the `ack` checks and `reveal`. The channel
     /// that answered stays in `opened` so that the caller closes it on failure.
+    #[allow(clippy::too_many_arguments)] // the dial, plus the accept's secrets and its end
     async fn handshake(
         &self,
         dial: &PairDial,
+        ended_by: &OnceLock<String>,
         session_id: &[u8; 16],
         keys: &PairKeys,
         phone_name: &str,
@@ -489,6 +509,7 @@ impl CandidateDialer {
             let (conn, ctrl) = open_pair_proto_channel(
                 &net,
                 || self.ctx.closing(),
+                || ended_by.get().map(|reason| ended_error(reason)),
                 dial,
                 &mut skip,
                 |_| self.handlers(),

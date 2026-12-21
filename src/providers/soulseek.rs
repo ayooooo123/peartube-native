@@ -471,7 +471,8 @@ fn holds_copy(path: &Path, sha256: Option<&str>) -> std::io::Result<bool> {
 
 /// `heldByPlan`: whether the file at `planned` is the download of the plan entry `p`: it has the
 /// identity in the plan and still the download's bytes ([`holds_copy`]). A file with the identity
-/// and other bytes was edited in place: the plan forgets it.
+/// and other bytes was edited in place: the plan forgets it, and keeps the download's SHA-256,
+/// so a later start never takes the edited bytes as the download's.
 fn held_by_plan(p: &mut Placing, planned: &Path) -> std::io::Result<bool> {
     if p.identity.is_none() || identity_at(planned)? != p.identity {
         return Ok(false);
@@ -480,7 +481,6 @@ fn held_by_plan(p: &mut Placing, planned: &Path) -> std::io::Result<bool> {
         return Ok(true);
     }
     p.identity = None;
-    p.sha256 = None;
     Ok(false)
 }
 

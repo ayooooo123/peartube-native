@@ -974,6 +974,8 @@ impl DevicePairing {
     pub fn cancel(&self, reason: &str) -> PairStatus {
         self.end_active("Pairing session cancelled");
         self.cand_host.cancel(reason);
+        // A scan after the cancel starts its own accept and joins none it ended.
+        lock(&self.state).connecting = None;
         self.cand_dialer.cancel(reason);
         self.status()
     }
@@ -1020,6 +1022,7 @@ impl DevicePairing {
     /// session end.
     pub fn on_vault_lock(&self) {
         self.cand_host.on_vault_lock();
+        lock(&self.state).connecting = None;
         self.cand_dialer.on_vault_lock();
         self.end_active("Vault locked");
     }
@@ -1303,6 +1306,7 @@ impl DevicePairing {
                 let (conn, ctrl) = open_pair_proto_channel(
                     &net,
                     || self.host.closing(),
+                    || None,
                     &dial,
                     &mut skip,
                     |_| ControlHandlers::default(),
@@ -1501,6 +1505,7 @@ impl DevicePairing {
             unlisten();
         }
         self.cand_host.close();
+        lock(&self.state).connecting = None;
         self.cand_dialer.close();
         let served = std::mem::take(&mut lock(&self.state).served);
         drop(served);
