@@ -391,3 +391,36 @@ async fn a_cancel_that_cannot_be_saved_keeps_the_save_running() {
     );
     relay.shutdown().await;
 }
+
+/// A DELETE takes the acquirer out of its slot and then cancels without a relay lock, so a
+/// reopen can close the acquirer between the two steps. A closed acquirer writes nothing, so it
+/// refuses the cancel: the job stays in `jobs.json` and in what the job routes answer while the
+/// node reopens. The app runs its routes and `close` on one thread, so there a DELETE never
+/// meets a closed acquirer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dismissal_that_meets_a_closed_acquirer_keeps_the_job() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    write_jobs(dir.path(), &[job(FAILED, "failed"), job(DONE, "done")]);
+    let relay = Relay::listen(env(dir.path()))
+        .await
+        .expect("the relay listens");
+    relay.start().await.expect("the node opens");
+    let addr = relay.addresses()[0];
+    assert_eq!(listed(addr).await, [FAILED, DONE]);
+
+    // The first step of the DELETE, as `AcquirerBridge::current` takes it. A reopen then closes
+    // the acquirer, and only after that does the cancel of the DELETE run.
+    let slot = relay.0.acquirer.lock().expect("acquirer slot").clone();
+    let acquirer = slot.expect("an installed acquirer");
+    let mut open = relay.turn().await.expect("the lifecycle turn");
+    relay.close_locked(&mut open, None).await;
+    let answer = acquirer.cancel(DONE);
+    assert!(
+        answer.is_err(),
+        "a closed acquirer answered the cancel without a write: {answer:?}"
+    );
+    assert_eq!(listed(addr).await, [FAILED, DONE]);
+    assert_eq!(status_of(addr, DONE).await.as_deref(), Some("done"));
+    drop(open);
+    relay.shutdown().await;
+}
