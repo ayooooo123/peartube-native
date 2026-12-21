@@ -106,6 +106,16 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
+/// The status for a range whose upstream fails before its first byte: the upstream's error status
+/// when the failure carries one (a [`VirtualWebmError`] inside the `io::Error`), else 502.
+fn failed_range_status(err: &io::Error) -> u16 {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<VirtualWebmError>())
+        .map(|inner| inner.status)
+        .filter(|status| (400..=599).contains(status))
+        .unwrap_or(502)
+}
+
 fn serialize_js_num<S: Serializer>(val: &f64, s: S) -> Result<S::Ok, S::Error> {
     if val.is_finite() && val.fract() == 0.0 && val.abs() <= 9_007_199_254_740_991.0 {
         s.serialize_i64(*val as i64)
@@ -2230,7 +2240,7 @@ impl VirtualWebmSession {
                 let cluster = self
                     .read_video_cluster(upstream_start, size)
                     .await
-                    .map_err(|e| io::Error::other(e.message))?;
+                    .map_err(io::Error::other)?;
                 let s = (local_start as usize).min(cluster.len());
                 let e = ((local_end as usize) + 1).min(cluster.len());
                 if s < e && tx.send(Ok(Frame::data(cluster.slice(s..e)))).await.is_err() {
@@ -2289,7 +2299,7 @@ impl VirtualWebmSession {
                                 continue;
                             }
                             self.finish_video_inflight(&mut guard, &bcast_tx, Err(err.clone()));
-                            return Err(io::Error::other(err.message));
+                            return Err(io::Error::other(err));
                         }
                     };
 
@@ -2301,7 +2311,7 @@ impl VirtualWebmSession {
                         refreshed = true;
                         if let Err(err) = self.upstream.refresh_single_flight().await {
                             self.finish_video_inflight(&mut guard, &bcast_tx, Err(err.clone()));
-                            return Err(io::Error::other(err.message));
+                            return Err(io::Error::other(err));
                         }
                         continue;
                     }
@@ -2322,7 +2332,7 @@ impl VirtualWebmSession {
                         let err =
                             VirtualWebmError::new(st, format!("Video upstream answered HTTP {st}"));
                         self.finish_video_inflight(&mut guard, &bcast_tx, Err(err.clone()));
-                        return Err(io::Error::other(err.message));
+                        return Err(io::Error::other(err));
                     }
 
                     let up_status = up.status;
@@ -2650,7 +2660,7 @@ impl VirtualWebmSession {
                         attempt += 1;
                         continue;
                     }
-                    return Err(io::Error::other(err.message));
+                    return Err(io::Error::other(err));
                 }
             };
 
@@ -2660,7 +2670,7 @@ impl VirtualWebmSession {
                 self.upstream
                     .refresh_single_flight()
                     .await
-                    .map_err(|e| io::Error::other(e.message))?;
+                    .map_err(io::Error::other)?;
                 continue;
             }
             if is_retryable_status(up.status) && attempt < self.upstream.retry_delays_ms.len() {
@@ -2676,8 +2686,9 @@ impl VirtualWebmSession {
             if !(200..300).contains(&up.status) || unexpected_full_200 {
                 let st = up.status;
                 drop(up);
-                return Err(io::Error::other(format!(
-                    "Video upstream answered HTTP {st}"
+                return Err(io::Error::other(VirtualWebmError::new(
+                    st,
+                    format!("Video upstream answered HTTP {st}"),
                 )));
             }
 
@@ -2843,7 +2854,7 @@ impl VirtualWebmSession {
                             }
                         }
                         Err(err) => {
-                            let _ = tx.send(Err(io::Error::other(err.message))).await;
+                            let _ = tx.send(Err(io::Error::other(err))).await;
                             return;
                         }
                     }
@@ -2881,7 +2892,7 @@ impl VirtualWebmSession {
     }
 
     /// Serves a `HEAD` or `GET` (full or `Range`) request against the virtual WebM/Matroska stream.
-    pub fn serve(
+    pub async fn serve(
         self: Arc<Self>,
         method: &Method,
         range_header: Option<&str>,
@@ -2927,7 +2938,7 @@ impl VirtualWebmSession {
             ));
         }
 
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
+        let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
         let session = Arc::clone(&self);
         tokio::spawn(async move {
             tokio::select! {
@@ -2937,8 +2948,18 @@ impl VirtualWebmSession {
             }
         });
 
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
+        // The head waits for the first byte, so a range whose upstream fails before then can still
+        // answer with a status. A connection closed without one reads as a dead peer to the player.
+        let first = rx.recv().await;
+        if let Some(Err(err)) = &first {
+            return StreamProxyResponse::json_error(failed_range_status(err), &err.to_string());
+        }
+        let stream = futures_util::stream::unfold((first, rx), |(first, mut rx)| async move {
+            let item = match first {
+                Some(item) => item,
+                None => rx.recv().await?,
+            };
+            Some((item, (None, rx)))
         });
         StreamProxyResponse {
             status,
@@ -3171,7 +3192,7 @@ mod tests {
         let total = session.layout.total_bytes;
 
         // HEAD returns 200 with exact total length.
-        let head = Arc::clone(&session).serve(&Method::HEAD, None);
+        let head = Arc::clone(&session).serve(&Method::HEAD, None).await;
         assert_eq!(head.status, 200);
         assert_eq!(
             head.header("content-length"),
@@ -3181,11 +3202,13 @@ mod tests {
         assert_eq!(head.header("accept-ranges"), Some("bytes"));
 
         // Invalid range -> 416
-        let bad = Arc::clone(&session).serve(&Method::GET, Some("bytes=9999999-"));
+        let bad = Arc::clone(&session)
+            .serve(&Method::GET, Some("bytes=9999999-"))
+            .await;
         assert_eq!(bad.status, 416);
 
         // Non-range GET -> 200 full stream with patched audio track 2 (0x82) and exact video bytes.
-        let full_resp = Arc::clone(&session).serve(&Method::GET, None);
+        let full_resp = Arc::clone(&session).serve(&Method::GET, None).await;
         assert_eq!(full_resp.status, 200);
         let full_bytes = full_resp
             .body
@@ -3210,7 +3233,9 @@ mod tests {
         let start = session.layout.header_buf.len() as u64 - 8;
         let end = session.layout.segments[1].virt_start + 12;
         let range_hdr = format!("bytes={start}-{end}");
-        let partial = Arc::clone(&session).serve(&Method::GET, Some(&range_hdr));
+        let partial = Arc::clone(&session)
+            .serve(&Method::GET, Some(&range_hdr))
+            .await;
         assert_eq!(partial.status, 206);
         assert_eq!(
             partial.header("content-range"),
@@ -3354,7 +3379,9 @@ mod tests {
         let v_seg = &session.layout.segments[1];
         assert_eq!(v_seg.kind, SegmentKind::Video);
         let range_hdr = format!("bytes={}-{}", v_seg.virt_start, v_seg.virt_end);
-        let resp = Arc::clone(&session).serve(&Method::GET, Some(&range_hdr));
+        let resp = Arc::clone(&session)
+            .serve(&Method::GET, Some(&range_hdr))
+            .await;
         assert_eq!(resp.status, 206);
         let got = resp
             .body
@@ -3471,7 +3498,9 @@ mod tests {
         let seg_audio = &session.layout.segments[0];
         let seg_video = &session.layout.segments[1];
         let range_hdr = format!("bytes={}-{}", seg_audio.virt_start, seg_video.virt_end);
-        let resp = Arc::clone(&session).serve(&Method::GET, Some(&range_hdr));
+        let resp = Arc::clone(&session)
+            .serve(&Method::GET, Some(&range_hdr))
+            .await;
         assert_eq!(resp.status, 206);
         let got =
             tokio::time::timeout(Duration::from_secs(5), resp.body.into_http_body().collect())
@@ -3589,9 +3618,11 @@ mod tests {
         // Fire two concurrent Range requests for audio cluster 0 while it takes 80ms upstream.
         let a0_seg = &session.layout.segments[0];
         let a0_range = format!("bytes={}-{}", a0_seg.virt_start, a0_seg.virt_end);
-        let r1 = Arc::clone(&session).serve(&Method::GET, Some(&a0_range));
-        let r2 = Arc::clone(&session).serve(&Method::GET, Some(&a0_range));
         let (b1, b2) = tokio::time::timeout(Duration::from_secs(5), async {
+            let (r1, r2) = tokio::join!(
+                Arc::clone(&session).serve(&Method::GET, Some(&a0_range)),
+                Arc::clone(&session).serve(&Method::GET, Some(&a0_range)),
+            );
             tokio::join!(
                 r1.body.into_http_body().collect(),
                 r2.body.into_http_body().collect(),
@@ -3612,7 +3643,7 @@ mod tests {
         for seg_idx in [1usize, 3usize] {
             let seg = &session.layout.segments[seg_idx];
             let range = format!("bytes={}-{}", seg.virt_start, seg.virt_end);
-            let resp = Arc::clone(&session).serve(&Method::GET, Some(&range));
+            let resp = Arc::clone(&session).serve(&Method::GET, Some(&range)).await;
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), resp.body.into_http_body().collect())
                     .await
@@ -3724,7 +3755,9 @@ mod tests {
 
         let v_seg = &session.layout.segments[1];
         let range_hdr = format!("bytes={}-{}", v_seg.virt_start, v_seg.virt_end);
-        let resp = Arc::clone(&session).serve(&Method::GET, Some(&range_hdr));
+        let resp = Arc::clone(&session)
+            .serve(&Method::GET, Some(&range_hdr))
+            .await;
         assert_eq!(resp.status, 206);
         let mut body = resp.body.into_http_body();
 
@@ -3741,6 +3774,147 @@ mod tests {
             .expect("upstream socket was not cancelled promptly on downstream drop");
 
         srv.abort();
+    }
+
+    /// How the upstream below answers a video media range (one that starts past the cues).
+    #[derive(Clone, Copy)]
+    enum MediaFailure {
+        /// Answers 403, as googlevideo does for a range past about one minute of media.
+        Refuse,
+        /// Closes the connection without an answer.
+        Reset,
+    }
+
+    /// Serves both synthetic files by `Range`, except video media ranges, which fail as `failure` says.
+    async fn start_failing_media_upstream(
+        video: Arc<Vec<u8>>,
+        audio: Arc<Vec<u8>>,
+        video_index_end: u64,
+        failure: MediaFailure,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        const FORBIDDEN: &[u8] =
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let video = Arc::clone(&video);
+                let audio = Arc::clone(&audio);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut req_buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let text = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let range_val = text
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim())
+                        .unwrap_or("");
+                    let data = if path == "/audio" { &audio } else { &video };
+                    let (start, end) = parse_range_header(Some(range_val), data.len() as u64)
+                        .map(|r| (r.start, r.end))
+                        .unwrap_or((0, data.len() as u64 - 1));
+                    let answer = if path == "/video" && start > video_index_end {
+                        match failure {
+                            MediaFailure::Refuse => FORBIDDEN.to_vec(),
+                            MediaFailure::Reset => return,
+                        }
+                    } else {
+                        let slice = &data[start as usize..=end as usize];
+                        let mut answer = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        )
+                        .into_bytes();
+                        answer.extend_from_slice(slice);
+                        answer
+                    };
+                    if let Err(err) = sock.write_all(&answer).await {
+                        eprintln!("test upstream write failed: {err}");
+                    }
+                });
+            }
+        });
+        (port, srv)
+    }
+
+    #[tokio::test]
+    async fn range_whose_upstream_fails_before_its_first_byte_answers_with_a_status() {
+        let (v_file, v_idx_end) = make_synthetic_webm(
+            2001,
+            &[
+                (0, make_cluster(0, 0x33, 64, false)),
+                (5000, make_cluster(5000, 0x44, 64, false)),
+            ],
+        );
+        let (a_file, a_idx_end) = make_synthetic_webm(
+            2002,
+            &[
+                (0, make_cluster(0, 0xcc, 32, false)),
+                (5000, make_cluster(5000, 0xdd, 32, false)),
+            ],
+        );
+        let video = Arc::new(v_file);
+        let audio = Arc::new(a_file);
+        // A refusal keeps the upstream's status. A connection that keeps failing has none, so 502.
+        for (failure, expected) in [(MediaFailure::Refuse, 403), (MediaFailure::Reset, 502)] {
+            let (port, srv) = start_failing_media_upstream(
+                Arc::clone(&video),
+                Arc::clone(&audio),
+                v_idx_end,
+                failure,
+            )
+            .await;
+            let session = tokio::time::timeout(
+                Duration::from_secs(5),
+                VirtualWebmSession::create_with_delays(
+                    VirtualWebmOptions {
+                        video_url: format!("http://127.0.0.1:{port}/video"),
+                        video_size: video.len() as u64,
+                        video_index_end: v_idx_end,
+                        audio_url: format!("http://127.0.0.1:{port}/audio"),
+                        audio_size: audio.len() as u64,
+                        audio_index_end: a_idx_end,
+                        chapters: Vec::new(),
+                        headers: Vec::new(),
+                        allow_private: true,
+                        on_refresh: None,
+                    },
+                    vec![10, 20],
+                ),
+            )
+            .await
+            .expect("create timeout")
+            .expect("create session");
+            let first_video = session
+                .layout
+                .segments
+                .iter()
+                .find(|seg| seg.kind == SegmentKind::Video)
+                .expect("video segment");
+            let range_hdr = format!("bytes={}-", first_video.virt_start);
+            let resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                Arc::clone(&session).serve(&Method::GET, Some(&range_hdr)),
+            )
+            .await
+            .expect("serve timeout");
+            assert_eq!(
+                resp.status, expected,
+                "a range that failed before its first byte answers with a status, not a 206 head"
+            );
+            assert_eq!(resp.header("content-type"), Some("application/json"));
+            srv.abort();
+        }
     }
 
     #[tokio::test]
@@ -4059,10 +4233,12 @@ mod tests {
         let full_range = format!("bytes={}-{}", v_seg.virt_start, v_seg.virt_end);
 
         // Fire concurrent requests across the same video cluster (full + both halves).
-        let r_a = Arc::clone(&session).serve(&Method::GET, Some(&first_half));
-        let r_b = Arc::clone(&session).serve(&Method::GET, Some(&second_half));
-        let r_c = Arc::clone(&session).serve(&Method::GET, Some(&full_range));
         let (ba, bb, bc) = tokio::time::timeout(Duration::from_secs(5), async {
+            let (r_a, r_b, r_c) = tokio::join!(
+                Arc::clone(&session).serve(&Method::GET, Some(&first_half)),
+                Arc::clone(&session).serve(&Method::GET, Some(&second_half)),
+                Arc::clone(&session).serve(&Method::GET, Some(&full_range)),
+            );
             tokio::join!(
                 r_a.body.into_http_body().collect(),
                 r_b.body.into_http_body().collect(),

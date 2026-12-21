@@ -4829,7 +4829,7 @@ impl DiscoverVideo {
                         }
                     }
                 };
-                sess.serve(method, range_header)
+                sess.serve(method, range_header).await
             }
             StreamKind::Http {
                 url,

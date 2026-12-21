@@ -490,3 +490,10 @@ start, the fallback folder when the drive is offline: it names no other folder.
   phone connected but before the TV answered the pairing channel closes that channel
   (`open_channel_with` hands it to the accept's `Generation` before it opens), so a scan after it
   opens its own, and the ended accept checks its generation before the offer and the reveal.
+- 2026-12-21: `JS_REF` is app `f46774a0a`: app `cc64f7bd9` plus the change of app PR #975 (`2674e4936` on app
+  main `fcd76be10`). Its contract change is `src/virtual-webm.js`: the 206 head of a range goes out with its first
+  byte, and a range whose upstream fails before that byte answers with the upstream's 4xx or 5xx status (else
+  502) and a JSON error, not a closed connection. Ported as `virtual_webm`: `VirtualWebmSession::serve` waits
+  for the first byte, and an upstream failure keeps its status as a `VirtualWebmError` inside the `io::Error`
+  (`range_whose_upstream_fails_before_its_first_byte_answers_with_a_status`).
+  `check.mjs` at that commit: 16 of 16 match.
