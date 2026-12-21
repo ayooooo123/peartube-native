@@ -1247,6 +1247,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nntp_range_stream_short_part_of_several_lines_sends_all_but_its_last_line() {
+        // The part header declares 30 bytes, but only two 10-byte lines are posted. The reader holds
+        // one line, so the first line goes out before the span error; only the last line is kept back.
+        let mut body =
+            b"=ybegin part=1 line=10 size=30 name=test.bin\r\n=ypart begin=1 end=30\r\n".to_vec();
+        for line in [b"0123456789", b"abcdefghij"] {
+            body.extend(line.iter().map(|b| b + 42));
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"=yend size=30 part=1\r\n.\r\n");
+        let port = spawn_nntp_mock(
+            vec![("seg0".to_owned(), body)],
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let items = collect_range(port, nzb_file(1), 0, 29, 30).await;
+        assert_eq!(
+            items.len(),
+            2,
+            "the first line, then the span error: {items:?}"
+        );
+        assert_eq!(
+            items[0].as_ref().expect("first line").as_ref(),
+            b"0123456789"
+        );
+        let err = items[1].as_ref().expect_err("short part should error");
+        assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
     async fn nntp_range_stream_segments_ending_early_yield_error() {
         // The file declares 20 bytes, but the NZB lists only the part for [0,10).
         let port = spawn_nntp_mock(
