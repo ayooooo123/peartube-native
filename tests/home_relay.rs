@@ -9,24 +9,28 @@
 //!   6. with no Home relay URL set, nothing is read and nothing is dialed;
 //!   7. only the URL decides that: these tests leave the switch beside it off, which says where saves
 //!      go, and an empty URL closes the connection;
-//!   8. a channel that the device follows syncs on this connection.
+//!   8. an older relay costs at most 16 dials, and none after the URL is gone;
+//!   9. a channel that the device follows syncs on this connection.
 //!
 //! mDNS reaches nobody here, as between two subnets.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use peartube_native::external::bridge::CoreExternalNode;
 use peartube_native::external::{ExternalHost, ExternalNode, ExternalOptions};
-use peartube_native::lan::LanDiscovery;
 use peartube_native::lan::host::HostAdapter;
 use peartube_native::lan::mdns::{Adapter, SelfAddressAdapter};
+use peartube_native::lan::{KeyPair, LanDiscovery};
 use peartube_native::node::Node;
 use peartube_native::node::api::{PutMeta, SearchOptions, SourceObject, SourceSpec};
 use peartube_native::node::core::{CoreNode, NodeSource, create_node};
+use peartube_native::node::network::{LanBinding, LanConnection};
+use peartube_native::search::SEARCH_TOPIC;
 use peeroxide::SwarmConfig;
 use peeroxide_dht::hyperdht::HyperDhtConfig;
 use peeroxide_dht::rpc::DhtConfig;
@@ -50,7 +54,7 @@ async fn until(what: &str, limit: Duration, mut check: impl AsyncFnMut() -> bool
 /// Three DHT nodes on the loopback, and the bootstrap list that names them.
 struct Testnet {
     bootstrap: Value,
-    _nodes: Vec<peeroxide::SwarmHandle>,
+    nodes: Vec<peeroxide::SwarmHandle>,
 }
 
 async fn testnet() -> Testnet {
@@ -75,7 +79,7 @@ async fn testnet() -> Testnet {
     }
     Testnet {
         bootstrap: json!(bootstrap),
-        _nodes: nodes,
+        nodes,
     }
 }
 
@@ -88,15 +92,19 @@ async fn open_node(storage: &Path, bootstrap: &Value) -> Arc<CoreNode> {
     }))
     .await
     .expect("node");
+    let lan = open_lan(&node).await;
+    node.net().set_lan(Some(lan)).await.expect("LAN binding");
+    node
+}
+
+async fn open_lan(node: &CoreNode) -> Arc<LanDiscovery> {
     let silent = SelfAddressAdapter::with_adapter(
         Adapter::Host(Arc::new(HostAdapter::new(|_| {}))),
         Ipv4Addr::LOCALHOST,
     );
-    let lan = LanDiscovery::open_with_adapter(silent, node.net().key_pair().clone())
+    LanDiscovery::open_with_adapter(silent, node.net().key_pair().clone())
         .await
-        .expect("LAN DHT");
-    node.net().set_lan(Some(lan)).await.expect("LAN binding");
-    node
+        .expect("LAN DHT")
 }
 
 async fn add_film(node: &CoreNode, id: &str, title: &str) -> String {
@@ -142,6 +150,8 @@ struct StatusServer {
     url: String,
     count: Arc<AtomicUsize>,
     status: Arc<Mutex<Value>>,
+    /// The requests as they came, in lower case.
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl StatusServer {
@@ -151,12 +161,16 @@ impl StatusServer {
         let count = Arc::new(AtomicUsize::new(0));
         let status = Arc::new(Mutex::new(status));
         let (seen, answer) = (count.clone(), status.clone());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let heard = requests.clone();
         tokio::spawn(async move {
             let mut unanswered = Vec::new();
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = [0u8; 4096];
                 let read = socket.read(&mut request).await.unwrap_or(0);
                 assert!(request[..read].starts_with(b"GET /v1/status "));
+                let text = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                heard.lock().unwrap().push(text);
                 seen.fetch_add(1, Ordering::AcqRel);
                 let body = answer.lock().unwrap().clone();
                 if body.is_null() {
@@ -171,7 +185,12 @@ impl StatusServer {
                 socket.write_all((head + &body).as_bytes()).await.ok();
             }
         });
-        Self { url, count, status }
+        Self {
+            url,
+            count,
+            status,
+            requests,
+        }
     }
 
     fn count(&self) -> usize {
@@ -185,7 +204,15 @@ struct Device {
 }
 
 async fn open_device(dir: &Path, bootstrap: &Value, home_relay: Value) -> Device {
-    let node = open_node(&dir.join("device"), bootstrap).await;
+    device_on(
+        open_node(&dir.join("device"), bootstrap).await,
+        dir,
+        home_relay,
+    )
+    .await
+}
+
+async fn device_on(node: Arc<CoreNode>, dir: &Path, home_relay: Value) -> Device {
     let external = ExternalHost::open(ExternalOptions {
         node: {
             let node = node.clone();
@@ -202,6 +229,98 @@ async fn open_device(dir: &Path, bootstrap: &Value, home_relay: Value) -> Device
         .expect("configuration");
     external.apply_torrent_config().await;
     Device { node, external }
+}
+
+/// A device's LAN discovery that notes each `dial_once`. It waits `pause` before it answers, and
+/// makes the dial only when `dials` is set.
+struct Spy {
+    lan: Arc<LanDiscovery>,
+    dials: bool,
+    pause: Duration,
+    seen: Mutex<Vec<SocketAddrV4>>,
+}
+
+impl Spy {
+    async fn on(node: &CoreNode, dials: bool, pause: Duration) -> Arc<Self> {
+        let spy = Arc::new(Self {
+            lan: open_lan(node).await,
+            dials,
+            pause,
+            seen: Mutex::default(),
+        });
+        node.net()
+            .set_lan(Some(spy.clone()))
+            .await
+            .expect("LAN binding");
+        spy
+    }
+
+    fn seen(&self) -> Vec<SocketAddrV4> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl LanBinding for Spy {
+    fn join(&self, topic: [u8; 32]) {
+        self.lan.join(topic);
+    }
+    fn leave(&self, topic: [u8; 32]) {
+        self.lan.leave(topic);
+    }
+    fn destroy(&self) -> BoxFuture<'_, ()> {
+        self.lan.destroy()
+    }
+    fn host(&self) -> Option<String> {
+        self.lan.host()
+    }
+    fn port(&self) -> Option<u16> {
+        self.lan.port()
+    }
+    fn stats(&self) -> Option<Value> {
+        self.lan.stats()
+    }
+    fn dial_direct(&self, public_key: &str, host: &str, port: u16) {
+        self.lan.dial_direct(public_key, host, port);
+    }
+    fn dial_once(
+        &self,
+        public_key: [u8; 32],
+        address: SocketAddrV4,
+        topics: Vec<[u8; 32]>,
+    ) -> BoxFuture<'_, bool> {
+        self.seen.lock().unwrap().push(address);
+        Box::pin(async move {
+            let open = self.dials && self.lan.dial_once(public_key, address, topics).await;
+            tokio::time::sleep(self.pause).await;
+            open
+        })
+    }
+    fn on_connection(
+        &self,
+        callback: Arc<dyn Fn(LanConnection) + Send + Sync>,
+    ) -> Box<dyn Fn() + Send + Sync> {
+        self.lan.on_connection(callback)
+    }
+}
+
+/// A device on a testnet where 20 keys announce the search topic, and an older relay's status, which
+/// names no key.
+async fn device_among_announcers(dir: &Path) -> (Device, Arc<Spy>, StatusServer, Testnet) {
+    let net = testnet().await;
+    for _ in 0..20 {
+        net.nodes[0]
+            .dht()
+            .announce(*SEARCH_TOPIC, &KeyPair::generate(), &[])
+            .await
+            .expect("announce");
+    }
+    let http =
+        StatusServer::open(json!({ "lan": { "host": "127.0.0.1", "port": 4100 }, "channel": "" }))
+            .await;
+    let node = open_node(&dir.join("device"), &net.bootstrap).await;
+    let spy = Spy::on(&node, false, Duration::from_millis(40)).await;
+    let device = device_on(node, dir, relay_at(&http.url)).await;
+    (device, spy, http, net)
 }
 
 fn relay_at(url: &str) -> Value {
@@ -301,22 +420,111 @@ async fn a_wrong_key_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_status_that_names_another_address_is_not_followed() {
+async fn only_the_host_of_the_url_is_dialed() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let dead = json!([DEAD_DHT]);
-    let relay = open_node(&dir.path().join("relay"), &dead).await;
-    let channel = add_film(&relay, ID, TITLE).await;
-    let mut status = status_of(&relay, &channel, true).await;
-    status["lan"]["host"] = json!("127.0.0.2");
-    let http = StatusServer::open(status).await;
-    let device = open_device(dir.path(), &dead, relay_at(&http.url)).await;
+    let status = |host: &str| json!({ "lan": { "host": host, "port": 4100 }, "peerKey": "ab".repeat(32), "channel": "" });
+    let http = StatusServer::open(status("127.0.0.2")).await;
+    let node = open_node(&dir.path().join("device"), &json!([DEAD_DHT])).await;
+    let spy = Spy::on(&node, false, Duration::ZERO).await;
+    let device = device_on(node, dir.path(), relay_at(&http.url)).await;
     until("a second try", Duration::from_secs(10), async || {
         http.count() >= 2
     })
     .await;
-    assert_eq!(device.lan_peers(), 0);
+    assert_eq!(spy.seen(), []);
+
+    *http.status.lock().unwrap() = status("127.0.0.1");
+    until("a dial", Duration::from_secs(10), async || {
+        !spy.seen().is_empty()
+    })
+    .await;
+    assert_eq!(spy.seen()[0], SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4100));
+    device.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_relay_costs_at_most_sixteen_dials() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (device, spy, http, _net) = device_among_announcers(dir.path()).await;
+    until("the first dial", Duration::from_secs(30), async || {
+        !spy.seen().is_empty()
+    })
+    .await;
+    // One answer only: the second try waits for its status, so the dials seen are those of the first.
+    *http.status.lock().unwrap() = Value::Null;
+    until(
+        "the end of the first try",
+        Duration::from_secs(30),
+        async || http.count() >= 2,
+    )
+    .await;
+    assert_eq!(spy.seen().len(), 16);
+    device.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_url_ends_the_dials_to_an_older_relay() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (device, spy, _http, _net) = device_among_announcers(dir.path()).await;
+    until("the first dials", Duration::from_secs(30), async || {
+        spy.seen().len() >= 2
+    })
+    .await;
+    device
+        .external
+        .update_config(json!({ "homeRelay": relay_at("") }))
+        .await
+        .expect("configuration");
+    let dialed = spy.seen().len();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(spy.seen().len(), dialed);
+    device.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_that_opens_after_the_url_is_gone_is_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dead = json!([DEAD_DHT]);
+    let relay = open_node(&dir.path().join("relay"), &dead).await;
+    let http = StatusServer::open(status_of(&relay, "", true).await).await;
+    let node = open_node(&dir.path().join("device"), &dead).await;
+    let _spy = Spy::on(&node, true, Duration::from_millis(500)).await;
+    let device = device_on(node, dir.path(), relay_at(&http.url)).await;
+    device.linked("the open connection").await;
+    device
+        .external
+        .update_config(json!({ "homeRelay": relay_at("") }))
+        .await
+        .expect("configuration");
+    until(
+        "the connection to close",
+        Duration::from_secs(5),
+        async || device.lan_peers() == 0 && relay.net().lan_connection_count() == 0,
+    )
+    .await;
     device.close().await;
     relay.close().await.expect("close the relay");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_in_the_url_is_not_sent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let http = StatusServer::open(json!({ "status": "ok" })).await;
+    let url = http.url.replace("http://", "http://alice:wonderland@");
+    let device = open_device(dir.path(), &json!([DEAD_DHT]), relay_at(&url)).await;
+    until("a request", Duration::from_secs(10), async || {
+        http.count() >= 1
+    })
+    .await;
+    for request in http.requests.lock().unwrap().iter() {
+        assert!(!request.contains("authorization"), "{request}");
+        assert!(
+            !request.contains("alice") && !request.contains("wonderland"),
+            "{request}"
+        );
+    }
+    assert_eq!(device.external.store().get().home_relay.url, url);
+    device.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
