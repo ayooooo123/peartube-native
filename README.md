@@ -372,6 +372,10 @@ tested and rejected for lack of repeatable wins. No ACK, pacing or wire changes.
 ## Known gaps and differences
 
 - Soulseek downloads crossing volumes publish by hard link, or on volumes without links (exFAT) by renaming the synced temp copy onto a free name. If the temp folder and the album folder are on different volumes, the download stays pending rather than exposing a partial track in the library.
+- Test publishers can set `fixture: true` with a test `bootstrap` array in the node or FFI configuration.
+  An empty array uses loopback. Fixture writers mark media synthetic, but normal Rust catalogs still list it.
+  Do not use a production store or public bootstrap for tests.
+- The newer-storage and unreadable-identity protections from app #930 are not ported at this pin.
 
 - JS plugins from `<storage>/plugins` (`PEARTUBE_PLUGINS_DIR`, `*.mjs`) are a permanent difference: this crate cannot load JavaScript. Its built-in plugins register through `MirrorHost::register`; `p2p-replicate` (`replicate`) and `hiverelay-seed` are built on `CoreNode` and registered by the relay.
 - `hiverelay-seed` marks HiveRelay connections bulk on the shared traffic gate, which buckets them and reports `peersBusy`; the gate's `pause`/`resume` hold and release that connection's inbound reads (`ReadGate` in `src/node/network.rs`), so `hiverelayUploadMbps` caps what the peer can draw from it.

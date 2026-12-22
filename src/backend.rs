@@ -411,10 +411,6 @@ impl Backend {
         K: crate::node::api::CastFactory<F::Node> + Send + Sync + 'static,
         F::Node: 'static,
     {
-        let stream_server = config
-            .get("streamServer")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
         let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
         let suspension = Suspension::spawn(forward_lifecycle(ingress.clone()))
@@ -460,7 +456,7 @@ impl Backend {
                     });
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
-                    app.set_stream_server(stream_server);
+                    app.configure_node(config, false);
                     let answer_sink = Arc::clone(&sink);
                     let latest = Arc::new(CastIngress::default());
                     tokio::spawn(frontdoor(
@@ -612,10 +608,6 @@ impl Backend {
         K: crate::node::api::CastFactory<F::Node> + Send + Sync + 'static,
         F::Node: 'static,
     {
-        let stream_server = config
-            .get("streamServer")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
         let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
         let suspension = Suspension::spawn(forward_lifecycle(ingress.clone()))
@@ -644,7 +636,7 @@ impl Backend {
                     let sink = Arc::new(Mutex::new(on_line));
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
-                    app.set_stream_server(stream_server);
+                    app.configure_node(config, true);
                     let answer_sink = Arc::clone(&sink);
                     tokio::spawn(frontdoor(
                         ingress_rx,

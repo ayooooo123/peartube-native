@@ -909,6 +909,22 @@ fn parse_watch(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
     })
 }
 
+pub(crate) const FIXTURE_ONLY: &str = "A fixture node publishes only synthetic media";
+pub(crate) const INVALID_SYNTHETIC: &str = "synthetic must be true or false";
+
+/// Local writes only: replicated ops must still apply identically on every node.
+pub(crate) fn announce_write_error(op: &Value, fixture: bool) -> Option<&'static str> {
+    if op.get("type").and_then(Value::as_str) != Some("announce") {
+        return None;
+    }
+    match op.get("synthetic") {
+        Some(Value::Bool(true)) => None,
+        _ if fixture => Some(FIXTURE_ONLY),
+        None | Some(Value::Bool(false)) => None,
+        _ => Some(INVALID_SYNTHETIC),
+    }
+}
+
 /// `decodeOp`: a channel op as JSON, if it passes every field check. The parsed object is returned
 /// unchanged, including unknown fields.
 pub fn decode_op(value: impl AsRef<[u8]>) -> Option<Value> {

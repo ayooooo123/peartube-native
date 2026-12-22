@@ -1568,7 +1568,21 @@ fn key_pair_option(value: &Value) -> Option<peeroxide::KeyPair> {
 }
 
 /// `createNode(opts)`, the reference's opening order and undo discipline.
-pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
+pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError> {
+    let fixture = options.get("fixture") == Some(&Value::Bool(true));
+    let mut bootstrap = super::network::bootstrap_list(options.get("bootstrap"));
+    if fixture {
+        let Some(entries) = options.get("bootstrap").and_then(Value::as_array) else {
+            return Err(NodeError("A fixture node needs a test swarm".into()));
+        };
+        if entries.is_empty() {
+            // Network resolves an empty list to the public DHT. Keep isolated tests on loopback.
+            bootstrap.push("127.0.0.1:9".into());
+        } else if bootstrap.is_empty() {
+            return Err(NodeError("A fixture node needs a test swarm".into()));
+        }
+        options["includeSynthetic"] = Value::Bool(true);
+    }
     let storage_path = options
         .get("storage")
         .and_then(Value::as_str)
@@ -1859,6 +1873,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         },
     ));
     let hooks = Hooks {
+        fixture,
         update: {
             let weak = weak.clone();
             Some(Arc::new(move || {
@@ -1964,7 +1979,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         ensure_owner_and_claim(&shared, &channel).await?;
     }
 
-    let bootstrap = super::network::bootstrap_list(options.get("bootstrap"));
     let private_host = options
         .get("privateHost")
         .and_then(Value::as_str)
