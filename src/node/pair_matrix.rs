@@ -861,9 +861,22 @@ async fn a_cancel_after_the_offer_sends_the_tv_no_reveal() {
     let mut held = HeldTv::open().await;
     let first = held.scan();
     assert!(held.opening().await, "the phone opens the pairing channel");
-    // The TV answers the open; its answer to the offer waits until the phone cancelled.
+    // The phone's channel exists before the TV answers it: a hold that starts again before that
+    // answer keeps it, and the phone never offers.
+    assert!(
+        eventually(|| {
+            held.tv_mux
+                .is_opened(PAIR_CANDIDATE_SPEC.protocol.name, None)
+        })
+        .await,
+        "the TV answers the open"
+    );
+    // The answer goes out while the phone's offer waits, so the TV's answer to the offer is held
+    // until the phone cancelled.
+    held.phone_mux.cork();
     held.tv_mux.uncork();
     held.tv_mux.cork();
+    held.phone_mux.uncork();
     let offered = eventually(|| held.tv_saw().iter().any(|seen| seen == "phoneConnected")).await;
     assert!(offered, "the TV takes the offer");
     held.phone.pairing().cancel("cancelled");
