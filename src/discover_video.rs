@@ -7280,6 +7280,44 @@ mod tests {
         srv.abort();
     }
 
+    // Vectors from app test/discover-youtube-late-probe.test.js.
+    #[tokio::test]
+    async fn youtube_audio_only_and_mp4_watches_mint_again_when_cut_after_one_minute() {
+        use crate::discover_platforms::fake_youtube::{Streams, start};
+        let watch_of = |base: &str, payload: Value| {
+            let mut cfg = DiscoverVideoConfig::new(true);
+            cfg.youtube_api_base = base.to_owned();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    DiscoverVideo::new(cfg).watch(payload, &DummyOps),
+                )
+                .await
+                .expect("the watch answers in time")
+                .expect("the watch succeeds")
+            }
+        };
+
+        let music = start(|vis| vis == "VIS_1", Streams::Adaptive).await;
+        let track = watch_of(
+            &music.base,
+            json!({ "url": "https://www.youtube.com/watch?v=audCut12345", "audioOnly": true }),
+        )
+        .await;
+        assert_eq!(track["selectedQuality"], "audio");
+        let direct = track["directUrl"].as_str().unwrap_or_default();
+        assert!(direct.ends_with("itag=251&vis=VIS_2"), "{direct}");
+
+        let mp4 = start(|vis| vis == "VIS_1", Streams::Muxed).await;
+        let watch = watch_of(
+            &mp4.base,
+            json!({ "url": "https://www.youtube.com/watch?v=mp4Cut12345" }),
+        )
+        .await;
+        let direct = watch["directUrl"].as_str().unwrap_or_default();
+        assert!(direct.ends_with("itag=18&vis=VIS_2"), "{direct}");
+    }
+
     // test/discover-captions.test.js: a rate-limited caption track answers 429 with Retry-After,
     // then loads on a later request.
     #[tokio::test]

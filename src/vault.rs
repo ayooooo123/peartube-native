@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -634,6 +635,16 @@ pub struct VaultManager {
     /// The unlocked payload's fields this engine does not read (a newer engine's), sealed again
     /// with every save.
     payload_extras: Map<String, Value>,
+    /// The seal key whose last read of the queue opened no record; a new record resets it. The
+    /// queue can keep lines of another identity, and each account change asks for a flush.
+    nothing_sealed: Mutex<Option<[u8; 32]>>,
+}
+
+/// One queued record: the line in `sealed-pending.ndjson` and what it unseals to.
+#[derive(Debug)]
+pub struct SealedPending {
+    pub line: String,
+    pub item: Value,
 }
 
 impl Drop for VaultManager {
@@ -653,6 +664,7 @@ impl VaultManager {
             envelope: None,
             vmk: None,
             payload_extras: Map::new(),
+            nothing_sealed: Mutex::new(None),
         };
         mgr.load_envelope();
         mgr
@@ -927,49 +939,72 @@ impl VaultManager {
         let sealed = seal_for_public_key(raw.as_bytes(), pub_key)
             .map_err(|_| VaultError::new("Invalid seal public key"))?;
         append_0600(&self.pending_file, &format!("{sealed}\n"))?;
+        *self.nothing_sealed() = None;
         Ok(VaultSealPendingResult {
             queued: true,
             pending_count: self.pending_count(),
         })
     }
 
-    /// `drainSealedPending(sealKeyPair)`: takes the records that this key opens and removes
-    /// exactly their lines. A line that another identity on this node sealed, or one that does
-    /// not open to a record, stays queued.
-    pub fn drain_sealed_pending(&self, seal_pub: &[u8; 32], seal_sec: &[u8; 32]) -> Vec<Value> {
+    fn nothing_sealed(&self) -> MutexGuard<'_, Option<[u8; 32]>> {
+        self.nothing_sealed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `readSealedPending(sealKeyPair)`: the records that this key opens. They stay queued until
+    /// [`Self::clear_sealed_pending`] removes their lines.
+    pub fn read_sealed_pending(
+        &self,
+        seal_pub: &[u8; 32],
+        seal_sec: &[u8; 32],
+    ) -> Vec<SealedPending> {
+        if *self.nothing_sealed() == Some(*seal_pub) {
+            return Vec::new();
+        }
         let Ok(raw) = fs::read_to_string(&self.pending_file) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let mut kept = String::new();
-        for line in raw.lines() {
-            let hex = line.trim();
-            if hex.is_empty() {
+        for hex in raw.lines().map(str::trim).filter(|hex| !hex.is_empty()) {
+            let Some(mut buf) = unseal_with_keypair(hex, seal_pub, seal_sec) else {
                 continue;
-            }
-            let record = unseal_with_keypair(hex, seal_pub, seal_sec).and_then(|mut buf| {
-                let parsed = serde_json::from_slice::<Value>(&buf)
-                    .ok()
-                    .filter(Value::is_object);
-                buf.zeroize();
-                parsed
-            });
-            match record {
-                Some(record) => out.push(record),
-                None => {
-                    kept.push_str(hex);
-                    kept.push('\n');
-                }
+            };
+            let parsed = serde_json::from_slice::<Value>(&buf);
+            buf.zeroize();
+            if let Ok(item) = parsed
+                && item.is_object()
+            {
+                out.push(SealedPending {
+                    line: hex.to_owned(),
+                    item,
+                });
             }
         }
-        if !out.is_empty() {
-            let _cleared = if kept.is_empty() {
-                fs::remove_file(&self.pending_file).map_err(|e| VaultError::new(e.to_string()))
-            } else {
-                write_atomic_0600(&self.pending_file, &kept)
-            };
+        if out.is_empty() {
+            *self.nothing_sealed() = Some(*seal_pub);
         }
         out
+    }
+
+    /// `clearSealedPending(consumedLines)`: removes exactly these lines. A line that another
+    /// identity on this node sealed, or one sealed since the read, stays queued.
+    pub fn clear_sealed_pending(&self, lines: &[String]) -> Result<(), VaultError> {
+        let Ok(raw) = fs::read_to_string(&self.pending_file) else {
+            return Ok(());
+        };
+        let mut kept = String::new();
+        for hex in raw.lines().map(str::trim) {
+            if !hex.is_empty() && !lines.iter().any(|line| line == hex) {
+                kept.push_str(hex);
+                kept.push('\n');
+            }
+        }
+        if kept.is_empty() {
+            fs::remove_file(&self.pending_file).map_err(|e| VaultError::new(e.to_string()))
+        } else {
+            write_atomic_0600(&self.pending_file, &kept)
+        }
     }
 }
 
@@ -1007,10 +1042,10 @@ mod tests {
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
-    /// App #832 (`test/vault-drain-owner.test.js`): B's drain keeps A's sealed records, and A
-    /// drains them once after a restart.
+    /// App #832 (`test/vault-drain-owner.test.js`): B's flush keeps A's sealed records, and A
+    /// takes them once after a restart.
     #[test]
-    fn a_drain_keeps_the_records_another_identity_sealed() {
+    fn a_flush_keeps_the_records_another_identity_sealed() {
         let a = derive_identity(PHRASE).expect("derive A");
         let b = derive_identity(
             "legal winner thank year wave sausage worth useful legal winner thank yellow",
@@ -1034,37 +1069,62 @@ mod tests {
                 .expect("seal");
         }
         assert_eq!(queue.pending_count(), 3);
-        let ids = |items: Vec<Value>| -> Vec<String> {
+        let ids = |items: &[SealedPending]| -> Vec<String> {
             items
                 .iter()
-                .map(|item| item["record"]["id"].as_str().unwrap_or_default().to_owned())
+                .map(|sealed| {
+                    sealed.item["record"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
                 .collect()
         };
+        let clear = |queue: &VaultManager, items: Vec<SealedPending>| {
+            let lines: Vec<String> = items.into_iter().map(|sealed| sealed.line).collect();
+            queue.clear_sealed_pending(&lines).expect("clear");
+        };
 
-        let drained = queue.drain_sealed_pending(&b.seal_public_key, &b.seal_secret_key);
-        assert_eq!(ids(drained), ["imdb:tt0832002"]);
+        let read = queue.read_sealed_pending(&b.seal_public_key, &b.seal_secret_key);
+        assert_eq!(ids(&read), ["imdb:tt0832002"]);
+        assert_eq!(queue.pending_count(), 3, "a read removes nothing");
+        clear(&queue, read);
         assert_eq!(
             queue.pending_count(),
             2,
-            "A's sealed records stay after B's drain"
+            "A's sealed records stay after B's flush"
         );
         assert!(
             queue
-                .drain_sealed_pending(&b.seal_public_key, &b.seal_secret_key)
+                .read_sealed_pending(&b.seal_public_key, &b.seal_secret_key)
                 .is_empty(),
-            "a second drain by B returns nothing"
+            "a second read by B returns nothing"
         );
         assert_eq!(queue.pending_count(), 2);
+        queue
+            .seal_pending(
+                &json!({ "type": "watchProgress", "id": "imdb:tt0832004" }),
+                &b_pub,
+            )
+            .expect("seal");
+        let read = queue.read_sealed_pending(&b.seal_public_key, &b.seal_secret_key);
+        assert_eq!(
+            ids(&read),
+            ["imdb:tt0832004"],
+            "a record sealed after an empty read"
+        );
+        clear(&queue, read);
 
         let restarted = VaultManager::new(dir.path());
-        let drained = restarted.drain_sealed_pending(&a.seal_public_key, &a.seal_secret_key);
-        assert_eq!(ids(drained), ["imdb:tt0832001", "imdb:tt0832003"]);
+        let read = restarted.read_sealed_pending(&a.seal_public_key, &a.seal_secret_key);
+        assert_eq!(ids(&read), ["imdb:tt0832001", "imdb:tt0832003"]);
+        clear(&restarted, read);
         assert_eq!(restarted.pending_count(), 0);
         assert!(
             restarted
-                .drain_sealed_pending(&a.seal_public_key, &a.seal_secret_key)
+                .read_sealed_pending(&a.seal_public_key, &a.seal_secret_key)
                 .is_empty(),
-            "A drains its records only once"
+            "A takes its records only once"
         );
     }
 
@@ -1194,10 +1254,12 @@ mod tests {
         assert_eq!(unlocked["mnemonic"], PHRASE);
         assert!(!vm.is_locked());
 
-        let drained = vm.drain_sealed_pending(&id.seal_public_key, &id.seal_secret_key);
-        assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0]["record"]["id"], "imdb:tt1");
-        assert_eq!(drained[1]["record"]["posMs"], 30_000);
+        let read = vm.read_sealed_pending(&id.seal_public_key, &id.seal_secret_key);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].item["record"]["id"], "imdb:tt1");
+        assert_eq!(read[1].item["record"]["posMs"], 30_000);
+        let lines: Vec<String> = read.into_iter().map(|sealed| sealed.line).collect();
+        vm.clear_sealed_pending(&lines).expect("clear");
         assert_eq!(vm.pending_count(), 0);
 
         vm.remove_slot(&pk_slot.id, false).expect("remove slot");

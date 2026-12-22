@@ -96,7 +96,7 @@ relay logs `private guard failed to start` and runs without it.
 
 The cast stack (the app's `createCastController`) opens with the node and
 answers `/v1/cast/*` from it, closing with a stop or reopen. `status.lan` reports
-`{host, port}`, as JS does. JS plugins from
+`{host, port}` and `status.peerKey` the key that answers there, as JS does. JS plugins from
 `<storage>/plugins` do not load ([known gaps](known-gaps.md)).
 The UI and web player come from `PEARTUBE_WEB_DIR` (default: `web/` beside the binary).
 `relay.Dockerfile` builds the image from this stack and the app's `src/ui.js` and

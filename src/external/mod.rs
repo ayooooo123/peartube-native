@@ -7,6 +7,7 @@
 pub mod bridge;
 pub mod catalog;
 pub mod debrid;
+pub mod home_relay;
 pub mod http_client;
 pub mod indexers;
 pub mod proxy;
@@ -42,6 +43,7 @@ use crate::node::meta_helpers::{
     CacheLocalMetaInput, CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource,
     MetaSearchHit,
 };
+use crate::node::network::HomeRelayEndpoint;
 use crate::protocol::{hex_encode, js_trim};
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
@@ -50,6 +52,7 @@ use self::catalog::{
     CatalogBrowseQuery, CatalogBrowseResponse, CatalogService, TitleDetailResponse,
 };
 use self::debrid::{DebridSelection, check_debrid_cache, resolve_with_debrid};
+use self::home_relay::{HomeRelayConnection, HomeRelayLink, auth_headers};
 use self::http_client::{HttpFetchOptions, RequestBody, http_json};
 use self::indexers::{IndexerError, IndexerSearchRequest, search_indexers, test_indexer};
 use self::proxy::{
@@ -344,6 +347,19 @@ pub trait ExternalNode: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn serve_magnet_index(&self, _enabled: bool) {}
+    /// This node's own LAN endpoint, when LAN discovery runs.
+    fn lan_address(&self) -> Option<(String, u16)> {
+        None
+    }
+    /// `connectHomeRelay`: the open LAN connection to the Home relay, or `None`. Nothing more is
+    /// looked up or dialed once `link` has lost its sender.
+    fn connect_home_relay(
+        &self,
+        _relay: HomeRelayEndpoint,
+        _link: tokio::sync::watch::Receiver<()>,
+    ) -> BoxFuture<'_, Option<HomeRelayConnection>> {
+        Box::pin(async { None })
+    }
     /// Stable identity of the underlying node across fresh wrapper allocations.
     fn identity(&self) -> usize {
         std::ptr::from_ref(self).cast::<()>() as usize
@@ -759,6 +775,7 @@ pub struct ExternalHost {
     torrent: TorrentAdapter,
     catalog: CatalogService,
     similar: SimilarEngine,
+    home_relay: HomeRelayLink,
     allow_private_urls: bool,
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     candidate_cache: Mutex<HashMap<String, CachedCandidateEntry>>,
@@ -796,6 +813,7 @@ impl ExternalHost {
             torrent,
             catalog,
             similar,
+            home_relay: HomeRelayLink::default(),
             allow_private_urls: options.allow_private_urls,
             onchange: options.onchange,
             candidate_cache: Mutex::new(HashMap::new()),
@@ -1002,8 +1020,11 @@ impl ExternalHost {
         ))
     }
 
+    /// `applyNodeState()`: the node opened, or the configuration changed.
     pub async fn apply_torrent_config(&self) {
         let cfg = self.store.get();
+        self.home_relay
+            .update(&cfg.home_relay.url, &self.node, self.allow_private_urls);
         let node = (self.node)();
         let private_routing = node.as_ref().is_some_and(|n| n.private_routing());
         if let Some(n) = node {
@@ -1022,6 +1043,7 @@ impl ExternalHost {
     }
 
     pub async fn shutdown(&self) {
+        self.home_relay.close();
         lock(&self.prewarm_cache).clear();
         let drained: Vec<ActiveTokenEntry> = {
             let mut guard = lock(&self.stream_tokens);
@@ -1375,15 +1397,10 @@ impl ExternalHost {
                 } else {
                     saved.home_relay.api_token.as_str()
                 };
-                let headers = if token.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![("authorization".to_owned(), format!("Bearer {token}"))]
-                };
                 let res = http_json(
                     &format!("{url}/v1/status"),
                     HttpFetchOptions {
-                        headers,
+                        headers: auth_headers(token),
                         timeout_ms: 8_000,
                         allow_private: self.allow_private_urls,
                         allow_lan: true,
@@ -2306,19 +2323,11 @@ impl ExternalHost {
 
         if target == "relay" {
             let base = cfg.home_relay.url.trim_end_matches('/');
-            let headers = if cfg.home_relay.api_token.is_empty() {
-                Vec::new()
-            } else {
-                vec![(
-                    "authorization".to_owned(),
-                    format!("Bearer {}", cfg.home_relay.api_token),
-                )]
-            };
             let res = http_json(
                 &format!("{base}/v1/acquire"),
                 HttpFetchOptions {
                     method: Method::POST,
-                    headers,
+                    headers: auth_headers(&cfg.home_relay.api_token),
                     body: RequestBody::Json(json!({
                         "id": media_id,
                         "title": title,
@@ -2685,7 +2694,9 @@ mod tests {
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-    struct MockNodeState {
+    pub(super) struct MockNodeState {
+        /// This node's own LAN endpoint.
+        pub(super) lan: Option<(String, u16)>,
         local_entries: Mutex<Vec<Entry>>,
         global_hits: Mutex<Vec<Value>>,
         global_search_calls: AtomicUsize,
@@ -2701,6 +2712,7 @@ mod tests {
     impl Default for MockNodeState {
         fn default() -> Self {
             Self {
+                lan: None,
                 local_entries: Mutex::new(Vec::new()),
                 global_hits: Mutex::new(Vec::new()),
                 global_search_calls: AtomicUsize::new(0),
@@ -2715,6 +2727,10 @@ mod tests {
     }
 
     impl ExternalNode for MockNodeState {
+        fn lan_address(&self) -> Option<(String, u16)> {
+            self.lan.clone()
+        }
+
         fn search<'a>(
             &'a self,
             id: Option<&'a str>,
@@ -3155,6 +3171,20 @@ mod tests {
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].0.as_deref(), Some("Bearer relay-secret"));
             assert_eq!(calls[0].1["source"]["url"], "http://cdn.test/matrix.mkv");
+        }
+
+        // Without a target the switch decides, and a change of the switch alone keeps the URL.
+        for (enabled, target) in [(true, "relay"), (false, "local")] {
+            let view = host
+                .update_config(json!({ "homeRelay": { "enabled": enabled } }))
+                .await
+                .expect("switch");
+            assert_eq!(view["homeRelay"]["url"], format!("http://127.0.0.1:{port}"));
+            let saved = host
+                .save_to_peartube(json!({ "token": http_tok }))
+                .await
+                .expect("save");
+            assert_eq!(saved.target, target);
         }
 
         // NNTP stream token cannot be saved directly

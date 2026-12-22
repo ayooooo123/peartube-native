@@ -184,6 +184,119 @@ fn load_yt_visitor(clean_base: &str) -> String {
         .unwrap_or_default()
 }
 
+fn forget_yt_visitor(clean_base: &str) {
+    if let Ok(mut guard) = YT_VISITOR_CACHE.lock() {
+        guard.remove(clean_base);
+    }
+}
+
+// googlevideo refuses (HTTP 403) every range past about one minute of media in replies
+// minted for a flagged visitor. A playback mint reads 1 KiB at 90 s to find out, and then
+// mints again with up to 3 fresh visitors.
+const YT_LATE_PROBE_MS: u64 = 90_000;
+const YT_LATE_PROBE_BYTES: u64 = 1024;
+const YT_LATE_PROBE_TIMEOUT_MS: u64 = 5_000;
+const YT_FRESH_VISITOR_TRIES: usize = 3;
+
+/// The probe range of a player reply: the URL and the first byte of 1 KiB at 90 s (the last
+/// KiB of shorter media). Audio comes first because its bytes follow media time closely.
+fn late_probe_target(data: &Value) -> Option<(&str, u64)> {
+    let sd = data.get("streamingData")?;
+    let listed_ms = value_as_u64(data.pointer("/videoDetails/lengthSeconds"))
+        .unwrap_or(0)
+        .saturating_mul(1000);
+    let sized: Vec<(&Value, &str, u64, u64)> = ["adaptiveFormats", "formats"]
+        .iter()
+        .filter_map(|key| sd.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|f| {
+            let url = f
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())?;
+            let size = value_as_u64(f.get("contentLength")).filter(|&s| s > YT_LATE_PROBE_BYTES)?;
+            let dur = value_as_u64(f.get("approxDurationMs"))
+                .filter(|&d| d > 0)
+                .unwrap_or(listed_ms);
+            (dur > 0).then_some((f, url, size, dur))
+        })
+        .collect();
+    let &(_, url, size, dur) = sized
+        .iter()
+        .find(|(f, ..)| {
+            f.get("mimeType")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/"))
+        })
+        .or_else(|| sized.first())?;
+    let at =
+        u64::try_from(u128::from(size) * u128::from(YT_LATE_PROBE_MS.min(dur)) / u128::from(dur))
+            .unwrap_or(u64::MAX);
+    Some((url, (size - YT_LATE_PROBE_BYTES).min(at)))
+}
+
+/// True only when googlevideo refuses the late probe of the reply with 403. Every URL of one
+/// reply has the same cut, so one sized format is enough. A reply without a sized googlevideo
+/// format, or a probe without an answer, keeps the reply.
+async fn late_range_refused(data: &Value, allow_private: bool) -> bool {
+    let Some((url, start)) = late_probe_target(data) else {
+        return false;
+    };
+    let (target, use_query_range) = crate::virtual_webm::build_range_request_target(
+        url,
+        start,
+        start + YT_LATE_PROBE_BYTES - 1,
+    );
+    if !use_query_range {
+        return false;
+    }
+    let ua = data
+        .get("_ytUserAgent")
+        .and_then(Value::as_str)
+        .unwrap_or(YT_ANDROID_UA);
+    let probe = http_fetch_bytes(
+        &late_probe_url(target),
+        HttpFetchOptions {
+            method: Method::GET,
+            headers: vec![("user-agent".to_owned(), ua.to_owned())],
+            timeout_ms: YT_LATE_PROBE_TIMEOUT_MS,
+            max_bytes: 64 * 1024,
+            allow_private,
+            ..Default::default()
+        },
+    )
+    .await;
+    // A transport error or timeout says nothing about the visitor: not refused.
+    probe.is_ok_and(|res| res.status == 403)
+}
+
+#[cfg(not(test))]
+fn late_probe_url(target: String) -> String {
+    target
+}
+
+/// Tests stand googlevideo in with `https://p<port>.googlevideo.com/...`, which this sends to
+/// the local server on `<port>`, so the probe keeps its googlevideo `range=` query.
+#[cfg(test)]
+fn late_probe_url(target: String) -> String {
+    let Ok(url) = Url::parse(&target) else {
+        return target;
+    };
+    let port = url
+        .host_str()
+        .and_then(|h| h.strip_suffix(".googlevideo.com"))
+        .and_then(|h| h.strip_prefix('p'))
+        .and_then(|p| p.parse::<u16>().ok());
+    match port {
+        Some(port) => format!(
+            "http://127.0.0.1:{port}{}?{}",
+            url.path(),
+            url.query().unwrap_or_default()
+        ),
+        None => target,
+    }
+}
+
 async fn fetch_youtube_visitor_id(clean_base: &str, allow_private: bool) -> Option<String> {
     let url = format!("{clean_base}/youtubei/v1/visitor_id?prettyPrint=false");
     let payload = json!({
@@ -1020,11 +1133,33 @@ pub async fn fetch_youtube_innertube_player_accepting(
         Err(err) => Err(err),
     };
 
-    let (data, working_visitor) = outcome?;
-    if !working_visitor.is_empty() {
+    let (mut data, mut working_visitor) = outcome?;
+    // A playback mint keeps a visitor, and caches its reply, only when googlevideo serves the
+    // reply past the one-minute cut.
+    let mut refused = opts.prefer_seekable && late_range_refused(&data, allow_private).await;
+    if refused {
+        forget_yt_visitor(clean_base);
+        for _ in 0..YT_FRESH_VISITOR_TRIES {
+            let Some(fresh_visitor) = fetch_youtube_visitor_id(clean_base, allow_private).await
+            else {
+                break;
+            };
+            // A failed retry keeps the last reply: its first minute still plays.
+            let Ok(retry) = try_youtube_player_ladder(ladder, &fresh_visitor).await else {
+                break;
+            };
+            (data, working_visitor) = retry;
+            refused = late_range_refused(&data, allow_private).await;
+            if !refused {
+                break;
+            }
+        }
+    }
+    if !working_visitor.is_empty() && !refused {
         store_yt_visitor(clean_base, &working_visitor);
     }
-    if has_playable_youtube_url(&data)
+    if !refused
+        && has_playable_youtube_url(&data)
         && let Ok(mut guard) = YT_PLAYER_CACHE.lock()
     {
         if guard.len() >= YT_PLAYER_CACHE_MAX && !guard.contains_key(&cache_key) {
@@ -2615,6 +2750,191 @@ pub async fn resolve_peertube_video(
     })
 }
 
+/// A fake YouTube for the late-range probe tests. `/youtubei/v1/visitor_id` hands out `VIS_1`,
+/// `VIS_2`, ... in order. A player reply signs its googlevideo URLs for the visitor that the
+/// mint sent. googlevideo refuses (403) every range of a flagged visitor's URL that starts past
+/// the first minute of media. Every format holds 180 s of media.
+#[cfg(test)]
+pub(crate) mod fake_youtube {
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    /// Which formats a player reply carries.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Streams {
+        /// VP9 video (itag 248) and Opus audio (itag 251).
+        Adaptive,
+        /// One muxed MP4 (itag 18).
+        Muxed,
+    }
+
+    fn size_of(itag: u64) -> u64 {
+        match itag {
+            18 => 9_000_000,
+            248 => 30_000_000,
+            _ => 3_000_000,
+        }
+    }
+
+    pub(crate) struct FakeYoutube {
+        pub(crate) base: String,
+        sent: Arc<Mutex<Vec<String>>>,
+        srv: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeYoutube {
+        /// The visitor each player request sent, in order.
+        pub(crate) fn sent(&self) -> Vec<String> {
+            self.sent.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    impl Drop for FakeYoutube {
+        fn drop(&mut self) {
+            self.srv.abort();
+        }
+    }
+
+    fn streaming_data(streams: Streams, port: u16, visitor: &str) -> Value {
+        let format = |itag: u64, extra: Value| {
+            let mut f = json!({
+                "itag": itag,
+                "url": format!(
+                    "https://p{port}.googlevideo.com/videoplayback?itag={itag}&vis={visitor}"
+                ),
+                "contentLength": size_of(itag).to_string(),
+                "approxDurationMs": "180000",
+            });
+            if let (Some(obj), Some(more)) = (f.as_object_mut(), extra.as_object()) {
+                obj.extend(more.clone());
+            }
+            f
+        };
+        match streams {
+            Streams::Adaptive => json!({ "adaptiveFormats": [
+                format(248, json!({
+                    "mimeType": "video/webm; codecs=\"vp9\"",
+                    "height": 1080,
+                    "indexRange": { "start": "0", "end": "999" },
+                })),
+                format(251, json!({
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "indexRange": { "start": "0", "end": "499" },
+                })),
+            ] }),
+            Streams::Muxed => json!({ "formats": [
+                format(18, json!({
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "height": 360,
+                })),
+            ] }),
+        }
+    }
+
+    fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Full::new(body.into()))
+            .expect("the fake builds a valid reply")
+    }
+
+    /// The answer of googlevideo to a `range=` request of `query`.
+    fn media(query: &str, flagged: fn(&str) -> bool) -> Response<Full<Bytes>> {
+        let Ok(url) = Url::parse(&format!("http://up/?{query}")) else {
+            return reply(StatusCode::BAD_REQUEST, "");
+        };
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        let start = param("range")
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let first_minute = size_of(param("itag").parse().unwrap_or(0)) / 3;
+        if flagged(&param("vis")) && start >= first_minute {
+            return reply(StatusCode::FORBIDDEN, "");
+        }
+        reply(StatusCode::OK, vec![0u8; 1024])
+    }
+
+    pub(crate) async fn start(flagged: fn(&str) -> bool, streams: Streams) -> FakeYoutube {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let visitors = Arc::new(Mutex::new(0usize));
+        let sent_srv = Arc::clone(&sent);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let sent = Arc::clone(&sent_srv);
+                let visitors = Arc::clone(&visitors);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let path = req.uri().path().to_owned();
+                        let answer = if path == "/youtubei/v1/visitor_id" {
+                            let mut n = visitors.lock().unwrap_or_else(|e| e.into_inner());
+                            *n += 1;
+                            let body =
+                                json!({ "responseContext": { "visitorData": format!("VIS_{n}") } });
+                            reply(StatusCode::OK, body.to_string())
+                        } else if path == "/youtubei/v1/player" {
+                            let visitor = req
+                                .headers()
+                                .get("x-goog-visitor-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned();
+                            sent.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(visitor.clone());
+                            let body = json!({
+                                "playabilityStatus": { "status": "OK" },
+                                "responseContext": { "visitorData": visitor },
+                                "videoDetails": { "lengthSeconds": "180" },
+                                "streamingData": streaming_data(streams, port, &visitor),
+                            });
+                            reply(StatusCode::OK, body.to_string())
+                        } else if path == "/videoplayback" {
+                            media(req.uri().query().unwrap_or_default(), flagged)
+                        } else if path.starts_with("/youtubei/") {
+                            reply(StatusCode::OK, "{}")
+                        } else {
+                            reply(StatusCode::NOT_FOUND, "")
+                        };
+                        async move { Ok::<_, Infallible>(answer) }
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                    {
+                        eprintln!("fake youtube connection: {err}");
+                    }
+                });
+            }
+        });
+        FakeYoutube {
+            base: format!("http://127.0.0.1:{port}"),
+            sent,
+            srv,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3211,6 +3531,51 @@ mod tests {
         assert_eq!(load_yt_visitor(&base), "CgtfreshGood3");
 
         srv.abort();
+    }
+
+    /// A playback mint of the late-probe fake, under a time limit.
+    async fn late_probe_mint(base: &str, video_id: &str, force_refresh: bool) -> Value {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            fetch_youtube_innertube_player_with_opts(
+                video_id,
+                base,
+                true,
+                YoutubePlayerOptions {
+                    force_refresh,
+                    require_streams: true,
+                    prefer_seekable: true,
+                },
+            ),
+        )
+        .await
+        .expect("the mint answers in time")
+        .expect("the mint succeeds")
+    }
+
+    // Vectors from app test/discover-youtube-late-probe.test.js.
+    #[tokio::test]
+    async fn a_playback_mint_cut_after_one_minute_mints_again_with_a_fresh_visitor_and_keeps_it() {
+        use super::fake_youtube::{Streams, start};
+        let yt = start(|vis| vis == "VIS_1", Streams::Adaptive).await;
+        let player = late_probe_mint(&yt.base, "cutVid12345", false).await;
+        let audio_url = player
+            .pointer("/streamingData/adaptiveFormats/1/url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(audio_url.ends_with("itag=251&vis=VIS_2"), "{audio_url}");
+        late_probe_mint(&yt.base, "cutVid12345", true).await;
+        assert_eq!(yt.sent(), ["VIS_1", "VIS_2", "VIS_2"]);
+    }
+
+    #[tokio::test]
+    async fn a_visitor_still_cut_after_three_fresh_visitors_is_neither_kept_nor_cached() {
+        use super::fake_youtube::{Streams, start};
+        let yt = start(|_| true, Streams::Adaptive).await;
+        late_probe_mint(&yt.base, "allCut12345", false).await;
+        assert_eq!(yt.sent(), ["VIS_1", "VIS_2", "VIS_3", "VIS_4"]);
+        late_probe_mint(&yt.base, "allCut12345", false).await;
+        assert_eq!(yt.sent().get(4).map(String::as_str), Some("VIS_5"));
     }
 
     /// Serves the queued `streamingData` replies to `/youtubei/v1/player` in order (the last

@@ -24,7 +24,7 @@ use crate::mnemonic::{
 use crate::protocol::{clean_text, hex_encode, is_hex64, js_trim};
 use crate::storage_format::{StorageError, assert_storage_format, mark_storage_format};
 use crate::vault::{
-    PublicVaultSlot, VaultError, VaultManager, VaultMetadata, VaultRemoveSlotResult,
+    PublicVaultSlot, SealedPending, VaultError, VaultManager, VaultMetadata, VaultRemoveSlotResult,
     VaultSealPendingResult, VaultSetupResult, VaultStatus, VaultUnlockResult,
 };
 
@@ -864,7 +864,8 @@ impl<C: Channel> Identity<C> {
     }
 
     /// `unlockVault`: unlocks `vault.enc` in RAM, auto-migrating legacy `mnemonic` payloads to
-    /// `masterSeed`-only, and drains `sealed-pending.ndjson`.
+    /// `masterSeed`-only, and reads `sealed-pending.ndjson`. The records stay queued until the
+    /// account flush has written them.
     pub fn unlock_vault(&mut self, creds: &Value) -> Result<VaultUnlockResult, IdentityError> {
         let payload = self.vault_mgr.unlock(creds)?;
         let next_seed = vault_seed(&mut self.vault_mgr, &payload)?;
@@ -879,12 +880,11 @@ impl<C: Channel> Identity<C> {
         if payload.get("mnemonic").is_some_and(js_truthy) {
             let _ = self.save_identity();
         }
-        let pending = match &self.vault {
-            Some(v) => self
-                .vault_mgr
-                .drain_sealed_pending(&v.seal_public_key, &v.seal_secret_key),
-            None => Vec::new(),
-        };
+        let pending = self
+            .sealed_pending()
+            .into_iter()
+            .map(|sealed| sealed.item)
+            .collect();
         self.channel.update();
         Ok(VaultUnlockResult {
             status: self.vault_mgr.status(),
@@ -939,6 +939,19 @@ impl<C: Channel> Identity<C> {
             .map(|v| v.seal_public_key_hex.as_str())
             .unwrap_or("");
         Ok(self.vault_mgr.seal_pending(record, fallback)?)
+    }
+
+    /// `readSealedPending`: the queued records that the open identity unseals.
+    pub fn sealed_pending(&self) -> Vec<SealedPending> {
+        self.vault.as_ref().map_or_else(Vec::new, |v| {
+            self.vault_mgr
+                .read_sealed_pending(&v.seal_public_key, &v.seal_secret_key)
+        })
+    }
+
+    /// `clearSealedPending`.
+    pub fn clear_sealed_pending(&self, lines: &[String]) -> Result<(), IdentityError> {
+        Ok(self.vault_mgr.clear_sealed_pending(lines)?)
     }
 
     /// `switchMasterSeed`: adopt a 64-hex master seed and persist it atomically.

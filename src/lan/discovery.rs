@@ -32,6 +32,8 @@ use crate::node::network::{LanBinding, LanConnection, WireBytes, metered_mux};
 pub const DIAL_AFTER: Duration = Duration::from_secs(3);
 /// How long the smaller public key waits before redialling a closed peer.
 const REDIAL: Duration = Duration::from_millis(500);
+/// How long `dial_once` waits for a connection.
+const DIAL_ONCE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The server-registration topic: the isolated DHT never announces it.
 const SERVER_TOPIC: [u8; 32] = [0u8; 32];
 
@@ -115,6 +117,9 @@ struct Inner {
     next_serial: AtomicU64,
     pending: Mutex<HashSet<String>>,
     direct: Mutex<HashSet<String>>,
+    /// Connections that `dial_once` opened: id → their mux and the tokens of the topics the peer
+    /// is on, which no mDNS record names.
+    home: Mutex<HashMap<String, (Mux, Vec<String>)>>,
     timers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     retry_attempts: Mutex<HashMap<String, u32>>,
     listeners: Mutex<Vec<(u64, Listener)>>,
@@ -184,6 +189,7 @@ impl LanDiscovery {
             next_serial: AtomicU64::new(0),
             pending: Mutex::new(HashSet::new()),
             direct: Mutex::new(HashSet::new()),
+            home: Mutex::new(HashMap::new()),
             timers: Mutex::new(HashMap::new()),
             retry_attempts: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Vec::new()),
@@ -526,7 +532,7 @@ impl Inner {
         let mux = metered_mux(connection.peer.stream, &bytes);
         // The swarm retires the connection when its stream closes, so a redial finds the slot
         // free; only the socket must outlive the mux.
-        self.wire(id, peer, mux, bytes, true, Box::new(socket));
+        self.wire(id, peer, mux, bytes, true, None, Box::new(socket));
     }
 
     fn consider(self: &Arc<Self>, peer: Peer) {
@@ -612,11 +618,74 @@ impl Inner {
                 mux,
                 bytes,
                 false,
+                None,
                 Box::new((socket, runtime)),
             );
         });
     }
 
+    /// `dialOnce(publicKey, host, port, topics)`: one dial of the key at exactly this address,
+    /// never repeated here. Returns whether a connection to the peer is open. The handshake
+    /// proves the key, so another peer there refuses. A LAN node also answers for peers that it
+    /// knows; one that opens at another address is dropped.
+    async fn dial_once(
+        self: Arc<Self>,
+        public_key: [u8; 32],
+        address: std::net::SocketAddrV4,
+        topics: Vec<[u8; 32]>,
+    ) -> bool {
+        let id = hex(&public_key);
+        if self.destroyed.load(Ordering::Acquire) || id == self.peer_key {
+            return false;
+        }
+        if lock(&self.active)
+            .get(&id)
+            .is_some_and(|(_, open)| !open.is_destroyed())
+        {
+            return true;
+        }
+        let Ok(runtime) = UdxRuntime::new() else {
+            return false;
+        };
+        if !lock(&self.pending).insert(id.clone()) {
+            return false;
+        }
+        let nodes = [Ipv4Peer {
+            host: address.ip().to_string(),
+            port: address.port(),
+        }];
+        let connected = tokio::time::timeout(
+            DIAL_ONCE_TIMEOUT,
+            self.swarm
+                .dht()
+                .connect_with_nodes(&self.key_pair, public_key, &nodes, &runtime),
+        )
+        .await;
+        lock(&self.pending).remove(&id);
+        let Ok(Ok(connection)) = connected else {
+            return false;
+        };
+        if self.destroyed.load(Ordering::Acquire) || connection.remote_addr != Some(address.into())
+        {
+            return false;
+        }
+        let socket = connection.socket.clone();
+        let bytes = WireBytes::with_transport(connection.stream.abort_handle());
+        let mux = metered_mux(connection.stream, &bytes);
+        let tokens = topics.iter().map(|topic| topic_token(topic)).collect();
+        self.wire(
+            id,
+            public_key,
+            mux,
+            bytes,
+            false,
+            Some(tokens),
+            Box::new((socket, runtime)),
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn wire(
         self: &Arc<Self>,
         id: String,
@@ -624,6 +693,7 @@ impl Inner {
         mux: Mux,
         bytes: WireBytes,
         incoming: bool,
+        home_tokens: Option<Vec<String>>,
         keepalive: Box<dyn std::any::Any + Send + Sync>,
     ) {
         self.cancel(&id);
@@ -679,10 +749,18 @@ impl Inner {
             })
         };
         // The callback registered every pairer; unknown opens can be rejected from here on.
-        let topics = lock(&self.peers)
-            .get(&id)
-            .map(|peer| self.shared_topics(&peer.tokens))
-            .unwrap_or_default();
+        let home = home_tokens.is_some();
+        let topics = match home_tokens {
+            Some(tokens) => {
+                // Kept before the topics are read: a topic joined meanwhile is reported by `join`.
+                lock(&self.home).insert(id.clone(), (mux.clone(), tokens.clone()));
+                self.shared_topics(&tokens)
+            }
+            None => lock(&self.peers)
+                .get(&id)
+                .map(|peer| self.shared_topics(&peer.tokens))
+                .unwrap_or_default(),
+        };
         let direct = lock(&self.direct).contains(&id);
         let ready = mux.clone();
         callback(LanConnection {
@@ -692,6 +770,7 @@ impl Inner {
             bytes,
             topics,
             direct,
+            home,
         });
         ready.ready();
     }
@@ -704,6 +783,7 @@ impl Inner {
                 return;
             }
             active.remove(id);
+            lock(&self.home).remove(id);
         }
         if self.destroyed.load(Ordering::Acquire) {
             return;
@@ -859,6 +939,14 @@ impl LanBinding for LanDiscovery {
             }
             self.inner.consider(peer);
         }
+        let home: Vec<Mux> = lock(&self.inner.home)
+            .values()
+            .filter(|(open, tokens)| !open.is_destroyed() && tokens.contains(&token))
+            .map(|(open, _)| open.clone())
+            .collect();
+        for open in home {
+            self.inner.emit_peer_topic(&open, topic);
+        }
     }
 
     fn leave(&self, topic: [u8; 32]) {
@@ -919,6 +1007,21 @@ impl LanBinding for LanDiscovery {
 
     fn dial_direct(&self, public_key: &str, host: &str, port: u16) {
         self.inner.dial_direct(public_key, host, port);
+    }
+
+    fn dial_once(
+        &self,
+        public_key: [u8; 32],
+        address: std::net::SocketAddrV4,
+        topics: Vec<[u8; 32]>,
+    ) -> BoxFuture<'_, bool> {
+        // On its own task, so that a caller that stops waiting leaves no `pending` entry.
+        let inner = Arc::clone(&self.inner);
+        let dial = self
+            .inner
+            .runtime
+            .spawn(inner.dial_once(public_key, address, topics));
+        Box::pin(async move { dial.await.unwrap_or(false) })
     }
 
     fn on_connection(
