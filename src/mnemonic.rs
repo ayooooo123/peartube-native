@@ -6,9 +6,9 @@
 use std::fmt;
 use std::sync::LazyLock;
 
-use compact_encoding::hypercore::{HashAlgo, Manifest, SignatureAlgo, Signer};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use hypercore::crypto::{self, KeyPair};
+use hypercore::messages::{HashAlgo, Manifest, SignatureAlgo, Signer};
 use sha2::{Digest, Sha256, Sha512};
 use xsalsa20poly1305::aead::{Aead, KeyInit};
 use xsalsa20poly1305::{Nonce, XSalsa20Poly1305};
