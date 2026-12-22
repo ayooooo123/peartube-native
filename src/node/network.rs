@@ -57,6 +57,8 @@ const EXPLICIT_LOOKUP_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duratio
 const LOOKUP_WAIT: Duration = Duration::from_secs(5);
 /// Announcements made because a LAN peer looked a file up; they never churn the rotation.
 const LAN_SLOTS: usize = 8;
+/// Keys from the search topic that one connect tries at the Home relay's endpoint.
+const HOME_RELAY_TRIES: usize = 16;
 /// At most one new LAN-wanted announcement per gap.
 const LAN_GAP_MS: u64 = 5_000;
 /// LAN tokens waiting for the gap, newest kept.
@@ -237,6 +239,16 @@ pub trait LanBinding: Send + Sync {
     fn stats(&self) -> Option<Value>;
     /// `lan.dialDirect(publicKey, host, port)`.
     fn dial_direct(&self, public_key: &str, host: &str, port: u16);
+    /// `lan.dialOnce(publicKey, host, port, topics)`: one dial of the key at exactly this
+    /// address; `topics` are those that the peer is on. Returns whether a connection is open.
+    fn dial_once(
+        &self,
+        _public_key: [u8; 32],
+        _address: std::net::SocketAddrV4,
+        _topics: Vec<[u8; 32]>,
+    ) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
     /// Registers the connection callback; the returned closure unregisters it.
     fn on_connection(
         &self,
@@ -259,6 +271,16 @@ pub trait LanBinding: Send + Sync {
     }
 }
 
+/// Where the Home relay answers on the LAN, from its own status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeRelayEndpoint {
+    pub address: std::net::SocketAddrV4,
+    pub key: Option<[u8; 32]>,
+    pub last_key: Option<[u8; 32]>,
+    /// The channels that the relay carries: the connection serves those that this node joined.
+    pub channels: Vec<[u8; 32]>,
+}
+
 /// One connection a LAN binding accepted.
 pub struct LanConnection {
     pub mux: Mux,
@@ -270,6 +292,8 @@ pub struct LanConnection {
     pub topics: Vec<[u8; 32]>,
     /// True when this peer was dialed explicitly via `dial_direct` (without mDNS discovery).
     pub direct: bool,
+    /// `dial_once` opened it: this is the Home relay.
+    pub home: bool,
 }
 
 struct LanState {
@@ -1106,6 +1130,9 @@ impl ConnectionHandle {
     pub fn remote_public_key(&self) -> String {
         hex(&self.0.peer)
     }
+    pub fn peer_key(&self) -> [u8; 32] {
+        self.0.peer
+    }
     pub fn destroyed(&self) -> bool {
         self.0.closed.load(Ordering::Acquire) || self.0.mux.is_destroyed()
     }
@@ -1345,6 +1372,8 @@ pub struct Network {
     peer_owners: Mutex<HashMap<[u8; 32], HashSet<String>>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
+    /// The connection that `connect_home_relay` opened last.
+    home_connection: Mutex<Weak<ConnectionState>>,
     allowed: Mutex<Option<HashSet<String>>>,
     lan: Mutex<Option<LanState>>,
     traffic: Mutex<[Bucket; 3]>,
@@ -1535,6 +1564,7 @@ impl Network {
             next_explicit_join: AtomicU64::new(0),
             peer_owners: Mutex::new(HashMap::new()),
             lan_topics: Mutex::new(HashMap::new()),
+            home_connection: Mutex::new(Weak::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
             traffic: Mutex::new([Bucket::default(); 3]),
@@ -2917,8 +2947,13 @@ impl Network {
                 return;
             }
             let mux_for_direct = connection.mux.clone();
-            let direct_unscoped = connection.direct && connection.topics.is_empty();
-            network.wire(
+            let mut topics = connection.topics;
+            if connection.home {
+                // With `SEARCH_TOPIC` alone, replication keeps the connection to search answers.
+                topics.push(*SEARCH_TOPIC);
+            }
+            let direct_unscoped = connection.direct && topics.is_empty();
+            let handle = network.wire(
                 connection.mux,
                 connection.remote_public_key.unwrap_or_default(),
                 true,
@@ -2926,8 +2961,11 @@ impl Network {
                 connection.close,
                 Vec::new(),
                 Some(connection.bytes),
-                connection.topics,
+                topics,
             );
+            if connection.home {
+                *lock(&network.home_connection) = Arc::downgrade(&handle.0);
+            }
             if direct_unscoped && !network.closing.load(Ordering::Acquire) {
                 network.replication.grant_non_strict_scopes(&mux_for_direct);
             }
@@ -2989,6 +3027,73 @@ impl Network {
         if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
             lan.dial_direct(&endpoint.public_key, &endpoint.host, endpoint.port);
         }
+    }
+
+    /// `connectHomeRelay` (`src/node/home-relay.js`): connects to the Home relay at the LAN
+    /// endpoint that its own status gave. `key` is its peer key from that status, and then the
+    /// only one tried. An older relay names none: `last_key` (the key it had before) and then the
+    /// keys that announce the search topic are tried at that endpoint alone, one at a time.
+    /// `link` belongs to the caller: once its sender is gone, nothing more is looked up or dialed.
+    pub async fn connect_home_relay(
+        &self,
+        relay: HomeRelayEndpoint,
+        mut link: tokio::sync::watch::Receiver<()>,
+    ) -> Option<ConnectionHandle> {
+        if !self.can_announce() {
+            return None;
+        }
+        if let Some(key) = relay.key.or(relay.last_key) {
+            let connection = self.dial_home(key, &relay, &link).await;
+            if connection.is_some() || relay.key.is_some() {
+                return connection;
+            }
+        }
+        let announcers = tokio::select! {
+            found = self.announcers(*SEARCH_TOPIC) => found?,
+            _ = link.changed() => return None,
+        };
+        let keys = announcers
+            .into_iter()
+            .filter(|key| Some(*key) != relay.last_key);
+        for key in keys.take(HOME_RELAY_TRIES) {
+            if let Some(connection) = self.dial_home(key, &relay, &link).await {
+                return Some(connection);
+            }
+        }
+        None
+    }
+
+    /// Whether `connect_home_relay` opened this connection: LAN discovery may have made it before.
+    pub fn is_home_connection(&self, connection: &ConnectionHandle) -> bool {
+        std::ptr::eq(
+            lock(&self.home_connection).as_ptr(),
+            Arc::as_ptr(&connection.0),
+        )
+    }
+
+    async fn dial_home(
+        &self,
+        key: [u8; 32],
+        relay: &HomeRelayEndpoint,
+        link: &tokio::sync::watch::Receiver<()>,
+    ) -> Option<ConnectionHandle> {
+        if link.has_changed().is_err() || self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        let lan = lock(&self.lan)
+            .as_ref()
+            .map(|state| state.binding.clone())?;
+        let topics = relay
+            .channels
+            .iter()
+            .map(hypercore::crypto::discovery_key)
+            .collect();
+        if !lan.dial_once(key, relay.address, topics).await {
+            return None;
+        }
+        self.connections()
+            .into_iter()
+            .find(|connection| connection.is_lan() && connection.0.peer == key)
     }
 
     /// `joinPeer`: `owner` dials a peer by key, and the resulting stream is wired into
