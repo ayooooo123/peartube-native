@@ -107,6 +107,7 @@ Explanation:
   [external streams and metadata](docs/port-notes-external-meta.md),
   [identify and artwork](docs/port-notes-identify-art.md),
   [Discover storyboard](docs/port-notes-discover-storyboard.md),
+  [Discover late-range probe](docs/port-notes-discover-late-probe.md),
   [IntroDB segments](docs/port-notes-introdb-segments.md),
   [catch-up to app `01269456c`](docs/port-notes-01269456c.md)
 
