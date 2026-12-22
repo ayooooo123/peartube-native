@@ -43,7 +43,8 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
 /// holding the whole file, and a complete local copy plays offline whatever the swarm says.
 /// Settled needs a finished lookup and the ranges of every peer it found, both from the core that
 /// serves (after a failover, the other copy): a seeder that has not sent its ranges counts as 0
-/// whole peers, and Android hides a settled entry with no seeders.
+/// whole peers, and Android hides a settled entry with no seeders. Discovering means that a lookup
+/// runs now; in every other case nothing is being checked, so the state is idle.
 fn availability(entry: &Entry, health: &EntryHealth) -> Availability {
     let open = health.open;
     let seeders = if open { health.whole_peers } else { 0 };
@@ -55,8 +56,10 @@ fn availability(entry: &Entry, health: &EntryHealth) -> Availability {
         seeders,
         swarm_state: if settled {
             SwarmState::Settled
-        } else {
+        } else if open && health.discovering == Some(true) {
             SwarmState::Discovering
+        } else {
+            SwarmState::Idle
         },
         playable: entry.local || full_cache || (open && seeders > 0),
     }
@@ -1373,6 +1376,7 @@ mod tests {
     /// App `test/catalog-availability.test.js` ("catalog availability: exact
     /// open/seeders/swarmState/playable across every local/cache/swarm combination", "an opened
     /// core with 0 whole peers after discovery settles reports settled/seeders:0/playable:false").
+    /// Discovering needs a lookup that runs (app #987).
     #[test]
     fn availability_across_every_local_cache_and_swarm_combination() {
         use super::availability;
@@ -1389,7 +1393,7 @@ mod tests {
         }
         for (owned, cached) in states {
             for &(open, whole_peers, ranges_known) in &swarms {
-                for settled in [false, true] {
+                for (settled, discovering) in [(false, false), (false, true), (true, false)] {
                     let entry: Entry = serde_json::from_value(json!({
                         "key": "k", "id": "mb:avail:s01e01", "title": "Availability",
                         "size": SIZE, "sha256": HEX_A, "local": owned,
@@ -1403,13 +1407,14 @@ mod tests {
                         open,
                         whole_peers,
                         discovery_settled: open.then_some(settled),
+                        discovering: open.then_some(discovering),
                         ranges_known: open.then_some(ranges_known),
                         ..EntryHealth::default()
                     };
                     let got = availability(&entry, &health);
                     let case = format!(
                         "owned={owned} cached={cached} open={open} whole={whole_peers} \
-                         ranges={ranges_known} settled={settled}"
+                         ranges={ranges_known} settled={settled} discovering={discovering}"
                     );
                     let seeders = if open { whole_peers } else { 0 };
                     assert_eq!(got.open, open, "open for {case}");
@@ -1418,8 +1423,10 @@ mod tests {
                         got.swarm_state,
                         if open && settled && ranges_known {
                             SwarmState::Settled
-                        } else {
+                        } else if open && discovering {
                             SwarmState::Discovering
+                        } else {
+                            SwarmState::Idle
                         },
                         "swarmState for {case}"
                     );
@@ -1473,7 +1480,7 @@ mod tests {
             "the listing says whether the core is open"
         );
         assert_eq!(row["seeders"], json!(0));
-        assert_eq!(row["swarmState"], json!("discovering"));
+        assert_eq!(row["swarmState"], json!("idle"), "nothing looks it up");
         assert_eq!(row["playable"], json!(true), "a local copy plays offline");
         node.close().await.expect("close");
     }

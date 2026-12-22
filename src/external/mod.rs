@@ -289,6 +289,7 @@ pub trait ExternalNode: Send + Sync {
         query: &'a str,
         id: Option<&'a str>,
         limit: usize,
+        background: bool,
     ) -> BoxFuture<'a, Result<Vec<Value>, String>>;
     fn open_uri<'a>(
         &'a self,
@@ -1414,7 +1415,12 @@ impl ExternalHost {
         }
     }
 
-    async fn search_peartube(&self, parsed: &CanonicalId, query_text: &str) -> PearTubeSearchHits {
+    async fn search_peartube(
+        &self,
+        parsed: &CanonicalId,
+        query_text: &str,
+        background: bool,
+    ) -> PearTubeSearchHits {
         let Some(node) = (self.node)() else {
             return PearTubeSearchHits {
                 library: Vec::new(),
@@ -1431,7 +1437,7 @@ impl ExternalHost {
         let global = if !node.private_routing() && (!parsed.id.is_empty() || !query_text.is_empty())
         {
             let id_arg = (!parsed.id.is_empty()).then_some(parsed.id.as_str());
-            node.search_global(query_text, id_arg, 24)
+            node.search_global(query_text, id_arg, 24, background)
                 .await
                 .unwrap_or_default()
         } else {
@@ -1546,7 +1552,7 @@ impl ExternalHost {
             if include_peartube {
                 tokio::time::timeout(
                     Duration::from_secs(4),
-                    self.search_peartube(&parsed, &req_meta.query),
+                    self.search_peartube(&parsed, &req_meta.query, req["_prewarm"] == true),
                 )
                 .await
                 .unwrap_or(PearTubeSearchHits {
@@ -1939,7 +1945,7 @@ impl ExternalHost {
                 .unwrap_or(""),
         );
         let hits = node
-            .search_global(title_q, Some(&parsed.id), 24)
+            .search_global(title_q, Some(&parsed.id), 24, req["_prewarm"] == true)
             .await
             .ok()?;
         let magnet_url = hits.iter().find_map(|h| {
@@ -2130,7 +2136,7 @@ impl ExternalHost {
         )))
     }
 
-    pub async fn prewarm_play(&self, req: Value) -> PrewarmResponse {
+    pub async fn prewarm_play(&self, mut req: Value) -> PrewarmResponse {
         let (parsed, _) = prepare_search_request(&req);
         if parsed.id.is_empty() {
             return PrewarmResponse {
@@ -2164,6 +2170,7 @@ impl ExternalHost {
                 reason: None,
             };
         }
+        req["_prewarm"] = Value::Bool(true);
         match self.resolve_play(req).await {
             Ok(res) => {
                 let mode = match &res {
@@ -2682,6 +2689,8 @@ mod tests {
         local_entries: Mutex<Vec<Entry>>,
         global_hits: Mutex<Vec<Value>>,
         global_search_calls: AtomicUsize,
+        /// The `background` flag of each global search.
+        global_search_background: Mutex<Vec<bool>>,
         open_uri_entry: Mutex<Option<Entry>>,
         private_routing: AtomicBool,
         vault_locked: AtomicBool,
@@ -2695,6 +2704,7 @@ mod tests {
                 local_entries: Mutex::new(Vec::new()),
                 global_hits: Mutex::new(Vec::new()),
                 global_search_calls: AtomicUsize::new(0),
+                global_search_background: Mutex::new(Vec::new()),
                 open_uri_entry: Mutex::new(None),
                 private_routing: AtomicBool::new(false),
                 vault_locked: AtomicBool::new(false),
@@ -2723,8 +2733,10 @@ mod tests {
             _query: &'a str,
             _id: Option<&'a str>,
             _limit: usize,
+            background: bool,
         ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
             self.global_search_calls.fetch_add(1, Ordering::AcqRel);
+            lock(&self.global_search_background).push(background);
             let hits = lock(&self.global_hits).clone();
             Box::pin(async move { Ok(hits) })
         }
@@ -3447,6 +3459,50 @@ mod tests {
             );
         }
         assert!(lock(&host.candidate_cache).len() <= MAX_CACHED_CANDIDATES);
+    }
+
+    /// A prewarm asks relays in the background, so it does not replace the search on screen; a
+    /// play and a search of the user ask in the foreground.
+    #[tokio::test]
+    async fn only_a_prewarm_searches_relays_in_the_background() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Arc::new(MockNodeState::default());
+        let host = ExternalHost::open(ExternalOptions {
+            storage: dir.path().to_path_buf(),
+            node: {
+                let n = Arc::clone(&node);
+                Arc::new(move || Some(Arc::clone(&n) as Arc<dyn ExternalNode>))
+            },
+            acquirer: Arc::new(|| None),
+            settings: Arc::new(DefaultExternalSettings),
+            native_torrent_resolver: None,
+            allow_private_urls: true,
+            onchange: None,
+        });
+        let asked = || std::mem::take(&mut *lock(&node.global_search_background));
+
+        let warmed = host
+            .prewarm_play(json!({ "id": "imdb:tt0000101", "title": "Harbour Light" }))
+            .await;
+        assert!(!warmed.ok, "no relay and no provider holds it");
+        assert_eq!(asked(), [true], "prewarm");
+
+        let played = host
+            .resolve_play(json!({ "id": "imdb:tt0000101", "title": "Harbour Light" }))
+            .await;
+        assert!(played.is_err());
+        assert_eq!(asked(), [false], "play");
+
+        for prewarm in [false, true] {
+            host.search_streams(json!({
+                "id": "imdb:tt0000101",
+                "title": "Harbour Light",
+                "_prewarm": prewarm
+            }))
+            .await
+            .expect("search ok");
+            assert_eq!(asked(), [prewarm], "unified search");
+        }
     }
 
     #[tokio::test]

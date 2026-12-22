@@ -417,6 +417,10 @@ pub type ViewEntries = Vec<(Vec<u8>, Vec<u8>)>;
 pub trait ChannelView: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
+    fn fixture(&self) -> bool {
+        false
+    }
+
     fn local_writer(&self) -> [u8; 32];
     fn primary_key(&self) -> [u8; 32];
     fn current_epoch(&self) -> SendFuture<'_, u64>;
@@ -445,6 +449,10 @@ pub trait ContentSwarm: Send + Sync {
     /// `net.isDiscoverySettled(hex)`: the latest lookup round for this blob settled and its peers
     /// are still connected. A swarm without lookup rounds never settles.
     fn is_discovery_settled(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// `net.isLookingUp(hex)`: a lookup for this blob runs now.
+    fn is_looking_up(&self, _key: &[u8; 32]) -> bool {
         false
     }
     /// `net.discoveredPeers(hex)`: the connected peers a lookup found on this blob's topic.
@@ -1865,7 +1873,7 @@ where
                 && session.remote_contiguous_length() >= session.length(),
         );
         let (rate_bps, sources) = self.read_meter(&key);
-        // Both read the serving core's own topic: after a failover, the lookup and the peers are
+        // All read the serving core's own topic: after a failover, the lookup and the peers are
         // the other copy's.
         let discovered = self.inner.swarm.discovered_peers(&key);
         EntryHealth {
@@ -1876,6 +1884,7 @@ where
             peers,
             whole_peers,
             discovery_settled: Some(self.inner.swarm.is_discovery_settled(&key)),
+            discovering: Some(self.inner.swarm.is_looking_up(&key)),
             ranges_known: Some(ranges_known(peers, whole_peers, discovered.len())),
             lan_peers: lan_peers_for(&key),
             rate_bps,
@@ -3944,12 +3953,16 @@ where
             return Err(BlobsError::InvalidId(meta.id.clone()));
         }
         // Checked here, not when an op decodes: replicated apply must index the same ops as older
-        // nodes do.
+        // nodes do. A fixture node marks every entry synthetic and refuses an unmarked one.
+        let fixture = self.inner.channel.fixture();
         let synthetic = match meta.extra.get("synthetic") {
-            None => false,
+            None => fixture,
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(BlobsError::InvalidSynthetic),
         };
+        if fixture && !synthetic {
+            return Err(BlobsError::Channel(crate::protocol::FIXTURE_ONLY.into()));
+        }
         let private = meta.private_entry.unwrap_or(false) || meta.epoch.is_some_and(|e| e > 0);
         let mut video_key: Option<[u8; 32]> = None;
         let mut epoch = 0u64;
@@ -4009,7 +4022,10 @@ where
             self.ingest(&session, &meta, &mut source, start).await
         };
         match started {
-            Ok(announce) => {
+            Ok(mut announce) => {
+                if synthetic {
+                    announce.extra.insert("synthetic".into(), Value::Bool(true));
+                }
                 if announce.size == 0
                     || session.length() == 0
                     || session.byte_length() == 0

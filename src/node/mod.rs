@@ -154,9 +154,18 @@ pub trait Node: Send + Sync + 'static {
     /// follow. A node without global search refuses.
     fn search_global(
         &self,
+        query: &str,
+        id: Option<&Value>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send {
+        self.search_global_with_mode(query, id, limit, crate::search::SearchMode::Foreground)
+    }
+    fn search_global_with_mode(
+        &self,
         _query: &str,
         _id: Option<&Value>,
         _limit: usize,
+        _mode: crate::search::SearchMode,
     ) -> impl Future<Output = Result<Vec<Value>, String>> + Send {
         async { Err("Global search is not available".to_owned()) }
     }

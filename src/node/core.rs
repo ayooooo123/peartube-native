@@ -1567,8 +1567,30 @@ fn key_pair_option(value: &Value) -> Option<peeroxide::KeyPair> {
     Some(peeroxide::KeyPair::from_seed(seed))
 }
 
+/// The bootstrap list `create_node` gives the network. A fixture node must name a test swarm, and
+/// its `[]` means loopback only, because the network resolves an empty list to the public DHT.
+fn node_bootstrap(options: &Value, fixture: bool) -> Result<Vec<String>, NodeError> {
+    let mut bootstrap = super::network::bootstrap_list(options.get("bootstrap"));
+    if fixture {
+        let Some(entries) = options.get("bootstrap").and_then(Value::as_array) else {
+            return Err(NodeError("A fixture node needs a test swarm".into()));
+        };
+        if entries.is_empty() {
+            bootstrap.push("127.0.0.1:9".into());
+        } else if bootstrap.is_empty() {
+            return Err(NodeError("A fixture node needs a test swarm".into()));
+        }
+    }
+    Ok(bootstrap)
+}
+
 /// `createNode(opts)`, the reference's opening order and undo discipline.
-pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
+pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError> {
+    let fixture = options.get("fixture") == Some(&Value::Bool(true));
+    let bootstrap = node_bootstrap(&options, fixture)?;
+    if fixture {
+        options["includeSynthetic"] = Value::Bool(true);
+    }
     let storage_path = options
         .get("storage")
         .and_then(Value::as_str)
@@ -1859,6 +1881,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         },
     ));
     let hooks = Hooks {
+        fixture,
         update: {
             let weak = weak.clone();
             Some(Arc::new(move || {
@@ -1964,7 +1987,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         ensure_owner_and_claim(&shared, &channel).await?;
     }
 
-    let bootstrap = super::network::bootstrap_list(options.get("bootstrap"));
     let private_host = options
         .get("privateHost")
         .and_then(Value::as_str)
@@ -2004,6 +2026,12 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         net.join_overlay_topic(&format!("channel:{}", channel.primary_key()), channel.key());
     }
     let _ = shared.net.set(net.clone());
+    let ended = weak.clone();
+    net.on_lookup_end(Box::new(move || {
+        if let Some(shared) = ended.upgrade() {
+            shared.changed();
+        }
+    }));
 
     let host = Host(weak.clone());
     let blobs = Blobs::open(
@@ -3387,13 +3415,16 @@ impl Node for CoreNode {
         Ok(self.catalog().search(id, options).await)
     }
 
-    async fn search_global(
+    async fn search_global_with_mode(
         &self,
         query: &str,
         id: Option<&Value>,
         limit: usize,
+        mode: crate::search::SearchMode,
     ) -> Result<Vec<Value>, String> {
-        CoreNode::search_global(self, query, id, limit).await
+        self.global_search()
+            .search_with_mode(query, id, limit, mode)
+            .await
     }
 
     fn serve_search(&self, is_media: Option<crate::search::IsMedia>) {
@@ -4448,6 +4479,34 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fixture_node_stays_on_a_test_swarm() {
+        let bootstrap =
+            |value: Value, fixture| node_bootstrap(&json!({ "bootstrap": value }), fixture);
+        // `[]` on a fixture node is loopback only; the network would read `[]` as the public DHT.
+        let isolated = bootstrap(json!([]), true).expect("empty list opens");
+        assert_eq!(
+            super::super::network::resolve_bootstrap(isolated),
+            ["127.0.0.1:9"]
+        );
+        assert_eq!(
+            bootstrap(json!([]), false).expect("normal node"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            bootstrap(json!(["10.0.0.2:49737"]), true).expect("test swarm"),
+            ["10.0.0.2:49737"]
+        );
+        for refused in [json!(null), json!([42])] {
+            let error = bootstrap(refused.clone(), true).expect_err("no test swarm");
+            assert_eq!(
+                error.to_string(),
+                "A fixture node needs a test swarm",
+                "{refused}"
+            );
+        }
+    }
 
     /// Offline node options on `dir`, merged with `extra`.
     fn offline(dir: &std::path::Path, extra: Value) -> Value {

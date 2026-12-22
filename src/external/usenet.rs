@@ -165,6 +165,40 @@ fn parse_yenc_param(line: &[u8], key: &[u8]) -> Option<u64> {
     None
 }
 
+/// `pcrc32=`/`crc32=` on a `=yend` line: 8 hex digits.
+fn parse_yenc_crc(line: &[u8], key: &[u8]) -> Option<u32> {
+    line.split(|&b| b == b' ' || b == b'\t')
+        .find_map(|token| token.strip_prefix(key)?.strip_prefix(b"="))
+        .filter(|hex| hex.len() == 8)
+        .and_then(|hex| u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())
+}
+
+/// CRC-32 (IEEE 802.3), the checksum yEnc puts in `pcrc32`/`crc32`.
+fn crc32(data: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    !data.iter().fold(!0u32, |c, &b| {
+        TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8)
+    })
+}
+
 pub fn decode_yenc(raw: &[u8]) -> YencDecoded {
     let mut in_body = false;
     let mut saw_part = false;
@@ -580,10 +614,13 @@ pub async fn fetch_nntp_article(
 struct ArticleReader {
     reader: BufReader<NntpStream>,
     decoder: YencStreamDecoder,
-    /// The last decoded line while the article is still short of its span. It goes out when the
-    /// next data line arrives or the span completes, so a part shorter than its `=ypart` span
-    /// fails before its last bytes are sent.
-    held: Option<(u64, Bytes)>,
+    /// The decoded bytes of this part until its end (`=yend` or `.`) shows it filled its span
+    /// exactly and passed its CRC. yEnc lines carry no offsets, so a missing or duplicated line
+    /// would place later lines wrong: the part goes out whole or not at all. Its span is capped
+    /// at `MAX_USENET_SPAN`.
+    part: Vec<u8>,
+    /// The part's end was read; the next `chunk` reports the end of the article.
+    ended: bool,
 }
 
 /// Best-effort graceful teardown of one article socket; drop still closes it if this is skipped.
@@ -621,7 +658,8 @@ async fn open_nntp_article(
     Ok(ArticleReader {
         reader,
         decoder: YencStreamDecoder::new(),
-        held: None,
+        part: Vec::new(),
+        ended: false,
     })
 }
 
@@ -656,20 +694,40 @@ impl ArticleReader {
 
     async fn chunk(&mut self, timeout: Duration) -> Result<Option<(u64, Bytes)>, ExternalError> {
         loop {
-            if self.held.is_some()
-                && self.decoder.decoded_len == self.decoder.end - self.decoder.begin
-            {
-                return Ok(self.held.take());
+            if self.ended {
+                return Ok(None);
+            }
+            let span = self.decoder.end - self.decoder.begin;
+            if span > MAX_USENET_SPAN {
+                return Err(ExternalError::bad_gateway(
+                    "NNTP part span is over the 8 MiB limit",
+                ));
             }
             let line = read_nntp_line(&mut self.reader, timeout).await?;
             let decoder = &mut self.decoder;
             if line == b"." || line.starts_with(b"=yend ") {
-                if decoder.decoded_len != decoder.end - decoder.begin {
+                if decoder.decoded_len != span {
                     return Err(ExternalError::bad_gateway(
                         "NNTP article is shorter than its =ypart span",
                     ));
                 }
-                return Ok(None);
+                // `pcrc32` covers this part; a single-part article's `crc32` covers the same bytes.
+                let expected = parse_yenc_crc(&line, b"pcrc32").or_else(|| {
+                    if decoder.saw_part {
+                        None
+                    } else {
+                        parse_yenc_crc(&line, b"crc32")
+                    }
+                });
+                if expected.is_some_and(|crc| crc != crc32(&self.part)) {
+                    return Err(ExternalError::bad_gateway("NNTP part fails its yEnc CRC"));
+                }
+                self.ended = true;
+                if self.part.is_empty() {
+                    return Ok(None);
+                }
+                let part = Bytes::from(std::mem::take(&mut self.part));
+                return Ok(Some((decoder.begin, part)));
             }
             if line.starts_with(b"=ypart ") {
                 decoder.part_header(&line)?;
@@ -678,18 +736,13 @@ impl ArticleReader {
             if line.starts_with(b"=ybegin ") {
                 return Err(ExternalError::bad_gateway("Duplicate yEnc header"));
             }
-            let base = decoder.begin + decoder.decoded_len;
             let data = decoder.feed_line(un_dot_stuff(&line));
             if decoder.decoded_len > decoder.end - decoder.begin {
                 return Err(ExternalError::bad_gateway(
                     "NNTP data exceeds its yEnc span",
                 ));
             }
-            if !data.is_empty()
-                && let Some(previous) = self.held.replace((base, Bytes::from(data)))
-            {
-                return Ok(Some(previous));
-            }
+            self.part.extend_from_slice(&data);
         }
     }
 }
@@ -895,10 +948,11 @@ impl NntpStreamState {
     }
 }
 
-/// Streams the decoded bytes of `[start, end]`. Each article is decoded incrementally and its
-/// overlap with the range is emitted in bounded per-line chunks, so memory stays bounded by two
-/// lines, not by an article or the whole range. Seeks start at `start / part_size` and
-/// correct drift against each article's `=ypart begin`.
+/// Streams the decoded bytes of `[start, end]`. Each article is decoded line by line, and its
+/// overlap with the range goes out once the part's end shows it filled its span exactly and
+/// passed its CRC, so a short, overlong, gapped or corrupt part sends no bytes. Memory stays
+/// bounded by one part (at most `MAX_USENET_SPAN`), not by the whole range. Seeks start at
+/// `start / part_size` and correct drift against each article's `=ypart begin`.
 pub fn nntp_range_stream(
     server: UsenetServerConfig,
     file: NzbFile,
@@ -1244,6 +1298,158 @@ mod tests {
         assert_eq!(items.len(), 1, "a span error, not a panic: {items:?}");
         let err = items[0].as_ref().expect_err("short part should error");
         assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    /// One 40-byte part posted as the 10-byte lines of `lines`, so a test can drop a line.
+    fn part_of_lines(lines: &[&[u8; 10]]) -> Vec<u8> {
+        let mut body =
+            b"=ybegin part=1 line=10 size=40 name=test.bin\r\n=ypart begin=1 end=40\r\n".to_vec();
+        for line in lines {
+            body.extend(line.iter().map(|b| b + 42));
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"=yend size=40 part=1\r\n.\r\n");
+        body
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_short_part_of_several_lines_sends_no_bytes() {
+        let body = part_of_lines(&[b"0123456789", b"abcdefghij"]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the span error: {items:?}");
+        let err = items[0].as_ref().expect_err("short part should error");
+        assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_part_missing_a_middle_line_sends_no_shifted_bytes() {
+        // Line 2 is missing: yEnc lines carry no offsets, so lines 3 and 4 would land 10 bytes early.
+        let body = part_of_lines(&[b"0123456789", b"ABCDEFGHIJ", b"KLMNOPQRST"]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the span error: {items:?}");
+        let err = items[0].as_ref().expect_err("short part should error");
+        assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_complete_part_of_several_lines_sends_every_byte() {
+        let body = part_of_lines(&[b"0123456789", b"abcdefghij", b"ABCDEFGHIJ", b"KLMNOPQRST"]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 5, 34, 40).await;
+        let bytes: Vec<u8> = items
+            .iter()
+            .flat_map(|item| item.as_ref().expect("chunk ok").to_vec())
+            .collect();
+        assert_eq!(bytes, b"56789abcdefghijABCDEFGHIJKLMNO");
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_part_with_a_duplicated_line_sends_no_bytes() {
+        // Line 2 is posted twice: the part reaches its 40-byte span one line early, with line 2
+        // where line 3 belongs. Only the part's end shows that it ran over.
+        let body = part_of_lines(&[
+            b"0123456789",
+            b"abcdefghij",
+            b"abcdefghij",
+            b"ABCDEFGHIJ",
+            b"KLMNOPQRST",
+        ]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the overrun error: {items:?}");
+        let err = items[0]
+            .as_ref()
+            .expect_err("an overlong part should error");
+        assert!(
+            err.message.contains("exceeds"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    /// `part_of_lines`, with the part's CRC32 on its `=yend` line.
+    fn part_of_lines_with_pcrc32(lines: &[&[u8; 10]], pcrc32: &str) -> Vec<u8> {
+        let mut body = part_of_lines(lines);
+        body.truncate(body.len() - b"=yend size=40 part=1\r\n.\r\n".len());
+        body.extend_from_slice(format!("=yend size=40 part=1 pcrc32={pcrc32}\r\n.\r\n").as_bytes());
+        body
+    }
+
+    /// CRC32 of `0123456789abcdefghijABCDEFGHIJKLMNOPQRST`.
+    const GOOD_PCRC32: &str = "6690472f";
+
+    #[tokio::test]
+    async fn nntp_range_stream_overlong_part_fails_before_its_end_arrives() {
+        // A 10-byte span, then data lines that never end: the server sends no `=yend` and no `.`
+        // and keeps the socket open. The reader must refuse at the first byte past the span, or
+        // a hostile server could grow the held part without limit until the read timeout.
+        let mut body =
+            b"=ybegin part=1 line=10 size=10 name=test.bin\r\n=ypart begin=1 end=10\r\n".to_vec();
+        for line in [b"0123456789", b"abcdefghij", b"ABCDEFGHIJ"] {
+            body.extend(line.iter().map(|b| b + 42));
+            body.extend_from_slice(b"\r\n");
+        }
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 9, 10).await;
+        assert_eq!(items.len(), 1, "only the overlong error: {items:?}");
+        let err = items[0]
+            .as_ref()
+            .expect_err("an overlong part should error");
+        assert!(
+            err.message.contains("exceeds"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_part_failing_its_pcrc32_sends_no_bytes() {
+        // Line 2 is posted twice and line 4 is missing: the length matches the span, so only the
+        // part's CRC shows the bytes are wrong.
+        let body = part_of_lines_with_pcrc32(
+            &[b"0123456789", b"abcdefghij", b"abcdefghij", b"ABCDEFGHIJ"],
+            GOOD_PCRC32,
+        );
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the CRC error: {items:?}");
+        let err = items[0]
+            .as_ref()
+            .expect_err("a part failing its CRC should error");
+        assert!(err.message.contains("CRC"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_part_passing_its_pcrc32_sends_every_byte() {
+        let body = part_of_lines_with_pcrc32(
+            &[b"0123456789", b"abcdefghij", b"ABCDEFGHIJ", b"KLMNOPQRST"],
+            &GOOD_PCRC32.to_uppercase(),
+        );
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        let bytes: Vec<u8> = items
+            .iter()
+            .flat_map(|item| item.as_ref().expect("chunk ok").to_vec())
+            .collect();
+        assert_eq!(bytes, b"0123456789abcdefghijABCDEFGHIJKLMNOPQRST");
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_refuses_a_part_span_over_the_limit() {
+        let end = MAX_USENET_SPAN + 1;
+        let body = format!(
+            "=ybegin part=1 line=128 size={end} name=test.bin\r\n=ypart begin=1 end={end}\r\nZZ\r\n.\r\n"
+        );
+        let port =
+            spawn_nntp_mock(vec![("seg0".to_owned(), body.into_bytes())], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 9, end).await;
+        assert_eq!(items.len(), 1, "only the limit error: {items:?}");
+        let err = items[0]
+            .as_ref()
+            .expect_err("an oversized part should error");
+        assert!(err.message.contains("limit"), "unexpected: {}", err.message);
     }
 
     #[tokio::test]
@@ -1832,7 +2038,7 @@ mod bounded_stream_tests {
         )
         .await
         .expect("stream timeout");
-        // The only line stays held until the part shows it is short, so no partial bytes go out.
+        // The part stays held until its span is complete, so no partial bytes go out.
         assert_eq!(items.len(), 1, "only a short-read error: {items:?}");
         let err = items[0].as_ref().expect_err("short read should error");
         assert!(
@@ -1876,7 +2082,7 @@ mod bounded_stream_tests {
     #[tokio::test]
     async fn nntp_range_stream_remote_eof_yields_error() {
         // The server declares 20 bytes, sends one 10-byte data line, then closes without a
-        // terminator: the held partial line never goes out, and the stream errors on the read.
+        // terminator: the held partial part never goes out, and the stream errors on the read.
         let mut body =
             b"=ybegin part=1 line=128 size=20 name=test.bin\r\n=ypart begin=1 end=20\r\n".to_vec();
         for &b in b"0123456789" {
@@ -1985,13 +2191,9 @@ mod bounded_stream_tests {
     async fn nntp_range_stream_drop_closes_socket() {
         // Two parts so the range is not satisfied by the first chunk: the first `next()` leaves the
         // first article's socket open, and dropping the stream must close it (no QUIT).
-        // Withhold both terminators. A reader that buffers the entire BODY cannot emit.
-        let mut body0 = encode_yenc_test(b"0123456789", 1, 20);
-        let trailer = body0
-            .windows(6)
-            .position(|w| w == b"=yend ")
-            .expect("trailer");
-        body0.truncate(trailer);
+        // The first part goes out whole at its `=yend`, before the article's `.` and before the
+        // second article is asked for.
+        let body0 = encode_yenc_test(b"0123456789", 1, 20);
         let mut body1 = encode_yenc_test(b"abcdefghij", 11, 20);
         body1.extend_from_slice(b".\r\n");
         let conns = Arc::new(AtomicUsize::new(0));

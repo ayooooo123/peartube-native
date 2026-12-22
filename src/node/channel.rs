@@ -122,6 +122,8 @@ pub type JoinTopicHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Everything the channel reaches outside itself.
 #[derive(Default)]
 pub struct Hooks {
+    /// Only allow synthetic announces from this local writer.
+    pub fixture: bool,
     /// `ctx.update()` after a change.
     pub update: Option<UpdateHook>,
     /// `ctx.net.joinOverlayTopic(...)` on a write.
@@ -1025,10 +1027,8 @@ impl Channel {
     pub async fn append(&self, op: Value) -> Result<(), ChannelError> {
         // Checked when this node writes, not in `decode_op`: replicated apply must index the same
         // ops as older nodes do.
-        if op.get("type").and_then(Value::as_str) == Some("announce")
-            && op.get("synthetic").is_some_and(|flag| !flag.is_boolean())
-        {
-            return Err(ChannelError("synthetic must be true or false".into()));
+        if let Some(reason) = crate::protocol::announce_write_error(&op, self.hooks.fixture) {
+            return Err(ChannelError(reason.into()));
         }
         match self.start_write(op).await? {
             Some((before, writable)) => self.landed(before, writable).await,
@@ -1590,6 +1590,10 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
 impl ChannelView for Arc<Channel> {
     type Error = ChannelError;
 
+    fn fixture(&self) -> bool {
+        self.hooks.fixture
+    }
+
     fn local_writer(&self) -> [u8; 32] {
         Channel::local_writer(self)
     }
@@ -1641,6 +1645,10 @@ impl ChannelView for Arc<Channel> {
 /// The channel as the blob store's `ChannelView`.
 impl ChannelView for Channel {
     type Error = ChannelError;
+
+    fn fixture(&self) -> bool {
+        self.hooks.fixture
+    }
 
     fn local_writer(&self) -> [u8; 32] {
         *self.auto.local.key()

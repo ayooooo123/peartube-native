@@ -222,7 +222,10 @@ pub struct Availability {
 pub enum SwarmState {
     /// The latest lookup of the serving core finished and every peer it found sent its ranges.
     Settled,
+    /// A lookup for the serving core runs now.
     Discovering,
+    /// Nothing is being checked: the core is closed, or no lookup runs and none gave a verdict.
+    Idle,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -236,6 +239,9 @@ pub struct EntryHealth {
     /// The serving core's latest lookup settled and its peers are still connected; open cores only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_settled: Option<bool>,
+    /// A lookup for the serving core runs now; open cores only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovering: Option<bool>,
     /// The serving core's peers have told it their ranges; open cores only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ranges_known: Option<bool>,
