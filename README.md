@@ -78,7 +78,7 @@ The LAN tests need a network interface with working multicast. CI skips them:
 | `spec/` | the wire and IPC schemas that `build.rs` compiles |
 | `fixtures/` | reference outputs of the app, and the generators that make them |
 | `tests/` | fixture tests and mixed JS/Rust tests |
-| `examples/` | benchmark programs |
+| `examples/` | benchmark programs, and an adapter that serves the benchmark's P2P test fixture to an external verifier |
 | `ast-grep/`, `scripts/ci/` | code rules and the scripts that check them |
 
 [docs/architecture.md](docs/architecture.md) maps the main Rust modules to their JavaScript sources and explains the
