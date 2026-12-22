@@ -190,9 +190,9 @@ struct Run {
     lookup: u64,
     /// Calls that wait on this run. While there is one, the same search joins this run.
     busy: usize,
-    /// The rows of the run this one replaced: a screen may still show them, so a cast finds
-    /// their relays until the last waiting call settles.
-    before: Vec<Row>,
+    /// The run this one replaced: a screen may still show its rows, so a cast finds their relays,
+    /// also one that answers late, until the last waiting call settles.
+    before: Option<SharedRun>,
     rows: Vec<Row>,
     asked: HashSet<String>,
     buckets: HashMap<String, usize>,
@@ -214,11 +214,11 @@ impl Run {
     /// An empty run for these words and id. It replaces `old`, which no call waits on.
     fn renew(q: String, mid: Option<String>, lookup: u64, old: Option<SharedRun>) -> SharedRun {
         let (before, delivered) = old.map_or_else(Default::default, |old| {
-            let mut old = lock(&old);
-            let same_lookup = old.lookup == lookup;
-            let rows = std::mem::take(&mut old.rows);
-            let before = if same_lookup { rows } else { Vec::new() };
-            (before, old.delivered)
+            let (keep, delivered) = {
+                let old = lock(&old);
+                (old.lookup == lookup && !old.rows.is_empty(), old.delivered)
+            };
+            (keep.then_some(old), delivered)
         });
         let (wake_tx, wake_rx) = watch::channel(0u64);
         Arc::new(Mutex::new(Self {
@@ -272,7 +272,7 @@ impl Drop for RunShare<'_> {
         if run.busy > 0 {
             return;
         }
-        run.before = Vec::new();
+        run.before = None;
         state.in_flight.retain(|held| !Arc::ptr_eq(held, &self.run));
         state.prewarm.take_if(|held| Arc::ptr_eq(held, &self.run));
     }
@@ -531,12 +531,15 @@ impl GlobalSearch {
         let state = lock(&self.inner.state);
         let runs = state.held_runs();
         let held: Vec<MutexGuard<'_, Run>> = runs.iter().map(|run| lock(run)).collect();
-        let before = held
+        // A replaced run is in no slot and no call waits on it, so it is not locked above.
+        let before: Vec<MutexGuard<'_, Run>> = held
             .iter()
             .filter(|run| run.lookup == state.lookup && run.at.elapsed() < self.inner.idle_duration)
-            .map(|run| run.before.as_slice());
-        let rows = held.iter().map(|run| run.rows.as_slice());
-        holders_in(before.chain(rows), file, &live)
+            .filter_map(|run| run.before.as_ref())
+            .map(|run| lock(run))
+            .collect();
+        let rows = before.iter().chain(&held).map(|run| run.rows.as_slice());
+        holders_in(rows, file, &live)
     }
 
     /// `askFile(conn, { id, title })`: asks the peer on `conn` for one file by its id and title.

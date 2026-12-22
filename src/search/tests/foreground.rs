@@ -477,12 +477,12 @@ async fn a_late_answer_to_the_replaced_run_is_a_cast_holder_during_the_renewal()
     let renewal = start(&gs, Prewarm);
     sleep(ms(200)).await;
     let (fast, slow) = ("11".repeat(32), "12".repeat(32));
-    assert_eq!(gs.holders_of(&file()), [fast.clone()], "one answered yet");
+    assert_eq!(gs.holders_of(&file()), [fast.as_str()], "one answered yet");
     sleep(ms(500)).await;
     assert!(!renewal.is_finished(), "the renewal still waits");
     let mut held = gs.holders_of(&file());
     held.sort();
-    assert_eq!(held, [fast.clone(), slow], "the late relay is a holder");
+    assert_eq!(held, [fast.as_str(), &slow], "the late relay is a holder");
     assert_eq!(renewal.await.expect("the call settles"), hit());
     assert_eq!(gs.holders_of(&file()), [fast], "the renewal's own relay");
     gs.close();

@@ -501,8 +501,9 @@ start, the fallback folder when the drive is offline: it names no other folder.
   stays readable until the lookup ends, others for 10 s (`SearchMode::Cached`). Calls for the same words and id
   share one run while one of them waits, also after the cache dropped it (`State::in_flight`); after 10 s or an
   empty answer the next call starts a clean run (`Run::renew`) that shows no old hit. A second call with no rows
-  waits for the relays still asked, within `COLLECT`. A renewed run keeps the old rows only for `holders_of`, until
-  its last waiting call settles, the lookup ends or `IDLE` passes. The app releases a call in a `finally`; here a
+  waits for the relays still asked, within `COLLECT`. A renewed run keeps the old run only for `holders_of`, with the
+  relays that still answer it, until its last waiting call settles, the lookup ends or `IDLE` passes. The app
+  releases a call in a `finally`; here a
   caller can be dropped mid-wait (the 4 s limit of the unified search), so `RunShare` releases it on drop, and the
   relays it asked still answer the search on screen. `external.prewarm` searches as `SearchMode::Prewarm`, and the
   worker's `searchGlobal` takes `cached`.
