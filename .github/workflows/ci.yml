@@ -204,3 +204,101 @@ jobs:
       - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 --skip mdns_interop_with_bonjour_service --skip over_the_lan --skip over_lan --skip lan_token_gating_and_dial_order --skip lan_reconnect_after_close --skip late_browsers_receive_every_advertisement_shard --skip a_direct_dial_carries_the_channel
       - run: cargo test --manifest-path crates/peartube-bt/Cargo.toml
       - run: cargo test --manifest-path crates/peartube-torrent/Cargo.toml --all-features
+
+  relay-image:
+    # Builds relay.Dockerfile on a native runner for each platform, as the app's ci.yml does, then starts the image.
+    # It has no registry access: `publish-relay-image` pushes these same archives, and only from main.
+    name: relay image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      # The whole build context goes into a build stage, .git included: keep the token out of it.
+      - uses: actions/checkout@v4
+        with:
+          path: stack/peartube-native
+          persist-credentials: false
+      - id: jsref
+        run: echo "ref=$(cat stack/peartube-native/JS_REF)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/peartube
+          ref: ${{ steps.jsref.outputs.ref }}
+          path: peartube
+          persist-credentials: false
+      - name: Checkout Rust stack crates at STACK.lock
+        run: |
+          while read -r repo sha; do
+            git clone --quiet "https://github.com/${{ github.repository_owner }}/$repo.git" "stack/$repo"
+            git -C "stack/$repo" checkout --quiet "$sha"
+          done < stack/peartube-native/STACK.lock
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: stack/peartube-native/relay.Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          outputs: type=oci,dest=relay-${{ matrix.arch }}.tar
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.github.ayooooo123.peartube.js-ref=${{ steps.jsref.outputs.ref }}
+      # An empty data folder and a DHT bootstrap nobody answers on: the relay must serve its API and page, then
+      # exit 0 on SIGTERM.
+      - name: Start the image
+        run: |
+          podman run -d --name relay --network host -e PEARTUBE_BOOTSTRAP=127.0.0.1:9 "oci-archive:relay-${{ matrix.arch }}.tar"
+          trap 'podman logs relay' EXIT
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors -o status.json http://127.0.0.1:8174/v1/status
+          curl -fsS -o index.html http://127.0.0.1:8174/
+          grep -qi '<!doctype html>' index.html
+          podman stop -t 30 relay
+          [ "$(podman inspect -f '{{.State.ExitCode}}' relay)" = 0 ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-image-${{ matrix.arch }}
+          path: relay-${{ matrix.arch }}.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-relay-image:
+    # Pushes the tested archives as one multi-arch image, under its own name: the app publishes the JS relay as
+    # `peartube-relay` with the same tag names.
+    if: github.event_name == 'push'
+    needs: [rust, relay-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/peartube-relay-rs
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: relay-image-*
+          merge-multiple: true
+      - name: Push the multi-arch image
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          podman manifest create relay
+          podman manifest add relay oci-archive:relay-amd64.tar
+          podman manifest add relay oci-archive:relay-arm64.tar
+          podman manifest push --all relay "docker://$IMAGE:sha-$GITHUB_SHA"
+          # A slower or re-run older commit must not move the shared tags back. No pipe and --exit-code: a failed or
+          # empty answer fails the job, so it can be re-run, instead of leaving `latest` behind.
+          head=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main)
+          head=${head%%[[:space:]]*}
+          if [ "$head" != "$GITHUB_SHA" ]; then echo "main is at $head: main and latest stay"; exit 0; fi
+          podman manifest push --all relay "docker://$IMAGE:main"
+          podman manifest push --all relay "docker://$IMAGE:latest"
