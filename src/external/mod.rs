@@ -7,6 +7,7 @@
 pub mod bridge;
 pub mod catalog;
 pub mod debrid;
+pub mod home_relay;
 pub mod http_client;
 pub mod indexers;
 pub mod proxy;
@@ -42,6 +43,7 @@ use crate::node::meta_helpers::{
     CacheLocalMetaInput, CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource,
     MetaSearchHit,
 };
+use crate::node::network::HomeRelayEndpoint;
 use crate::protocol::{hex_encode, js_trim};
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
@@ -50,6 +52,7 @@ use self::catalog::{
     CatalogBrowseQuery, CatalogBrowseResponse, CatalogService, TitleDetailResponse,
 };
 use self::debrid::{DebridSelection, check_debrid_cache, resolve_with_debrid};
+use self::home_relay::{HomeRelayConnection, HomeRelayLink, auth_headers};
 use self::http_client::{HttpFetchOptions, RequestBody, http_json};
 use self::indexers::{IndexerError, IndexerSearchRequest, search_indexers, test_indexer};
 use self::proxy::{
@@ -344,6 +347,16 @@ pub trait ExternalNode: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn serve_magnet_index(&self, _enabled: bool) {}
+    fn has_lan(&self) -> bool {
+        false
+    }
+    /// `connectHomeRelay`: the open LAN connection to the Home relay, or `None`.
+    fn connect_home_relay(
+        &self,
+        _relay: HomeRelayEndpoint,
+    ) -> BoxFuture<'_, Option<HomeRelayConnection>> {
+        Box::pin(async { None })
+    }
     /// Stable identity of the underlying node across fresh wrapper allocations.
     fn identity(&self) -> usize {
         std::ptr::from_ref(self).cast::<()>() as usize
@@ -759,6 +772,7 @@ pub struct ExternalHost {
     torrent: TorrentAdapter,
     catalog: CatalogService,
     similar: SimilarEngine,
+    home_relay: HomeRelayLink,
     allow_private_urls: bool,
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     candidate_cache: Mutex<HashMap<String, CachedCandidateEntry>>,
@@ -796,6 +810,7 @@ impl ExternalHost {
             torrent,
             catalog,
             similar,
+            home_relay: HomeRelayLink::default(),
             allow_private_urls: options.allow_private_urls,
             onchange: options.onchange,
             candidate_cache: Mutex::new(HashMap::new()),
@@ -1002,8 +1017,11 @@ impl ExternalHost {
         ))
     }
 
+    /// `applyNodeState()`: the node opened, or the configuration changed.
     pub async fn apply_torrent_config(&self) {
         let cfg = self.store.get();
+        self.home_relay
+            .update(&cfg.home_relay, &self.node, self.allow_private_urls);
         let node = (self.node)();
         let private_routing = node.as_ref().is_some_and(|n| n.private_routing());
         if let Some(n) = node {
@@ -1022,6 +1040,7 @@ impl ExternalHost {
     }
 
     pub async fn shutdown(&self) {
+        self.home_relay.close();
         lock(&self.prewarm_cache).clear();
         let drained: Vec<ActiveTokenEntry> = {
             let mut guard = lock(&self.stream_tokens);
@@ -1375,15 +1394,10 @@ impl ExternalHost {
                 } else {
                     saved.home_relay.api_token.as_str()
                 };
-                let headers = if token.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![("authorization".to_owned(), format!("Bearer {token}"))]
-                };
                 let res = http_json(
                     &format!("{url}/v1/status"),
                     HttpFetchOptions {
-                        headers,
+                        headers: auth_headers(token),
                         timeout_ms: 8_000,
                         allow_private: self.allow_private_urls,
                         allow_lan: true,
@@ -2306,19 +2320,11 @@ impl ExternalHost {
 
         if target == "relay" {
             let base = cfg.home_relay.url.trim_end_matches('/');
-            let headers = if cfg.home_relay.api_token.is_empty() {
-                Vec::new()
-            } else {
-                vec![(
-                    "authorization".to_owned(),
-                    format!("Bearer {}", cfg.home_relay.api_token),
-                )]
-            };
             let res = http_json(
                 &format!("{base}/v1/acquire"),
                 HttpFetchOptions {
                     method: Method::POST,
-                    headers,
+                    headers: auth_headers(&cfg.home_relay.api_token),
                     body: RequestBody::Json(json!({
                         "id": media_id,
                         "title": title,

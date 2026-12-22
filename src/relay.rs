@@ -37,6 +37,7 @@ use crate::mirror::{
     SoulseekSettings, YoutubeSettings,
 };
 use crate::node::Node;
+use crate::node::api::LanEndpoint;
 use crate::node::core::{CoreNode, NodeStreams, create_node};
 use crate::private_overlay::dht::DhtOptions;
 use crate::private_overlay::peeroxide::open_dht;
@@ -154,7 +155,9 @@ impl Relay {
             serde_json::to_value(crate::app::idle_status()).unwrap_or_else(|_| json!({}));
         fallback_status["tracker"] = json!(channel);
         let tls = read_tls(&env, &storage);
-        let extra = Arc::new(Mutex::new(json!({ "lan": null, "privateRouting": false })));
+        let extra = Arc::new(Mutex::new(
+            json!({ "lan": null, "peerKey": null, "privateRouting": false }),
+        ));
         let guard: Arc<Mutex<Option<(String, PrivateGuard)>>> = Arc::new(Mutex::new(None));
         let cast_host: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -557,6 +560,21 @@ impl Relay {
 
     /// `applyGuard()`: the guard runs on its own HyperDHT and port with a fresh key each
     /// start, and opens no Corestore. JS runs it as a child process; here it is in-process.
+    /// Puts the LAN endpoint and the peer key into `/v1/status`.
+    async fn name_lan(&self, node: &CoreNode) {
+        let lan = node.lan_endpoint().await;
+        let mut extra = self
+            .0
+            .extra
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let (Some(extra), Value::Object(named)) =
+            (extra.as_object_mut(), lan_status(lan.as_ref()))
+        {
+            extra.extend(named);
+        }
+    }
+
     async fn apply_guard(&self) -> Result<(), String> {
         let port = self.cfg("privateGuardPort").await.as_u64().unwrap_or(0) as u16;
         let bootstrap = strings(&self.cfg("bootstrap").await);
@@ -754,10 +772,13 @@ impl Relay {
                 let _ = settings.update(&json!({ "channel": status.writer }));
             }
         }
-        *self.0.extra.lock().unwrap() = json!({
-            "lan": lan_status(&node).await,
-            "privateRouting": node.private_routing(),
-        });
+        *self
+            .0
+            .extra
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            json!({ "privateRouting": node.private_routing() });
+        self.name_lan(&node).await;
         self.0.api.set_node(node.clone());
         if let Some(saved_local) = crate::node::meta_helpers::load_meta_channel(&self.0.storage) {
             let _ = node.meta().add_source(&saved_local.key, None).await;
@@ -1261,7 +1282,7 @@ impl Relay {
                 false => None,
             };
             node.net().set_lan(lan).await.map_err(|e| e.to_string())?;
-            self.0.extra.lock().unwrap()["lan"] = lan_status(&node).await;
+            self.name_lan(&node).await;
         }
         self.apply_guard().await?;
         self.notify("update");
@@ -1775,12 +1796,14 @@ fn guard_status(guard: &PrivateGuard) -> Value {
     })
 }
 
-/// `status.lan`: where LAN peers reach this relay, `{host, port}` as the JS relay reports it.
-async fn lan_status(node: &CoreNode) -> Value {
-    match node.lan_endpoint().await {
-        Some(lan) => json!({ "host": lan.host, "port": lan.port }),
-        None => Value::Null,
-    }
+/// `lanStatus(node)` (`src/relay-helpers.js`): what `/v1/status` says of this relay on its LAN, the
+/// endpoint and the peer key that answers there, so that a device with this relay as its Home relay
+/// can dial it.
+pub fn lan_status(lan: Option<&LanEndpoint>) -> Value {
+    json!({
+        "lan": lan.map(|lan| json!({ "host": lan.host, "port": lan.port })),
+        "peerKey": lan.map(|lan| &lan.public_key),
+    })
 }
 
 /// `state.cast` on the API: the relay's cast controller answers every `/v1/cast/*` route while
@@ -2765,6 +2788,20 @@ mod tests {
             .expect("the start ends after the shutdown")
             .expect("the start task")
             .expect("the start reports its status");
+    }
+
+    #[test]
+    fn the_status_names_the_lan_endpoint_and_the_key_that_answers_there() {
+        let lan = LanEndpoint {
+            host: "192.0.2.10".to_owned(),
+            port: 4100,
+            public_key: "ab".repeat(32),
+        };
+        assert_eq!(
+            lan_status(Some(&lan)),
+            json!({ "lan": { "host": "192.0.2.10", "port": 4100 }, "peerKey": "ab".repeat(32) })
+        );
+        assert_eq!(lan_status(None), json!({ "lan": null, "peerKey": null }));
     }
 
     #[test]

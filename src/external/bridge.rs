@@ -16,8 +16,10 @@ use crate::node::Node;
 use crate::node::account::AccountState;
 use crate::node::api::{Entry, OpenUri, SearchOptions};
 use crate::node::core::CoreNode;
+use crate::node::network::HomeRelayEndpoint;
 use crate::settings::CINEMETA_URL;
 
+use super::home_relay::HomeRelayConnection;
 use super::{ExternalAcquirer, ExternalHost, ExternalMeta, ExternalNode, ExternalSettings, lock};
 
 /// Exposes [`CoreNode`] to [`ExternalHost`] without creating module cycles.
@@ -142,6 +144,25 @@ impl ExternalNode for CoreExternalNode {
 
     fn serve_magnet_index(&self, enabled: bool) {
         self.0.serve_magnet_index(enabled);
+    }
+
+    fn has_lan(&self) -> bool {
+        self.0.net().has_lan()
+    }
+
+    fn connect_home_relay(
+        &self,
+        relay: HomeRelayEndpoint,
+    ) -> BoxFuture<'_, Option<HomeRelayConnection>> {
+        let net = self.0.net();
+        Box::pin(async move {
+            let connection = net.connect_home_relay(relay).await?;
+            let mux = connection.mux().clone();
+            Some(HomeRelayConnection {
+                key: connection.peer_key(),
+                closed: Box::pin(async move { mux.closed().await }),
+            })
+        })
     }
 
     fn identity(&self) -> usize {
