@@ -2484,6 +2484,13 @@ impl VirtualWebmSession {
                                             }
                                         }
                                         if cur == size {
+                                            // The track served the tail too, on this answer
+                                            // or on the range read that completed it.
+                                            sess.upstream.served(
+                                                true,
+                                                upstream_start + cursor,
+                                                upstream_start + size,
+                                            );
                                             sess.finish_video_inflight(
                                                 &mut guard,
                                                 &bcast_tx,
@@ -4022,18 +4029,20 @@ mod tests {
         }
     }
 
+    /// One track with a cluster at 0 s and a late cluster at 90 s, and its index end.
+    fn late_cluster_track(uid: u64, byte: u8) -> (Vec<u8>, u64) {
+        make_synthetic_webm(
+            uid,
+            &[
+                (0, make_cluster(0, byte, 64, false)),
+                (90_000, make_cluster(90_000, byte + 1, 64, false)),
+            ],
+        )
+    }
+
     async fn start_refusing_upstream(refuse: Refuse) -> RefusingUpstream {
-        let track = |uid: u64, byte: u8| {
-            make_synthetic_webm(
-                uid,
-                &[
-                    (0, make_cluster(0, byte, 64, false)),
-                    (90_000, make_cluster(90_000, byte + 1, 64, false)),
-                ],
-            )
-        };
-        let (video, video_index_end) = track(3001, 0x31);
-        let (audio, audio_index_end) = track(3002, 0xc1);
+        let (video, video_index_end) = late_cluster_track(3001, 0x31);
+        let (audio, audio_index_end) = late_cluster_track(3002, 0xc1);
         let files = Arc::new((video.clone(), audio.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base = format!(
@@ -4082,6 +4091,93 @@ mod tests {
                         .await
                     {
                         eprintln!("refusing upstream connection: {err}");
+                    }
+                });
+            }
+        });
+        RefusingUpstream {
+            base,
+            video,
+            video_index_end,
+            audio,
+            audio_index_end,
+            srv,
+        }
+    }
+
+    /// Bytes of a cut answer that reach the client before its connection closes.
+    const CUT_AFTER: usize = 40;
+
+    /// The tracks of [`start_refusing_upstream`] over raw sockets, so that an answer can end
+    /// early: the answer to a video range that starts at `cut_at` promises its whole length
+    /// and closes the connection after `CUT_AFTER` bytes. Every other range answers 206, or
+    /// 403 where `refuse` says so.
+    async fn start_cutting_upstream(refuse: Refuse, cut_at: Arc<AtomicU64>) -> RefusingUpstream {
+        let (video, video_index_end) = late_cluster_track(3001, 0x31);
+        let (audio, audio_index_end) = late_cluster_track(3002, 0xc1);
+        let files = Arc::new((video.clone(), audio.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let files = Arc::clone(&files);
+                let refuse = Arc::clone(&refuse);
+                let cut_at = Arc::clone(&cut_at);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            // The client closed before it sent a whole request.
+                            Ok(0) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                            Err(err) => {
+                                eprintln!("cutting upstream request: {err}");
+                                return;
+                            }
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head);
+                    let target = head.split_whitespace().nth(1).unwrap_or("/");
+                    let is_video = target.starts_with("/video");
+                    let file = if is_video { &files.0 } else { &files.1 };
+                    let len = file.len() as u64;
+                    let range = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range").then_some(value)
+                    });
+                    let (start, end) =
+                        parse_range_header(range, len).map_or((0, len - 1), |r| (r.start, r.end));
+                    let track = if is_video { "video" } else { "audio" };
+                    let answer = if refuse(track, start, target) {
+                        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_vec()
+                    } else {
+                        let body = &file[start as usize..=end as usize];
+                        let sent = if is_video && start == cut_at.load(Ordering::SeqCst) {
+                            CUT_AFTER.min(body.len())
+                        } else {
+                            body.len()
+                        };
+                        let mut answer = format!(
+                            "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\n\
+                             content-range: bytes {start}-{end}/{len}\r\n\
+                             connection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        answer.extend_from_slice(&body[..sent]);
+                        answer
+                    };
+                    if let Err(err) = sock.write_all(&answer).await {
+                        eprintln!("cutting upstream answer: {err}");
+                        return;
+                    }
+                    if let Err(err) = sock.shutdown().await {
+                        eprintln!("cutting upstream close: {err}");
                     }
                 });
             }
@@ -4244,6 +4340,103 @@ mod tests {
             assert_eq!(got.as_deref(), Some(want));
         }
         assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        // The URL expires there again and the fresh URL refuses too: one refresh, not one per
+        // player retry.
+        min_gen.store(4, Ordering::SeqCst);
+        for _ in 0..2 {
+            session
+                .video_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .clear();
+            read_segment(&session, &seg).await;
+        }
+        assert_eq!(refreshes.load(Ordering::SeqCst), 3);
+    }
+
+    // Native only: the app has no cluster cache, so it reads no cluster tail in the background.
+    #[tokio::test]
+    async fn a_position_served_by_a_cluster_tail_read_refreshes_again_when_its_url_expires() {
+        let min_gen = Arc::new(AtomicU64::new(0));
+        let cut_at = Arc::new(AtomicU64::new(u64::MAX));
+        let (floor, cut) = (Arc::clone(&min_gen), Arc::clone(&cut_at));
+        // A stale URL refuses the video ranges that start past the cut.
+        let up = start_cutting_upstream(
+            Arc::new(move |track, start, full| {
+                let generation = full
+                    .rsplit_once("gen=")
+                    .and_then(|(_, v)| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                track == "video"
+                    && start > cut.load(Ordering::SeqCst)
+                    && generation < floor.load(Ordering::SeqCst)
+            }),
+            Arc::clone(&cut_at),
+        )
+        .await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let (calls, base) = (Arc::clone(&refreshes), up.base.clone());
+        let session = refusing_session(
+            &up,
+            Arc::new(move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let base = base.clone();
+                Box::pin(async move {
+                    Ok(RefreshedUrls {
+                        video_url: Some(format!("{base}/video.webm?gen={n}")),
+                        audio_url: None,
+                    })
+                })
+            }),
+        )
+        .await;
+        let seg = late_segment(&session, SegmentKind::Video);
+        assert!(
+            seg.size > CUT_AFTER as u64,
+            "the cut falls inside the cluster"
+        );
+        cut_at.store(seg.upstream_start, Ordering::SeqCst);
+        let start = seg.upstream_start as usize;
+        let want = &up.video[start..start + seg.size as usize];
+        // The player asks for the first 16 bytes of the cluster, so the session reads the
+        // tail in the background.
+        let head = VirtualSegment {
+            virt_end: seg.virt_start + 15,
+            ..seg.clone()
+        };
+        for generation in [1, 2] {
+            min_gen.store(generation, Ordering::SeqCst);
+            // The cluster leaves the cache, as eviction does, so the read goes upstream again.
+            session
+                .video_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .clear();
+            // The answer ends after `CUT_AFTER` bytes. The tail read asks again from there,
+            // where the URL has expired; it refreshes and completes the cluster.
+            let got = read_segment(&session, &head).await;
+            assert_eq!(got.as_deref(), Some(&want[..16]));
+            let got = read_segment(&session, &seg).await;
+            assert_eq!(got.as_deref(), Some(want));
+        }
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        // The URL expires at the tail again and the fresh URL refuses too: one refresh for
+        // that position, not one per player retry.
+        min_gen.store(u64::MAX, Ordering::SeqCst);
+        session
+            .video_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
+        let got = read_segment(&session, &head).await;
+        assert_eq!(got.as_deref(), Some(&want[..16]));
+        for _ in 0..3 {
+            assert!(read_segment(&session, &seg).await.is_none());
+        }
+        assert_eq!(refreshes.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
