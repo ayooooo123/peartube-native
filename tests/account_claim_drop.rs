@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 const PHRASE: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const PHRASE_OTHER: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
 const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(5);
 
@@ -33,10 +34,10 @@ async fn testnet(udx: &libudx::UdxRuntime) -> Value {
     json!([format!("127.0.0.1:{port}")])
 }
 
-async fn open(dir: &Path, bootstrap: &Value, join: bool) -> Arc<CoreNode> {
+async fn open(dir: &Path, phrase: &str, bootstrap: &Value, join: bool) -> Arc<CoreNode> {
     let options = json!({
         "storage": dir.display().to_string(),
-        "mnemonic": PHRASE,
+        "mnemonic": phrase,
         "join": join,
         "bootstrap": bootstrap,
     });
@@ -68,16 +69,21 @@ async fn a_device_claim_goes_on_when_its_only_connection_drops() {
     let udx = libudx::UdxRuntime::new().expect("udx runtime");
     let bootstrap = testnet(&udx).await;
     let owner_dir = tempfile::tempdir().expect("tempdir");
+    let other_dir = tempfile::tempdir().expect("tempdir");
     let device_dir = tempfile::tempdir().expect("tempdir");
-    let owner = open(owner_dir.path(), &bootstrap, false).await;
-    let device = open(device_dir.path(), &bootstrap, true).await;
-    connected(&device, &owner.peer_key()).await;
+    let device = open(device_dir.path(), PHRASE, &bootstrap, true).await;
+    // The only peer does not serve the account, so the claim waits until the owner comes.
+    let other = open(other_dir.path(), PHRASE_OTHER, &bootstrap, false).await;
+    connected(&device, &other.peer_key()).await;
 
-    // Every connection of the device closes while the claim runs, so the claim waits with no peer.
-    let mut dropped = 0;
     let claim = device.account_claim_device("Linked Phone");
     tokio::pin!(claim);
-    let claimed = tokio::time::timeout(WAIT, async {
+    let early = tokio::time::timeout(Duration::from_millis(500), claim.as_mut()).await;
+    assert!(early.is_err(), "the claim still waits: {early:?}");
+
+    // For four polls of the wait, every connection of the device closes as soon as it opens.
+    let mut dropped = 0;
+    let early = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             for conn in open_connections(&device) {
                 conn.close();
@@ -88,15 +94,26 @@ async fn a_device_claim_goes_on_when_its_only_connection_drops() {
             }
         }
     })
-    .await
-    .expect("the claim ends in time");
+    .await;
     assert!(dropped > 0, "the connection dropped during the claim");
+    assert!(early.is_err(), "the claim goes on with no peer: {early:?}");
+
+    let owner = open(owner_dir.path(), PHRASE, &bootstrap, false).await;
+    device.join_peer(&owner.peer_key(), false).await;
+    let claimed = tokio::time::timeout(WAIT, claim)
+        .await
+        .expect("the claim ends in time");
     assert_eq!(
         claimed.as_ref().map(|claim| claim.claimed),
         Ok(true),
-        "the claim goes on after the drop"
+        "the claim lands once the owner is there"
+    );
+    assert!(
+        device.account_sync_status().await.writable,
+        "the claimed device is a writer of the account"
     );
 
     owner.close().await.expect("close owner");
+    other.close().await.expect("close other");
     device.close().await.expect("close device");
 }
