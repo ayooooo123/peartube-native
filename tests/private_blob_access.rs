@@ -1,7 +1,8 @@
 //! Who can read a private title's bytes through `/v1/blob`, and until when: a real node on this
 //! machine, a relay API with an access token, and a second client that does not have the token. The
 //! same steps as the app's `test/private-blob-access.test.js`. These tests record how the engine
-//! behaves today: where a step shows an open door, its message starts with "today:".
+//! behaves: where a step shows an open door, its message starts with "today:". The vault lock case
+//! states the app's behavior, which the engine now matches.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
@@ -180,7 +181,7 @@ async fn a_client_without_the_token_reads_a_private_title_before_the_owner_opene
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_vault_lock_leaves_an_opened_private_title_readable_until_the_restart() {
+async fn a_vault_lock_forgets_the_video_keys_and_an_unlock_brings_them_back() {
     let dir = tempfile::tempdir().expect("folder");
     let node = open(dir.path(), json!({ "mnemonic": PHRASE })).await;
     publish_private(&node).await;
@@ -204,18 +205,19 @@ async fn a_vault_lock_leaves_an_opened_private_title_readable_until_the_restart(
     let (status, _, _) = send("POST", &lock, &[("authorization", &auth)]).await;
     assert_eq!(status, 200);
     assert!(node.vault_status().await.locked);
-    // The app answers 404 here: its lock forgets the video keys.
-    assert_ne!(read(&url).await, CLOSED);
+    // As the app: the lock forgets the video keys, so the title is closed and listed as locked.
+    assert_eq!(read(&url).await, CLOSED, "a lock closes the title");
+    assert_eq!(listed(&base).await["locked"], true);
     assert_eq!(
         read(&url).await,
-        OPEN,
-        "today: the lock keeps the video keys"
+        CLOSED,
+        "a list does not bring the key back"
     );
-    assert_eq!(
-        listed(&base).await["locked"],
-        false,
-        "today: and the list says the title is not locked"
-    );
+
+    node.unlock_vault(json!({ "passphrase": PASSPHRASE }))
+        .await
+        .expect("unlock");
+    assert_eq!(read(&url).await, OPEN, "an unlock reads it again");
 
     server.close().await;
     node.close().await.expect("close");
@@ -227,6 +229,14 @@ async fn a_vault_lock_leaves_an_opened_private_title_readable_until_the_restart(
     assert!(!read(&old).await.1, "a restart with a locked vault closes");
     assert_eq!(listed(&base).await["locked"], true);
     assert!(!read(&old).await.1, "a list does not bring the key back");
+    node.unlock_vault(json!({ "passphrase": PASSPHRASE }))
+        .await
+        .expect("unlock");
+    assert_eq!(
+        read(&old).await,
+        OPEN,
+        "after a restart and an unlock, the URL from before works again"
+    );
 
     server.close().await;
     node.close().await.expect("close");
