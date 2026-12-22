@@ -21,9 +21,9 @@ use autobee::apply_view::{FastForwardOptions, Handlers};
 use autobee::types::{Key, Node};
 use autobee::updates::Changes;
 use bytes::Bytes;
-use compact_encoding::hypercore::{HashAlgo, Manifest, SignatureAlgo, Signer};
 use hyperbee::{Bee, ReadOptions};
 use hypercore::crypto::{self, KeyPair};
+use hypercore::messages::{HashAlgo, Manifest, SignatureAlgo, Signer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
