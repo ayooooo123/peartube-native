@@ -264,6 +264,7 @@ pub struct SearchGlobalRequest {
     pub query: Option<String>,
     pub id: Option<Value>,
     pub limit: Option<Value>,
+    pub cached: Option<Value>,
 }
 
 /// A call that names one key: `focusSource`, `warm`, `removeSource` and `remove`.
@@ -2071,10 +2072,16 @@ where
         async move {
             let node = node?;
             let limit = crate::search::request_limit(request.limit.as_ref());
-            Box::pin(node.search_global(
+            let mode = if request.cached == Some(Value::Bool(true)) {
+                crate::search::SearchMode::Cached
+            } else {
+                crate::search::SearchMode::Foreground
+            };
+            Box::pin(node.search_global_with_mode(
                 request.query.as_deref().unwrap_or(""),
                 request.id.as_ref().filter(|id| !id.is_null()),
                 limit,
+                mode,
             ))
             .await
         }

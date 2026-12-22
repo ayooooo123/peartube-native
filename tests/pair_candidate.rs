@@ -3157,8 +3157,9 @@ impl ExternalNode for PausedVaultExternalNode {
         query: &'a str,
         id: Option<&'a str>,
         limit: usize,
+        background: bool,
     ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
-        self.inner.search_global(query, id, limit)
+        self.inner.search_global(query, id, limit, background)
     }
 
     fn open_uri<'a>(

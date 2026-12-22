@@ -26,7 +26,7 @@ use crate::control_protocol::Body;
 use crate::node::api::Announce;
 use crate::node::network::ConnectionHandle;
 use crate::private_overlay::diversity_bucket_for_address;
-use crate::protocol::{ParsedUri, describe_entry, format_watch_uri, parse_uri};
+use crate::protocol::{describe_entry, format_watch_uri};
 use crate::traffic::Connection as _;
 use crate::wire::peartube::{SearchHit, SearchHits, SearchQuery};
 
@@ -181,9 +181,18 @@ enum TopicOp {
     },
 }
 
+type SharedRun = Arc<Mutex<Run>>;
+
 struct Run {
     q: String,
     mid: Option<String>,
+    /// The lookup (`State::lookup`) this run started in; `before` holds only within it.
+    lookup: u64,
+    /// Calls that wait on this run. While there is one, the same search joins this run.
+    busy: usize,
+    /// The rows of the run this one replaced: a screen may still show them, so a cast finds
+    /// their relays until the last waiting call settles.
+    before: Vec<Row>,
     rows: Vec<Row>,
     asked: HashSet<String>,
     buckets: HashMap<String, usize>,
@@ -201,8 +210,76 @@ struct Run {
     wake_rx: watch::Receiver<u64>,
 }
 
+impl Run {
+    /// An empty run for these words and id. It replaces `old`, which no call waits on.
+    fn renew(q: String, mid: Option<String>, lookup: u64, old: Option<SharedRun>) -> SharedRun {
+        let (before, delivered) = old.map_or_else(Default::default, |old| {
+            let mut old = lock(&old);
+            let same_lookup = old.lookup == lookup;
+            let rows = std::mem::take(&mut old.rows);
+            let before = if same_lookup { rows } else { Vec::new() };
+            (before, old.delivered)
+        });
+        let (wake_tx, wake_rx) = watch::channel(0u64);
+        Arc::new(Mutex::new(Self {
+            q,
+            mid,
+            lookup,
+            busy: 0,
+            before,
+            rows: Vec::new(),
+            asked: HashSet::new(),
+            buckets: HashMap::new(),
+            topic_asked: 0,
+            topic_budget: ASK_TOPIC,
+            non_topic_asked: 0,
+            answered: 0,
+            delivered,
+            at: Instant::now(),
+            pending: 0,
+            wake: Arc::new(Notify::new()),
+            wake_tx,
+            wake_rx,
+        }))
+    }
+}
+
+/// How a search relates to the one on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchMode {
+    /// The user's search: relays that connect later are asked it first.
+    Foreground,
+    /// `background`: a prewarm, which does not replace the user's search.
+    Prewarm,
+    /// `cached`: only the rows in hand; no relay is asked.
+    Cached,
+}
+
+/// One call's share of a run. Dropping it, also when the call is cancelled, releases the share.
+struct RunShare<'a> {
+    inner: &'a Inner,
+    run: SharedRun,
+}
+
+impl Drop for RunShare<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.inner.state);
+        let active = state.session && !state.closed;
+        let mut run = lock(&self.run);
+        // The relays of a cancelled call are still asked: a later hit of theirs is news too.
+        run.delivered |= active;
+        run.busy -= 1;
+        if run.busy > 0 {
+            return;
+        }
+        run.before = Vec::new();
+        state.in_flight.retain(|held| !Arc::ptr_eq(held, &self.run));
+        state.prewarm.take_if(|held| Arc::ptr_eq(held, &self.run));
+    }
+}
+
 struct PreparedRun {
-    run: Arc<Mutex<Run>>,
+    run: SharedRun,
     join: bool,
     refresh: bool,
     topic_conns: Vec<ConnectionHandle>,
@@ -219,8 +296,16 @@ struct State {
     lan_asking: bool,
     last_refresh: Option<Instant>,
     idle: Option<tokio::task::JoinHandle<()>>,
-    current: Option<Arc<Mutex<Run>>>,
-    runs: Vec<(String, Arc<Mutex<Run>>)>,
+    /// Counts the lookups that ended.
+    lookup: u64,
+    /// The user's newest search, asked of connections that open while the lookup lasts.
+    current: Option<SharedRun>,
+    /// A prewarm still collecting, asked of them after `current`.
+    prewarm: Option<SharedRun>,
+    /// The newest searches by key, newest last.
+    runs: Vec<(String, SharedRun)>,
+    /// The runs a call still waits on, also when pushed out of `runs`.
+    in_flight: Vec<SharedRun>,
     controls: HashMap<u64, Arc<OnceCell<Result<Control, String>>>>,
     served: Vec<(u64, Control)>,
     peer_hits: Vec<([u8; 32], VecDeque<Instant>)>,
@@ -229,6 +314,39 @@ struct State {
     refused_conns: HashMap<u64, Instant>,
     node_hits: VecDeque<Instant>,
     list: Option<(Instant, Arc<Vec<Offer>>)>,
+}
+
+impl State {
+    /// The run for these words and id: one a call waits on, the search on screen, or a kept one.
+    fn find_run(&self, q: &str, mid: Option<&str>) -> Option<&SharedRun> {
+        self.in_flight
+            .iter()
+            .chain(&self.current)
+            .chain(&self.prewarm)
+            .chain(self.runs.iter().map(|(_, run)| run))
+            .find(|run| {
+                let run = lock(run);
+                run.q == q && run.mid.as_deref() == mid
+            })
+    }
+
+    /// Every run still held, each once, newest last.
+    fn held_runs(&self) -> Vec<&SharedRun> {
+        let mut held: Vec<&SharedRun> = Vec::new();
+        for run in self
+            .runs
+            .iter()
+            .map(|(_, run)| run)
+            .chain(&self.in_flight)
+            .chain(&self.current)
+            .chain(&self.prewarm)
+        {
+            if !held.iter().any(|seen| Arc::ptr_eq(seen, run)) {
+                held.push(run);
+            }
+        }
+        held
+    }
 }
 
 struct Inner {
@@ -399,7 +517,8 @@ impl GlobalSearch {
 
     /// `holdersOf(file)`: the relays that answered a hit for the file at `<blobs>:<blockOffset>`
     /// in the searches kept, the ones this node is connected to first, then the newest, at most
-    /// four. A cast link names them, so the TV can ask them for it.
+    /// four. A cast link names them, so the TV can ask them for it. A renewed search keeps the
+    /// old relays until its last waiting call settles, the lookup ends or `IDLE` passes.
     pub fn holders_of(&self, file: &str) -> Vec<String> {
         let live: HashSet<String> = self
             .inner
@@ -409,13 +528,15 @@ impl GlobalSearch {
             .filter(|conn| !conn.destroyed())
             .map(hex_key)
             .collect();
-        let runs: Vec<Arc<Mutex<Run>>> = lock(&self.inner.state)
-            .runs
-            .iter()
-            .map(|(_, run)| run.clone())
-            .collect();
+        let state = lock(&self.inner.state);
+        let runs = state.held_runs();
         let held: Vec<MutexGuard<'_, Run>> = runs.iter().map(|run| lock(run)).collect();
-        holders_in(held.iter().map(|run| run.rows.as_slice()), file, &live)
+        let before = held
+            .iter()
+            .filter(|run| run.lookup == state.lookup && run.at.elapsed() < self.inner.idle_duration)
+            .map(|run| run.before.as_slice());
+        let rows = held.iter().map(|run| run.rows.as_slice());
+        holders_in(before.chain(rows), file, &live)
     }
 
     /// `askFile(conn, { id, title })`: asks the peer on `conn` for one file by its id and title.
@@ -449,10 +570,11 @@ impl GlobalSearch {
     }
 
     /// The node's connection listener: pair the protocol while answering, and ask a connection
-    /// the search lookup dialed (or a LAN peer that connected during a search) for the newest search.
+    /// the search lookup dialed (or a LAN peer that connected during a search) for the user's
+    /// search, then for a prewarm still collecting.
     pub fn connected(&self, conn: ConnectionHandle) {
         self.inner.pair(&conn);
-        let (current, from_topic) = {
+        let (current, prewarm, from_topic) = {
             let mut state = lock(&self.inner.state);
             let now = Instant::now();
             prune_refused(&mut state.refused_conns, now);
@@ -464,10 +586,24 @@ impl GlobalSearch {
             {
                 return;
             }
-            (state.current.clone(), from_topic)
+            (state.current.clone(), state.prewarm.clone(), from_topic)
         };
-        if let Some(run) = current {
-            self.inner.spawn_ask(run, conn, from_topic);
+        match (current, prewarm) {
+            (Some(first), Some(next)) if !Arc::ptr_eq(&first, &next) => {
+                // One task polls both, the user's search first, so it is also first on the wire.
+                let inner = self.inner.clone();
+                let first = PendingAskGuard::new(first);
+                let next = PendingAskGuard::new(next);
+                tokio::spawn(async move {
+                    tokio::join!(
+                        biased;
+                        inner.ask(first, conn.clone(), from_topic),
+                        inner.ask(next, conn, from_topic),
+                    );
+                });
+            }
+            (Some(run), _) | (None, Some(run)) => self.inner.spawn_ask(run, conn, from_topic),
+            (None, None) => {}
         }
     }
 
@@ -510,14 +646,27 @@ impl GlobalSearch {
         }
     }
 
-    /// `searchGlobal({ query, id, limit })`: rows after `COLLECT`. Asked again within `FRESH` it
-    /// returns the answers that arrived since; after that it is a new search, so a file published
-    /// or removed since is seen.
+    /// The user's search: `search_with_mode` in the foreground.
     pub async fn search_global(
         &self,
         query: &str,
         id: Option<&Value>,
         limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        self.search_with_mode(query, id, limit, SearchMode::Foreground)
+            .await
+    }
+
+    /// `searchGlobal({ query, id, limit, background, cached })`: rows after the asks answer, at
+    /// most `COLLECT` later. Asked again within `FRESH` it returns the answers that arrived
+    /// since; after that, or after an empty answer, it is a new search, so a file published or
+    /// removed since is seen. Calls for the same words and id share one run while one waits.
+    pub async fn search_with_mode(
+        &self,
+        query: &str,
+        id: Option<&Value>,
+        limit: usize,
+        mode: SearchMode,
     ) -> Result<Vec<Value>, String> {
         let inner = &self.inner;
         if lock(&inner.state).closed || inner.host.closing() {
@@ -532,14 +681,25 @@ impl GlobalSearch {
             return Err("Type at least 2 letters".to_owned());
         }
         let q = ws.join(" ");
-        let run_key = format!("{q}\n{}", mid.clone().unwrap_or_default());
+        let limit = if limit == 0 {
+            MAX_HITS
+        } else {
+            limit.min(MAX_HITS * ASK_TOPIC)
+        };
+        if mode == SearchMode::Cached {
+            return Ok(inner.cached_rows(&q, mid.as_deref(), limit));
+        }
         let PreparedRun {
             run,
             join,
             refresh,
             topic_conns,
             topic_rx,
-        } = inner.prepare_run(run_key, q, mid)?;
+        } = inner.prepare_run(q, mid, mode)?;
+        let _share = RunShare {
+            inner,
+            run: run.clone(),
+        };
         if let Some(rx) = topic_rx {
             let _ = rx.await;
         }
@@ -548,9 +708,11 @@ impl GlobalSearch {
         }
         inner.ask_current_peers(&run, &topic_conns);
         let wait_for_hits = join || refresh;
+        // Rows in hand return at once; with none, a call that joined this run also waits for the
+        // relays still asked.
         let should_wait = {
             let r = lock(&run);
-            r.answered == 0 || (wait_for_hits && r.rows.is_empty())
+            r.rows.is_empty() && (wait_for_hits || r.pending > 0 || r.answered == 0)
         };
         if should_wait {
             wait_for_asks_inner(&run, Some(inner), wait_for_hits).await;
@@ -561,26 +723,12 @@ impl GlobalSearch {
         if !wait_for_hits && lock(&run).rows.is_empty() && !inner.fallback_refresh(&run).await? {
             return Ok(Vec::new());
         }
+        lock(&inner.state)
+            .prewarm
+            .take_if(|held| Arc::ptr_eq(held, &run));
         let mut run = lock(&run);
         run.delivered = true;
-        let limit = if limit == 0 {
-            MAX_HITS
-        } else {
-            limit.min(MAX_HITS * ASK_TOPIC)
-        };
-        let mut out = rows(&run, limit);
-        // A relay that lists fixture media marks those links; only a node that opts in keeps them.
-        if !inner.include_synthetic.load(Ordering::Acquire) {
-            out.retain(|row| {
-                !row["magnetUrl"]
-                    .as_str()
-                    .and_then(|uri| parse_uri(uri).ok())
-                    .is_some_and(|parsed| {
-                        matches!(parsed, ParsedUri::Watch { entry, .. } if entry.synthetic)
-                    })
-            });
-        }
-        Ok(out)
+        Ok(inner.rows(&run, limit))
     }
 
     /// Ends the lookup and its connections when the node suspends.
@@ -601,12 +749,11 @@ impl GlobalSearch {
             state.announcing = false;
             state.session = false;
             state.last_refresh = None;
-            let current = state.current.take();
-            let mut runs_to_wake: Vec<Arc<Mutex<Run>>> =
-                state.runs.drain(..).map(|(_, run)| run).collect();
-            if let Some(cur) = current {
-                runs_to_wake.push(cur);
-            }
+            let runs_to_wake: Vec<SharedRun> = state.held_runs().into_iter().cloned().collect();
+            state.current = None;
+            state.prewarm = None;
+            state.runs.clear();
+            state.in_flight.clear();
             let unpairs = std::mem::take(&mut state.unpairs);
             let served = std::mem::take(&mut state.served);
             state.peer_hits.clear();
@@ -630,7 +777,7 @@ impl GlobalSearch {
     }
 }
 
-fn rows(run: &Run, limit: usize) -> Vec<Value> {
+fn rows(run: &Run, limit: usize, include_synthetic: bool) -> Vec<Value> {
     let mut out: Vec<&Row> = run.rows.iter().collect();
     out.sort_by(|a, b| {
         b.exact
@@ -640,6 +787,8 @@ fn rows(run: &Run, limit: usize) -> Vec<Value> {
     });
     out.into_iter()
         .take(limit)
+        // A relay that lists fixture media marks those links; only a node that opts in keeps them.
+        .filter(|row| include_synthetic || !row.entry.synthetic)
         .map(|row| {
             let info = describe_entry(&row.entry.id, &row.entry.title);
             json!({
@@ -661,6 +810,29 @@ fn rows(run: &Run, limit: usize) -> Vec<Value> {
 }
 
 impl Inner {
+    fn rows(&self, run: &Run, limit: usize) -> Vec<Value> {
+        rows(run, limit, self.include_synthetic.load(Ordering::Acquire))
+    }
+
+    /// The rows in hand for these words and id. The search on screen stays readable while it
+    /// takes late answers, until the lookup ends; others while fresh.
+    fn cached_rows(&self, q: &str, mid: Option<&str>, limit: usize) -> Vec<Value> {
+        let state = lock(&self.state);
+        let Some(run) = state.find_run(q, mid) else {
+            return Vec::new();
+        };
+        let on_screen = state
+            .current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, run));
+        let run = lock(run);
+        if on_screen || run.at.elapsed() <= FRESH {
+            self.rows(&run, limit)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn answer_handler(&self) -> RequestHandler {
         let weak = self.weak.clone();
         Arc::new(move |_, message, control| {
@@ -897,48 +1069,52 @@ impl Inner {
 
     fn prepare_run(
         &self,
-        run_key: String,
         q: String,
         mid: Option<String>,
+        mode: SearchMode,
     ) -> Result<PreparedRun, String> {
         let mut state = lock(&self.state);
         if state.closed || self.host.closing() {
             return Err("Node is closing".to_owned());
         }
-        let reuse = state
-            .runs
-            .iter()
-            .position(|(key, _)| key == &run_key)
-            .map(|index| state.runs.remove(index).1)
-            .filter(|run| {
-                let r = lock(run);
-                r.at.elapsed() <= FRESH && !r.rows.is_empty()
-            });
-        let run = reuse.unwrap_or_else(|| {
-            let (wake_tx, wake_rx) = watch::channel(0u64);
-            Arc::new(Mutex::new(Run {
-                q,
-                mid,
-                rows: Vec::new(),
-                asked: HashSet::new(),
-                buckets: HashMap::new(),
-                topic_asked: 0,
-                topic_budget: ASK_TOPIC,
-                non_topic_asked: 0,
-                answered: 0,
-                delivered: false,
-                at: std::time::Instant::now(),
-                pending: 0,
-                wake: Arc::new(Notify::new()),
-                wake_tx,
-                wake_rx,
-            }))
+        let run_key = format!("{q}\n{}", mid.as_deref().unwrap_or_default());
+        let old = state.find_run(&q, mid.as_deref()).cloned();
+        let same = |slot: &Option<SharedRun>| {
+            slot.as_ref()
+                .zip(old.as_ref())
+                .is_some_and(|(slot, old)| Arc::ptr_eq(slot, old))
+        };
+        let foreground = mode == SearchMode::Foreground || same(&state.current);
+        let background = mode == SearchMode::Prewarm || same(&state.prewarm);
+        // Asked again once no call waits on it, after `FRESH` or an empty answer: a new run, which
+        // asks every peer again.
+        let reuse = old.as_ref().is_some_and(|run| {
+            let r = lock(run);
+            r.busy > 0 || (r.at.elapsed() <= FRESH && (!r.rows.is_empty() || r.pending > 0))
         });
+        let run = match old {
+            Some(run) if reuse => run,
+            old => Run::renew(q, mid, state.lookup, old),
+        };
+        state.runs.retain(|(key, _)| key != &run_key);
         state.runs.push((run_key, run.clone()));
-        while state.runs.len() > KEEP_RUNS {
+        if state.runs.len() > KEEP_RUNS {
             state.runs.remove(0);
         }
-        state.current = Some(run.clone());
+        if foreground {
+            state.current = Some(run.clone());
+        }
+        if background {
+            state.prewarm = Some(run.clone());
+        }
+        let joined = {
+            let mut r = lock(&run);
+            r.busy += 1;
+            r.busy > 1
+        };
+        if !joined {
+            state.in_flight.push(run.clone());
+        }
         let now = Instant::now();
         let topic_conns = self.eligible_topic_conns(&mut state, now);
         let join = !state.session;
@@ -1108,21 +1284,20 @@ impl Inner {
         from_topic: bool,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let inner = self.weak.upgrade()?;
-        lock(&run).pending += 1;
-        let guard = PendingAskGuard { run: run.clone() };
+        let guard = PendingAskGuard::new(run);
         Some(tokio::spawn(async move {
-            let _guard = guard;
-            inner.ask(run, conn, from_topic).await;
+            inner.ask(guard, conn, from_topic).await;
         }))
     }
 
-    async fn ask(&self, run: Arc<Mutex<Run>>, conn: ConnectionHandle, from_topic: bool) {
+    async fn ask(&self, guard: PendingAskGuard, conn: ConnectionHandle, from_topic: bool) {
+        let run = &guard.run;
         let hex = hex_key(&conn);
-        let Some((q, mid, bucket)) = claim_ask(&run, &conn, &hex, from_topic) else {
+        let Some((q, mid, bucket)) = claim_ask(run, &conn, &hex, from_topic) else {
             return;
         };
         let Ok(control) = self.control(&conn).await else {
-            rollback_ask(&run, from_topic, bucket.as_deref());
+            rollback_ask(run, from_topic, bucket.as_deref());
             mark_refused(
                 &mut lock(&self.state).refused_conns,
                 conn.id(),
@@ -1139,7 +1314,7 @@ impl Inner {
         let result = match control.call(0, query.into(), ASK_TIMEOUT).await {
             Ok(Body::SearchHits(result)) => result,
             Ok(_) => {
-                rollback_ask(&run, from_topic, bucket.as_deref());
+                rollback_ask(run, from_topic, bucket.as_deref());
                 mark_refused(
                     &mut lock(&self.state).refused_conns,
                     conn.id(),
@@ -1150,7 +1325,7 @@ impl Inner {
             }
             Err(error) => {
                 eprintln!("search: asking a relay failed: {error}");
-                rollback_ask(&run, from_topic, bucket.as_deref());
+                rollback_ask(run, from_topic, bucket.as_deref());
                 mark_refused(
                     &mut lock(&self.state).refused_conns,
                     conn.id(),
@@ -1162,7 +1337,7 @@ impl Inner {
         };
         let mut added = false;
         let delivered = {
-            let mut r = lock(&run);
+            let mut r = lock(run);
             r.answered += 1;
             for hit in result.hits.iter().take(MAX_HITS) {
                 let Some(entry) = check_hit(&hit.uri) else {
@@ -1209,6 +1384,8 @@ impl Inner {
                 idle.abort();
             }
             let current_run = state.current.take();
+            state.prewarm = None;
+            state.lookup += 1;
             state.last_refresh = None;
             let session = std::mem::replace(&mut state.session, false);
             if session || state.lan_asking {
@@ -1230,7 +1407,14 @@ impl Inner {
 }
 
 struct PendingAskGuard {
-    run: Arc<Mutex<Run>>,
+    run: SharedRun,
+}
+
+impl PendingAskGuard {
+    fn new(run: SharedRun) -> Self {
+        lock(&run).pending += 1;
+        Self { run }
+    }
 }
 
 impl Drop for PendingAskGuard {
@@ -1304,32 +1488,22 @@ fn claim_ask(
 
 #[cfg(test)]
 mod tests {
+    mod foreground;
+
     use super::*;
     use crate::protocol::{BlobPointer, WatchEntry};
 
     fn run_with(pending: usize, asked: bool) -> Arc<Mutex<Run>> {
-        let mut peers = HashSet::new();
-        if asked {
-            peers.insert("peer".to_owned());
+        let run = Run::renew(String::new(), None, 0, None);
+        {
+            let mut r = lock(&run);
+            r.pending = pending;
+            if asked {
+                r.asked.insert("peer".to_owned());
+                r.answered = 1;
+            }
         }
-        let (wake_tx, wake_rx) = watch::channel(0u64);
-        Arc::new(Mutex::new(Run {
-            q: String::new(),
-            mid: None,
-            rows: Vec::new(),
-            asked: peers,
-            buckets: HashMap::new(),
-            topic_asked: 0,
-            topic_budget: ASK_TOPIC,
-            non_topic_asked: 0,
-            answered: if asked { 1 } else { 0 },
-            delivered: false,
-            at: std::time::Instant::now(),
-            pending,
-            wake: Arc::new(Notify::new()),
-            wake_tx,
-            wake_rx,
-        }))
+        run
     }
 
     /// No ask in flight means no wait at all; a flat sleep would always spend the window.
