@@ -3047,6 +3047,66 @@ mod tests {
         assert_eq!(mp4.height, Some(1080));
     }
 
+    /// A library file, as the blob server sends it: with no container in its URL or its type.
+    async fn serve_library_file(head: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0u8; 1];
+                    if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let mut reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    head.len()
+                )
+                .into_bytes();
+                if request.starts_with(b"GET") {
+                    reply.extend_from_slice(head);
+                }
+                socket.write_all(&reply).await.expect("send the file");
+            }
+        });
+        format!("http://127.0.0.1:{port}/v1/blob?key=abc")
+    }
+
+    #[tokio::test]
+    async fn a_library_matroska_file_is_refused_before_the_tv_is_called() {
+        let mgr = ChromecastManager::new();
+        mgr.register_device(ChromecastDevice {
+            id: "ultra".to_owned(),
+            name: "Living Room TV".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 1, // Nothing listens here: a load that passes the gate ends with 502.
+            model: "Chromecast Ultra".to_owned(),
+            profile: profile_for_device(Some("Chromecast Ultra"), None, None),
+            online: true,
+        });
+        let mut statuses = Vec::new();
+        for head in [
+            &b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska"[..],
+            &b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"[..],
+        ] {
+            let url = serve_library_file(head).await;
+            let err = mgr
+                .play(&json!({ "deviceId": "ultra", "url": url }), None)
+                .await
+                .expect_err("no TV answers");
+            statuses.push(err.status());
+        }
+        assert_eq!(
+            statuses,
+            [422, 502],
+            "Matroska is refused, MP4 goes to the TV"
+        );
+    }
+
     #[tokio::test]
     async fn direct_resolver_unwraps_loopback_and_enforces_profile_on_inferred_mkv_hevc() {
         let mgr = ChromecastManager::with_direct_resolver(Arc::new(|url| {
