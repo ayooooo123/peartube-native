@@ -1293,6 +1293,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nntp_range_stream_part_with_a_duplicated_line_sends_no_bytes() {
+        // Line 2 is posted twice: the part reaches its 40-byte span one line early, with line 2
+        // where line 3 belongs. Only the part's end shows that it ran over.
+        let body = part_of_lines(&[
+            b"0123456789",
+            b"abcdefghij",
+            b"abcdefghij",
+            b"ABCDEFGHIJ",
+            b"KLMNOPQRST",
+        ]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the overrun error: {items:?}");
+        let err = items[0]
+            .as_ref()
+            .expect_err("an overlong part should error");
+        assert!(
+            err.message.contains("exceeds"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    /// `part_of_lines`, with the part's CRC32 on its `=yend` line.
+    fn part_of_lines_with_pcrc32(lines: &[&[u8; 10]], pcrc32: &str) -> Vec<u8> {
+        let mut body = part_of_lines(lines);
+        body.truncate(body.len() - b"=yend size=40 part=1\r\n.\r\n".len());
+        body.extend_from_slice(format!("=yend size=40 part=1 pcrc32={pcrc32}\r\n.\r\n").as_bytes());
+        body
+    }
+
+    /// CRC32 of `0123456789abcdefghijABCDEFGHIJKLMNOPQRST`.
+    const GOOD_PCRC32: &str = "6690472f";
+
+    #[tokio::test]
+    async fn nntp_range_stream_part_failing_its_pcrc32_sends_no_bytes() {
+        // Line 2 is posted twice and line 4 is missing: the length matches the span, so only the
+        // part's CRC shows the bytes are wrong.
+        let body = part_of_lines_with_pcrc32(
+            &[b"0123456789", b"abcdefghij", b"abcdefghij", b"ABCDEFGHIJ"],
+            GOOD_PCRC32,
+        );
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the CRC error: {items:?}");
+        let err = items[0]
+            .as_ref()
+            .expect_err("a part failing its CRC should error");
+        assert!(err.message.contains("CRC"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_part_passing_its_pcrc32_sends_every_byte() {
+        let body = part_of_lines_with_pcrc32(
+            &[b"0123456789", b"abcdefghij", b"ABCDEFGHIJ", b"KLMNOPQRST"],
+            &GOOD_PCRC32.to_uppercase(),
+        );
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        let bytes: Vec<u8> = items
+            .iter()
+            .flat_map(|item| item.as_ref().expect("chunk ok").to_vec())
+            .collect();
+        assert_eq!(bytes, b"0123456789abcdefghijABCDEFGHIJKLMNOPQRST");
+    }
+
+    #[tokio::test]
     async fn nntp_range_stream_refuses_a_part_span_over_the_limit() {
         let end = MAX_USENET_SPAN + 1;
         let body = format!(
