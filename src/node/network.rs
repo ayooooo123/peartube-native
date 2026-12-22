@@ -504,6 +504,17 @@ impl LookupRounds {
             .is_some_and(|held| held.search.stop())
     }
 
+    /// The node resumes: a suspend aborted the queries, and the limit can pass while the node
+    /// sleeps, so the next round of each lookup is a new search. True when a caller saw one run.
+    fn end_searches(&mut self) -> bool {
+        let mut seen = false;
+        for held in self.by_key.values_mut() {
+            held.search.unanswered = false;
+            seen |= held.search.stop();
+        }
+        seen
+    }
+
     /// The lookup is dropped: none of its rounds may settle. True when a caller saw it run.
     fn end(&mut self, key: &[u8; 32]) -> bool {
         self.by_key
@@ -3485,6 +3496,8 @@ impl super::api::Swarm for NetworkSwarm {
     }
 
     async fn resume(&self) -> Result<(), Self::Error> {
+        let seen = lock(&self.network.rounds).end_searches();
+        self.network.report_lookup_end(seen);
         self.network.swarm.resume().await.map_err(io_error)?;
         self.network.suspended.store(false, Ordering::Release);
         let private = { lock(&self.network.private).clone() };
@@ -3743,9 +3756,151 @@ mod tests {
         assert!(rounds.finish(&BLOB, third), "a failed round ends it");
         assert!(!rounds.looking_up(&BLOB));
 
-        // Nobody saw this search, so dropping the lookup reports nothing.
+        // Nobody saw this search, so dropping the lookup reports nothing. A seen one is reported.
         rounds.start(BLOB, TOPIC, []);
         assert!(!rounds.end(&BLOB));
+        rounds.start(BLOB, TOPIC, []);
+        assert!(rounds.looking_up(&BLOB));
+        assert!(rounds.end(&BLOB));
+    }
+
+    /// A node with an open core that holds nothing, its entry, and a DHT that never answers.
+    async fn node_with_an_open_core(
+        storage: &std::path::Path,
+        bootstrap: &tokio::net::UdpSocket,
+    ) -> (Arc<crate::node::core::CoreNode>, crate::node::api::Announce) {
+        use crate::node::Node;
+        let node = crate::node::core::create_node(serde_json::json!({
+            "storage": storage,
+            "bootstrap": [bootstrap.local_addr().expect("address").to_string()],
+            "worklet": true, "streamHost": "127.0.0.1", "streamPort": 0,
+        }))
+        .await
+        .expect("node");
+        let entry = serde_json::from_value(serde_json::json!({
+            "type": "announce", "id": "mb:testlookup:s01e01", "title": "Test file",
+            "size": 1024, "sha256": hex(&[5; 32]), "blobs": hex(&BLOB),
+            "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 1024 },
+        }))
+        .expect("entry");
+        node.blob_core(&hex(&BLOB)).await.expect("core");
+        (node, entry)
+    }
+
+    /// Waits until the node reports no change for a while, and marks the changes as read.
+    async fn quiet(changes: &mut tokio::sync::watch::Receiver<u64>) {
+        while tokio::time::timeout(Duration::from_millis(300), changes.changed())
+            .await
+            .is_ok_and(|changed| changed.is_ok())
+        {}
+    }
+
+    /// App `test/swarm-state-idle.test.js` ("a lookup that fails is idle at once"), on a node:
+    /// the open core's health follows the lookup, and its end is a change that clients hear.
+    #[tokio::test]
+    async fn a_failed_lookup_leaves_the_open_core_with_nothing_running() {
+        use crate::node::Node;
+        let storage = tempfile::tempdir().expect("storage");
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("socket");
+        let (node, entry) = node_with_an_open_core(storage.path(), &blackhole).await;
+        let network = node.net();
+        assert!(node.entry_health(&entry).open);
+        assert_eq!(
+            node.entry_health(&entry).discovering,
+            Some(false),
+            "an open core with no lookup is not being looked up"
+        );
+
+        // Every refresh fails once the swarm is gone. The time limit is 15 s away.
+        network.swarm.destroy().await.expect("destroy");
+        let mut changes = node.onchange();
+        quiet(&mut changes).await;
+        network.lookup_content(BLOB);
+        assert_eq!(node.entry_health(&entry).discovering, Some(true));
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the end of the lookup is reported")
+            .expect("the node is open");
+        assert_eq!(node.entry_health(&entry).discovering, Some(false));
+        node.close().await.ok();
+    }
+
+    /// App `test/swarm-state-idle.test.js` ("a lookup that gets no answer is discovering for a
+    /// limited time, and its end is reported"), on a node.
+    #[tokio::test]
+    async fn a_hung_lookup_of_an_open_core_stops_running_after_the_limit() {
+        use crate::node::Node;
+        let storage = tempfile::tempdir().expect("storage");
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("socket");
+        let (node, entry) = node_with_an_open_core(storage.path(), &blackhole).await;
+        let network = node.net();
+        let mut changes = node.onchange();
+        quiet(&mut changes).await;
+
+        // The second round never reaches the swarm, so it never ends, and the end of the first
+        // round does not count any more. Only the limit can end this search.
+        let first = lock(&network.rounds).start(BLOB, TOPIC, []);
+        lock(&network.rounds).start(BLOB, TOPIC, []);
+        network
+            .topic_commands
+            .send(TopicCommand::Round {
+                key: BLOB,
+                topic: TOPIC,
+                round: first,
+                begins: true,
+            })
+            .ok();
+        assert_eq!(node.entry_health(&entry).discovering, Some(true));
+        tokio::time::pause();
+        tokio::time::sleep(LOOKUP_LIMIT - Duration::from_secs(1)).await;
+        assert_eq!(
+            node.entry_health(&entry).discovering,
+            Some(true),
+            "the limit has not passed"
+        );
+        changes.borrow_and_update();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(node.entry_health(&entry).discovering, Some(false));
+        assert!(
+            changes.has_changed().expect("the node is open"),
+            "a client that saw it run is told to read again"
+        );
+        tokio::time::resume();
+        node.close().await.expect("close");
+    }
+
+    /// App `test/swarm-state-idle.test.js` ("a lookup after a resume is discovering again, also
+    /// when the time limit passed while suspended"), on a node.
+    #[tokio::test]
+    async fn a_lookup_after_a_resume_runs_again_when_the_limit_passed_while_suspended() {
+        use crate::node::Node;
+        use crate::node::api::Swarm;
+        let storage = tempfile::tempdir().expect("storage");
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("socket");
+        let (node, entry) = node_with_an_open_core(storage.path(), &blackhole).await;
+        let network = node.net();
+        // A round that hangs: it never reaches the swarm, so it never ends.
+        let hung = lock(&network.rounds).start(BLOB, TOPIC, []);
+        assert_eq!(node.entry_health(&entry).discovering, Some(true));
+
+        node.swarm().suspend().await.expect("suspend");
+        assert!(
+            !network.is_looking_up(&BLOB),
+            "a suspended swarm looks nothing up"
+        );
+        lock(&network.rounds).expire(&BLOB, hung);
+        node.swarm().resume().await.expect("resume");
+        assert!(!network.is_looking_up(&BLOB), "no new round started yet");
+
+        network.lookup_content(BLOB);
+        assert!(network.is_looking_up(&BLOB), "the new round runs");
+        node.close().await.expect("close");
     }
 
     /// A node announces only what it published: the title being watched is looked up, so the DHT
