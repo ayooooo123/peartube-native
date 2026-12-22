@@ -147,7 +147,18 @@ If a match is correct code, put a comment on the line before it: `// ast-grep-ig
 
 ### Engine safety and complexity rules
 
-- `no-prod-unwrap` (`src/**/*.rs`): avoid `.unwrap()` and `panic!()` in production engine code; return `Err` to match JS error recovery.
-- `no-std-sleep-in-async` (`src/**/*.rs`): use `tokio::time::sleep(...).await` inside `async fn` instead of blocking `std::thread::sleep`.
-- `unsafe-outside-ffi` (`src/**/*.rs`): keep `unsafe` blocks and `unsafe fn` confined to the `ffi/` crate.
-- `clippy.toml` & `[workspace.lints.clippy]`: set complexity thresholds (`cognitive-complexity-threshold = 20`, `too-many-lines-threshold = 120`, `too-many-arguments-threshold = 7`) and deny `todo`, `dbg_macro`, and `await_holding_lock`.
+#### no-prod-unwrap
+
+In `src/**/*.rs`: avoid `.unwrap()` and `panic!()` in production engine code; return `Err` to match JS error recovery.
+
+#### no-std-sleep-in-async
+
+In `src/**/*.rs`: use `tokio::time::sleep(...).await` inside `async fn` instead of blocking `std::thread::sleep`.
+
+#### unsafe-outside-ffi
+
+In `src/**/*.rs`: keep `unsafe` blocks and `unsafe fn` confined to the `ffi/` crate.
+
+#### Clippy limits
+
+`clippy.toml` and `[workspace.lints.clippy]` set complexity thresholds (`cognitive-complexity-threshold = 20`, `too-many-lines-threshold = 120`, `too-many-arguments-threshold = 7`) and deny `todo`, `dbg_macro`, and `await_holding_lock`.

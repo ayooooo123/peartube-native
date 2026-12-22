@@ -51,7 +51,7 @@ With `stream: true`, each source sends an event as it finishes. The last event g
 and errors without sending the rows again. A source that times out does not hide other results.
 The relay serves result pictures at `/v1/providers/<source>/thumb/<id>`; the browser does
 not contact the picture host. The `youtube` plugin uses `ubit` to search and to download
-audio. The Soulseek and YouTube providers wait for a running import before placing any files. Cancelling a
+audio. All four providers wait for a running import before placing any files. Cancelling a
 waiting save leaves the folder unchanged. The owner can see the outcome in `/v1/jobs`.
 
 ## Open, restart and stop
