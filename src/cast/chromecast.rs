@@ -3101,6 +3101,55 @@ mod tests {
         format!("http://127.0.0.1:{port}/v1/blob?key=abc")
     }
 
+    /// The whole answer of the LAN bridge to one GET: its head and its body.
+    async fn bridge_get(url: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url = url::Url::parse(url).expect("bridge URL");
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", url.port().expect("port")))
+            .await
+            .expect("the bridge listens");
+        let request = format!(
+            "GET {} HTTP/1.1\r\nhost: tv\r\nconnection: close\r\n\r\n",
+            url.path()
+        );
+        socket.write_all(request.as_bytes()).await.expect("ask");
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).await.expect("answer");
+        String::from_utf8(answer).expect("text")
+    }
+
+    /// A cast from an app gives the TV a random URL that names no title. It answers any client
+    /// that has it while the cast runs, and `stop` and the next cast end it.
+    #[tokio::test]
+    async fn a_cast_url_is_random_and_ends_with_the_cast() {
+        let mgr = ChromecastManager::new();
+        let file = serve_library_file(b"private-title-bytes").await;
+        let first = mgr
+            .bridge
+            .expose_loopback(&file, "127.0.0.1")
+            .await
+            .expect("expose");
+        let token = first.rsplit('/').next().expect("token");
+        assert_eq!(token.len(), 32, "16 random bytes");
+        assert!(!first.contains("key="));
+        assert!(bridge_get(&first).await.ends_with("private-title-bytes"));
+        let guess = first.replace(token, &"0".repeat(32));
+        assert!(bridge_get(&guess).await.starts_with("HTTP/1.1 404"));
+
+        let second = mgr
+            .bridge
+            .expose_loopback(&file, "127.0.0.1")
+            .await
+            .expect("expose");
+        assert_ne!(first, second);
+        assert!(bridge_get(&first).await.starts_with("HTTP/1.1 404"));
+        assert!(bridge_get(&second).await.ends_with("private-title-bytes"));
+
+        mgr.stop(&json!({})).await.expect("stop");
+        assert!(bridge_get(&second).await.starts_with("HTTP/1.1 404"));
+        mgr.close().await;
+    }
+
     #[tokio::test]
     async fn a_library_matroska_file_is_refused_before_the_tv_is_called() {
         let mgr = ChromecastManager::new();
