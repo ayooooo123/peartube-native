@@ -220,6 +220,10 @@ impl TestHost {
         *lock(&self.0.epoch_key) = Some(key);
     }
 
+    fn clear_epoch_key(&self) {
+        *lock(&self.0.epoch_key) = None;
+    }
+
     fn compactions(&self) -> Vec<Compact> {
         lock(&self.0.compactions).clone()
     }
@@ -602,6 +606,59 @@ async fn encrypted_ingest_matches_the_app() {
         "decrypted blocks"
     );
     h.blobs.stop_server().await;
+}
+
+/// A vault lock drops the unwrapped key of a private title and aborts every open reader of its
+/// core. The abort is recorded by the stream view the server uses, so removing the abort loop
+/// fails this test even when the key is cleared.
+#[tokio::test]
+async fn a_vault_lock_aborts_private_readers_and_forgets_the_key() {
+    let fixtures = fixtures();
+    let primary = primary_from(&fixtures);
+    let writer = unhex32(fixtures["localKey"].as_str().expect("localKey"));
+    let epoch_key = unhex32(fixtures["epochKey"].as_str().expect("epochKey"));
+    let video_key = unhex32(fixtures["videoKey"].as_str().expect("videoKey"));
+    let encrypted = &fixtures["encrypted"];
+    let size = encrypted["size"].as_u64().expect("size") as usize;
+
+    let h = harness(primary, writer, 1_000_000).await;
+    h.host.set_epoch_key(epoch_key);
+    let mut meta = put_meta("clip:privatelock", "Private", "video:fixture-lock");
+    meta.private_entry = Some(true);
+    meta.epoch = Some(1);
+    meta.extra.insert("storeKey".into(), json!(hex(&video_key)));
+    let announce = h
+        .blobs
+        .put(meta, BufferSource::new(data(size)))
+        .await
+        .expect("put");
+    let core = unhex32(&announce.blobs);
+    assert_eq!(h.blobs.resolve_video_key(&announce), Some(video_key));
+
+    let streams = Arc::new(TestStreams::default());
+    let installed: Arc<dyn BlobStreams> = streams.clone();
+    h.blobs.install_streams(installed);
+    h.host.clear_epoch_key();
+    h.blobs.on_vault_lock();
+
+    assert_eq!(
+        lock(&streams.aborted).as_slice(),
+        &[core],
+        "the lock aborts open readers of the private core"
+    );
+    assert_eq!(
+        h.blobs.resolve_video_key(&announce),
+        None,
+        "the unwrapped key is gone"
+    );
+    assert_eq!(h.blobs.resolve_blob_encryption_key(&core), None);
+
+    h.host.set_epoch_key(epoch_key);
+    assert_eq!(
+        h.blobs.resolve_video_key(&announce),
+        Some(video_key),
+        "an unlock derives the key again"
+    );
 }
 
 /// `put` writes a track's own name and artist into its announce as the app does: clamped, with
