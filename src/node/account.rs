@@ -599,17 +599,10 @@ impl AccountSync {
         true
     }
 
-    fn serve_auth_on_conn(&self, conn: &ConnectionHandle) {
-        if conn.destroyed() {
-            return;
-        }
-        let conn_id = conn.id();
-        {
-            let st = lock(&self.state);
-            if st.store.is_none() || st.served.contains_key(&conn_id) {
-                return;
-            }
-        }
+    /// The answering side. A channel this device opens needs it too: when both sides start auth at
+    /// the same time, protomux joins the two opens into one channel, and each side asks the other
+    /// on it.
+    fn answering(&self, conn: &ConnectionHandle) -> ControlHandlers {
         // The session the served handshake began in.
         let began: Arc<Mutex<Option<Arc<Autobee>>>> = Arc::default();
         let weak = self.weak.clone();
@@ -714,17 +707,27 @@ impl AccountSync {
                 }
             })
         };
-        let handle = serve_channel(
-            conn.mux(),
-            &ACCOUNT_AUTH_SPEC,
-            ControlHandlers {
-                handled: 0b11,
-                on_request: Some(on_request),
-                on_event: None,
-                on_open: None,
-                on_close: Some(on_close),
-            },
-        );
+        ControlHandlers {
+            handled: 0b11,
+            on_request: Some(on_request),
+            on_event: None,
+            on_open: None,
+            on_close: Some(on_close),
+        }
+    }
+
+    fn serve_auth_on_conn(&self, conn: &ConnectionHandle) {
+        if conn.destroyed() {
+            return;
+        }
+        let conn_id = conn.id();
+        {
+            let st = lock(&self.state);
+            if st.store.is_none() || st.served.contains_key(&conn_id) {
+                return;
+            }
+        }
+        let handle = serve_channel(conn.mux(), &ACCOUNT_AUTH_SPEC, self.answering(conn));
         {
             let mut st = lock(&self.state);
             if st.store.is_none() {
@@ -766,11 +769,20 @@ impl AccountSync {
     }
 
     async fn initiate_auth_on_conn(&self, conn: ConnectionHandle, force: bool) {
+        // A peer of an earlier version answers nothing on a channel that it opened, and does not
+        // try again. Its serving side answers the next one.
+        if self.auth_unanswered(&conn, force).await {
+            self.auth_unanswered(&conn, true).await;
+        }
+    }
+
+    /// One handshake; whether the peer's end of the channel answers no request.
+    async fn auth_unanswered(&self, conn: &ConnectionHandle, force: bool) -> bool {
         if conn.destroyed() {
-            return;
+            return false;
         }
         let Some(mut auth_key) = self.auth_key_for_session() else {
-            return;
+            return false;
         };
         let session = {
             let st = lock(&self.state);
@@ -778,30 +790,29 @@ impl AccountSync {
                 .clone()
                 .filter(|_| st.store.is_some() && !st.auth_peers.contains(&conn.id()))
         };
-        let (Some(session), Some(remote_pub)) = (
-            session,
-            crate::traffic::Connection::remote_public_key(&conn),
-        ) else {
+        let (Some(session), Some(remote_pub)) =
+            (session, crate::traffic::Connection::remote_public_key(conn))
+        else {
             auth_key.zeroize();
-            return;
+            return false;
         };
-        let _reauth = ReauthOnEnd(self, &conn, session.clone());
+        let _reauth = ReauthOnEnd(self, conn, session.clone());
         let local_pub = self.host.network().peer_key();
         if !force && local_pub <= remote_pub {
             auth_key.zeroize();
-            return;
+            return false;
         }
 
         let Ok(ctrl) = open_channel(
             conn.mux(),
             &ACCOUNT_AUTH_SPEC,
-            ControlHandlers::default(),
+            self.answering(conn),
             AUTH_TIMEOUT,
         )
         .await
         else {
             auth_key.zeroize();
-            return;
+            return false;
         };
 
         let nonce_a: [u8; 32] = rand::random();
@@ -810,10 +821,10 @@ impl AccountSync {
             .await
         {
             Ok(Body::AccountAuthChallenge(challenge)) => challenge,
-            _ => {
+            res => {
                 auth_key.zeroize();
                 ctrl.close();
-                return;
+                return res.is_err_and(|err| err.code.as_deref() == Some("UNKNOWN_OP"));
             }
         };
 
@@ -828,7 +839,7 @@ impl AccountSync {
         if !ct_eq_32(&expected_resp, &res.mac) {
             auth_key.zeroize();
             ctrl.close();
-            return;
+            return false;
         }
 
         let mac_a = compute_account_auth_mac(
@@ -856,9 +867,10 @@ impl AccountSync {
             Ok(Body::AccountAuthAck(AccountAuthAck { ok: true }))
         );
         if ok {
-            self.attach_replicated_conn(&conn, &session);
+            self.attach_replicated_conn(conn, &session);
         }
         ctrl.close();
+        false
     }
 
     fn on_peer_connection(&self, conn: ConnectionHandle) {
@@ -2120,6 +2132,115 @@ mod tests {
         })
         .await
         .is_ok()
+    }
+
+    /// Two devices of one account on one connection, each serving the auth channel on it.
+    struct Linked {
+        accounts: [Arc<AccountSync>; 2],
+        networks: [Arc<Network>; 2],
+        conns: [ConnectionHandle; 2],
+        _dirs: [tempfile::TempDir; 2],
+        _blackholes: [tokio::net::UdpSocket; 2],
+    }
+
+    impl Linked {
+        async fn open() -> Self {
+            let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+            let (hole_a, net_a, acc_a) = blind_account(dirs[0].path()).await;
+            let (hole_b, net_b, acc_b) = blind_account(dirs[1].path()).await;
+            let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+            let initiator = protomux::StreamInfo {
+                is_initiator: true,
+                ..protomux::StreamInfo::default()
+            };
+            let conn_a =
+                net_a.attach_test_conn(net_b.peer_key(), protomux::Mux::new(ar, aw, initiator));
+            let conn_b = net_b.attach_test_conn(
+                net_a.peer_key(),
+                protomux::Mux::new(br, bw, protomux::StreamInfo::default()),
+            );
+            acc_a.serve_auth_on_conn(&conn_a);
+            acc_b.serve_auth_on_conn(&conn_b);
+            Self {
+                accounts: [acc_a, acc_b],
+                networks: [net_a, net_b],
+                conns: [conn_a, conn_b],
+                _dirs: dirs,
+                _blackholes: [hole_a, hole_b],
+            }
+        }
+
+        /// Waits up to 2 s for both sides to join the connection; whether each did.
+        async fn joined(&self) -> [bool; 2] {
+            let now = || {
+                [0, 1].map(|i| {
+                    lock(&self.accounts[i].state)
+                        .auth_peers
+                        .contains(&self.conns[i].id())
+                })
+            };
+            let started = tokio::time::Instant::now();
+            while now() != [true, true] && started.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            now()
+        }
+
+        async fn close(self) {
+            for (account, network) in self.accounts.iter().zip(&self.networks) {
+                account.close().await;
+                network.close().await;
+            }
+        }
+    }
+
+    /// An unlock starts auth on each live connection, and the peer can start it at the same moment.
+    /// protomux joins two opens of one protocol into one channel, where each side is the asking
+    /// half.
+    #[tokio::test]
+    async fn two_devices_that_start_auth_at_the_same_time_both_join_the_connection() {
+        let linked = Linked::open().await;
+        let [a, b] = &linked.accounts;
+        let [conn_a, conn_b] = &linked.conns;
+        tokio::join!(
+            a.initiate_auth_on_conn(conn_a.clone(), true),
+            b.initiate_auth_on_conn(conn_b.clone(), true),
+        );
+        assert_eq!(linked.joined().await, [true, true]);
+        linked.close().await;
+    }
+
+    /// A device of an earlier version answers no request on a channel that it opened, and does not
+    /// try again.
+    #[tokio::test]
+    async fn auth_that_meets_the_one_of_an_earlier_version_still_joins_the_connection() {
+        let linked = Linked::open().await;
+        let [conn_a, conn_b] = &linked.conns;
+        let earlier = async {
+            let ctrl = open_channel(
+                conn_b.mux(),
+                &ACCOUNT_AUTH_SPEC,
+                ControlHandlers::default(),
+                AUTH_TIMEOUT,
+            )
+            .await
+            .expect("the earlier version's channel");
+            let hello = AccountAuthHello { nonce: [1; 32] };
+            let reply = ctrl.call(0, hello.into(), AUTH_TIMEOUT).await;
+            ctrl.close();
+            reply
+        };
+        let ((), reply) = tokio::join!(
+            linked.accounts[0].initiate_auth_on_conn(conn_a.clone(), true),
+            earlier,
+        );
+        assert_eq!(linked.joined().await, [true, true]);
+        // This device answers the hello, or closes the channel first to try again.
+        assert!(
+            !reply.is_err_and(|err| err.code.as_deref() == Some("UNKNOWN_OP")),
+            "this device answers on the channel it opened"
+        );
+        linked.close().await;
     }
 
     /// A handshake that a restart of the account outran fails; once its channel closes, this
