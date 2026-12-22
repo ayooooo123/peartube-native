@@ -177,7 +177,7 @@ No interop test compares `remote-tokens` with the app: `tests/js/lan-interop.mjs
 checks actual PTR/SRV/TXT/A resolution between independent adapters, including topic parsing
 and the self-address wrapper. It requires working multicast even on loopback.
 
-On this Mac's `en0` (`10.0.10.210`), a standalone `mdns-sd 0.21.7` daemon joined the IPv4
+On this Mac's `en0`, a standalone `mdns-sd 0.21.7` daemon joined the IPv4
 group and advertised successfully but cached no received records. A separate minimal
 `socket2`/`std::net::UdpSocket` probe, with no PearTube or mDNS parser, also received no
 multicast, including its own sends. On port 48240 it received a Node sender's loopback

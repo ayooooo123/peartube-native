@@ -25,7 +25,7 @@ dependency; C hosts ignore it.
 
 Release assets are not built this way. `ffi/build.sh` builds the shared library
 alone under the `engine` profile in the root `Cargo.toml`: fat LTO, one codegen
-unit, and `opt-level = "s"` for everything except the crates that run once per
+unit, and `opt-level = "z"` for everything except the crates that run once per
 byte. Cargo runs no LTO for a target that also emits an `rlib`, so `cargo build`
 cannot produce that library; `cargo rustc --crate-type cdylib` can.
 
@@ -108,7 +108,10 @@ The app pins a release in its `native.lock` (release tag, commit, `jsRef`,
 uint32_t pt_abi_version(void);
 pt_status pt_init(const uint8_t *config, size_t config_len,
                   pt_line_cb on_line, void *user_data, void **out_handle);
+pt_status pt_init_bytes(const uint8_t *config, size_t config_len,
+                        pt_bytes_cb on_bytes, void *user_data, void **out_handle);
 pt_status pt_send_line(void *handle, const uint8_t *line, size_t len);
+pt_status pt_send_bytes(void *handle, const uint8_t *bytes, size_t len);
 void      pt_suspend(void *handle, uint64_t linger_ms);
 void      pt_resume(void *handle);
 void      pt_shutdown(void *handle);
@@ -116,7 +119,8 @@ void      pt_shutdown(void *handle);
 
 `config` is a UTF-8 JSON document, parsed at the boundary and handed to the
 backend as a value; `{}` is the default. Lines are UTF-8 JSON, one per call, with an optional trailing newline that
-`pt_send_line` strips. `pt_abi_version()` must equal `PT_ABI_VERSION` before
+`pt_send_line` strips. `pt_init_bytes` and `pt_send_bytes` carry raw bytes instead (HRPC frames or
+newline-delimited JSON, detected from the first 4 bytes), with no UTF-8 check. `pt_abi_version()` must equal `PT_ABI_VERSION` before
 anything else is called.
 
 | status | meaning |
@@ -168,7 +172,7 @@ object PearTubeNative {
 }
 ```
 
-`0L` from `ptInit` means failure; check `ptAbiVersion() == 1` once at startup.
+`0L` from `ptInit` means failure; check `ptAbiVersion()` against `PT_ABI_VERSION` (now 2) once at startup.
 The JNI glue lives next to the Android app and must:
 
 1. Export exactly `Java_app_peartube_PearTubeNative_ptAbiVersion(JNIEnv*, jobject)`,
