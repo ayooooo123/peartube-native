@@ -13,6 +13,7 @@ use std::time::Duration;
 use autobee::Autobee;
 use bytes::Bytes;
 use corestore::{Corestore, GetOptions as StoreGetOptions};
+use futures_util::future::BoxFuture;
 use hyperbee::RangeOptions;
 use hypercore::core::Session;
 use protomux_wakeup::WakeupSwarm;
@@ -35,6 +36,7 @@ use crate::control_protocol::Body;
 use crate::mnemonic::Identity as VaultIdentity;
 use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64};
 use crate::traffic::Connection as _;
+use crate::vault::SealedPending;
 use crate::wire::peartube::{
     AccountAuthAck, AccountAuthChallenge, AccountAuthConfirm, AccountAuthHello,
 };
@@ -42,6 +44,8 @@ use crate::wire::peartube::{
 const APPLIED_TIMEOUT: Duration = Duration::from_secs(1);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_POLL: Duration = Duration::from_millis(250);
+/// `appendOp`: the longest wait for an appended op to reach this device's log.
+const WRITE_LIMIT: Duration = Duration::from_secs(15);
 const ACCOUNT_LAN_TOPIC_ID: &str = "account:sync";
 
 static ACCOUNT_AUTH_SPEC: Spec = Spec {
@@ -281,6 +285,18 @@ pub trait AccountHost: Send + Sync + 'static {
     fn founded_key(&self) -> String;
     fn network(&self) -> Arc<Network>;
     fn update(&self);
+    /// `readSealedPending()`: the queued records that the open identity unseals.
+    fn sealed_pending(&self) -> BoxFuture<'static, Vec<SealedPending>>;
+    /// `clearSealedPending(lines)`.
+    fn clear_sealed_pending(&self, lines: Vec<String>) -> BoxFuture<'static, ()>;
+}
+
+/// `scheduleFlush`: one flush of the sealed queue at a time; a request during it runs it again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    Idle,
+    Running,
+    Again,
 }
 
 #[derive(Default)]
@@ -328,6 +344,7 @@ pub struct AccountSync {
     writer_sync: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     last_sync_at: AtomicU64,
+    flush: Mutex<Flush>,
     /// Monotonic account session generation and provisional flag: suppresses account change
     /// notifications and rejects stale/provisional provider-config sync until pairing commits or
     /// rolls back.
@@ -408,6 +425,7 @@ impl AccountSync {
             writer_sync: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
             last_sync_at: AtomicU64::new(0),
+            flush: Mutex::new(Flush::Idle),
             epoch: Mutex::new(AccountEpoch {
                 generation: 1,
                 provisional_owner: None,
@@ -507,6 +525,7 @@ impl AccountSync {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
             }
         }
+        self.schedule_flush();
         self.host.update();
     }
 
@@ -1301,10 +1320,10 @@ impl AccountSync {
         lock(&self.state).last_join
     }
 
-    /// Called when the vault unlocks: reopens Account Sync and drains any pending sealed deltas.
-    pub async fn on_vault_unlock(&self, pending: &[Value]) {
+    /// Called when the vault unlocks: reopens Account Sync and starts a flush of the sealed queue.
+    pub async fn on_vault_unlock(&self) {
         let _ = self.open().await;
-        self.flush_pending(pending).await;
+        self.schedule_flush();
     }
 
     /// Final teardown on node close.
@@ -1347,6 +1366,16 @@ impl AccountSync {
             let Some(bee) = st.bee.clone() else {
                 return Err("Account sync requires an unlocked vault".to_owned());
             };
+            // An op of a device that is not a writer reaches the log only once a peer serves the
+            // account.
+            if !bee.writable()
+                && st.auth_peers.is_empty()
+                && self.host.network().connections().is_empty()
+            {
+                return Err(
+                    "Account sync requires a connected peer to index first write".to_owned(),
+                );
+            }
             (bee, st.account_key.clone())
         };
         let Some(mut id_vault) = self.host.vault() else {
@@ -1411,21 +1440,30 @@ impl AccountSync {
 
         self.check_generation(expected_gen)?;
         let before = bee.local.length();
-        bee.append(vec![raw], !writable)
+        bee.append(vec![raw.clone()], !writable)
             .await
             .map_err(|e| e.to_string())?;
-        if writable {
-            bee.updated().await.map_err(|e| e.to_string())?;
-        } else {
-            let _ = tokio::time::timeout(Duration::from_secs(5), bee.updated()).await;
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while bee.local.length() <= before {
-            if self.host.closing() || lock(&self.state).bee.is_none() {
+        // An op waits in memory until the account's system admits this writer. An earlier op that
+        // still waits can reach the log first, so the length alone does not show that this one did.
+        let deadline = tokio::time::Instant::now() + WRITE_LIMIT;
+        while bee.local.length() <= before
+            || bee
+                .writers
+                .lock()
+                .await
+                .pending_nodes()
+                .iter()
+                .any(|node| node.value.as_ref() == Some(&raw))
+        {
+            let open = lock(&self.state)
+                .bee
+                .as_ref()
+                .is_some_and(|open| Arc::ptr_eq(open, &bee));
+            if self.host.closing() || !open {
                 return Err("Account sync closed before write was durable".to_owned());
             }
-            if !writable && tokio::time::Instant::now() >= deadline {
-                break;
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Timed out waiting for account write to index".to_owned());
             }
             tokio::time::sleep(WRITE_POLL).await;
             let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
@@ -1779,68 +1817,116 @@ impl AccountSync {
         }
     }
 
-    /// Flushes drained `sealed-pending.ndjson` records into the Account Sync Autobee. A close or a
-    /// replaced identity stops it, so the next record does not go to another account.
-    pub async fn flush_pending(&self, pending: &[Value]) {
-        let owner_key = |host: &dyn AccountHost| {
-            host.vault().map(|mut vault| {
+    /// `canFlush`: a sealed record can be written now.
+    fn can_flush(&self) -> bool {
+        let reachable = {
+            let st = lock(&self.state);
+            st.bee
+                .as_ref()
+                .is_some_and(|bee| bee.writable() || !st.auth_peers.is_empty())
+        };
+        reachable && !self.host.closing() && !self.host.is_vault_locked()
+    }
+
+    /// `scheduleFlush`: writes the sealed queue in the background when the account can take it.
+    fn schedule_flush(&self) {
+        if !self.can_flush() {
+            return;
+        }
+        let Some(acc) = self.weak.upgrade() else {
+            return;
+        };
+        {
+            let mut flush = lock(&self.flush);
+            if *flush != Flush::Idle {
+                *flush = Flush::Again;
+                return;
+            }
+            *flush = Flush::Running;
+        }
+        tokio::spawn(async move {
+            loop {
+                acc.flush_pending().await;
+                let again = acc.can_flush();
+                let mut flush = lock(&acc.flush);
+                if *flush != Flush::Again || !again {
+                    *flush = Flush::Idle;
+                    break;
+                }
+                *flush = Flush::Running;
+            }
+        });
+    }
+
+    /// `flushPending`: writes the sealed records and removes each line once its write is durable; a
+    /// record whose write fails stays queued. A close or a replaced identity stops it, so the next
+    /// record does not go to another account.
+    async fn flush_pending(&self) {
+        let owner_key = || {
+            self.host.vault().map(|mut vault| {
                 let key = std::mem::take(&mut vault.account_key);
                 vault.zeroize();
                 key
             })
         };
-        let owner = owner_key(self.host.as_ref());
-        for item in pending {
-            if self.host.closing() || owner.is_none() || owner_key(self.host.as_ref()) != owner {
+        let owner = owner_key();
+        let pending = self.host.sealed_pending().await;
+        let mut written = Vec::new();
+        for SealedPending { line, item } in pending {
+            if !self.can_flush() || owner.is_none() || owner_key() != owner {
                 break;
             }
-            let Some(rec) = item.get("record").filter(|r| r.is_object()) else {
-                continue;
-            };
-            let kind = rec.get("type").and_then(Value::as_str).unwrap_or_default();
-            match kind {
-                "put" => {
-                    if let Some(key) = rec.get("key").and_then(Value::as_str) {
-                        let val = rec.get("value").cloned().unwrap_or(Value::Null);
-                        let _ = self.put(key, val).await;
-                    }
-                }
-                "del" => {
-                    if let Some(key) = rec.get("key").and_then(Value::as_str) {
-                        let _ = self.del(key).await;
-                    }
-                }
-                "watchProgress" | "history" => {
-                    let entry_key = rec
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .or_else(|| rec.get("id").and_then(Value::as_str));
-                    if let Some(entry_key) = entry_key {
-                        let id = rec.get("id").and_then(Value::as_str).unwrap_or(entry_key);
-                        let position_ms = json_u64(rec.get("positionMs"))
-                            .or_else(|| json_u64(rec.get("posMs")))
-                            .unwrap_or(0);
-                        let duration_ms = json_u64(rec.get("durationMs")).unwrap_or(0);
-                        let updated_at = json_u64(rec.get("updatedAt"))
-                            .or_else(|| json_u64(item.get("ts")))
-                            .unwrap_or_else(now_ms);
-                        let _ = self
-                            .put(
-                                &format!("watch:{entry_key}"),
-                                json!({
-                                    "key": entry_key,
-                                    "id": id,
-                                    "positionMs": position_ms,
-                                    "durationMs": duration_ms,
-                                    "updatedAt": updated_at,
-                                }),
-                            )
-                            .await;
-                    }
-                }
-                _ => {}
+            if self.write_sealed(&item).await.is_ok() {
+                written.push(line);
             }
         }
+        if !written.is_empty() {
+            self.host.clear_sealed_pending(written).await;
+            self.host.update();
+        }
+    }
+
+    /// Writes one sealed record. A record of no known type is done.
+    async fn write_sealed(&self, item: &Value) -> Result<(), String> {
+        let Some(rec) = item.get("record").filter(|r| r.is_object()) else {
+            return Ok(());
+        };
+        let text = |name: &str| rec.get(name).and_then(Value::as_str);
+        match (text("type").unwrap_or_default(), text("key")) {
+            ("put", Some(key)) => {
+                let val = rec.get("value").cloned().unwrap_or(Value::Null);
+                self.put(key, val).await?;
+            }
+            ("del", Some(key)) => {
+                self.del(key).await?;
+            }
+            ("watchProgress" | "history", key) => {
+                let Some(entry_key) = text("entryKey").or(key).or_else(|| text("id")) else {
+                    return Ok(());
+                };
+                let id = text("id").unwrap_or(entry_key);
+                let position_ms = json_u64(rec.get("positionMs"))
+                    .or_else(|| json_u64(rec.get("posMs")))
+                    .unwrap_or(0);
+                let duration_ms = json_u64(rec.get("durationMs")).unwrap_or(0);
+                let updated_at = json_u64(rec.get("updatedAt"))
+                    .or_else(|| json_u64(item.get("ts")))
+                    .unwrap_or_else(now_ms);
+                self.put(
+                    &format!("watch:{entry_key}"),
+                    json!({
+                        "key": entry_key,
+                        "id": id,
+                        "positionMs": position_ms,
+                        "durationMs": duration_ms,
+                        "updatedAt": updated_at,
+                    }),
+                )
+                .await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -1918,6 +2004,12 @@ mod tests {
             self.0.clone()
         }
         fn update(&self) {}
+        fn sealed_pending(&self) -> BoxFuture<'static, Vec<SealedPending>> {
+            Box::pin(async { Vec::new() })
+        }
+        fn clear_sealed_pending(&self, _lines: Vec<String>) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
     }
 
     /// An auth that began before a pairing rollback reopened the account never joins the session

@@ -2426,6 +2426,40 @@ impl AccountHost for AccountHostImpl {
             shared.changed();
         }
     }
+
+    fn sealed_pending(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Vec<crate::vault::SealedPending>> {
+        let shared = self.0.upgrade();
+        Box::pin(async move {
+            let Some(shared) = shared else {
+                return Vec::new();
+            };
+            let guard = shared.identity.lock().await;
+            guard
+                .as_ref()
+                .map_or_else(Vec::new, |identity| identity.sealed_pending())
+        })
+    }
+
+    fn clear_sealed_pending(
+        &self,
+        lines: Vec<String>,
+    ) -> futures_util::future::BoxFuture<'static, ()> {
+        let shared = self.0.upgrade();
+        Box::pin(async move {
+            let Some(shared) = shared else {
+                return;
+            };
+            let guard = shared.identity.lock().await;
+            if let Some(Err(err)) = guard
+                .as_ref()
+                .map(|identity| identity.clear_sealed_pending(&lines))
+            {
+                eprintln!("the written sealed records stay queued: {err}");
+            }
+        })
+    }
 }
 
 /// What `DevicePairing` reads from and calls on the node.
@@ -3855,7 +3889,7 @@ impl Node for CoreNode {
             .await;
         }
         if let Some(account) = self.inner.account.get() {
-            account.on_vault_unlock(&res.pending).await;
+            account.on_vault_unlock().await;
         }
         self.inner
             .vault_unlocks
