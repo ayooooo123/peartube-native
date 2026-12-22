@@ -2087,12 +2087,10 @@ mod tests {
                         .contains(&self.conns[i].id())
                 })
             };
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                while now() != [true, true] {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await;
+            let started = tokio::time::Instant::now();
+            while now() != [true, true] && started.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             now()
         }
 
@@ -2136,14 +2134,20 @@ mod tests {
             .await
             .expect("the earlier version's channel");
             let hello = AccountAuthHello { nonce: [1; 32] };
-            let _ = ctrl.call(0, hello.into(), AUTH_TIMEOUT).await;
+            let reply = ctrl.call(0, hello.into(), AUTH_TIMEOUT).await;
             ctrl.close();
+            reply
         };
-        tokio::join!(
+        let ((), reply) = tokio::join!(
             linked.accounts[0].initiate_auth_on_conn(conn_a.clone(), true),
             earlier,
         );
         assert_eq!(linked.joined().await, [true, true]);
+        // This device answers the hello, or closes the channel first to try again.
+        assert!(
+            !reply.is_err_and(|err| err.code.as_deref() == Some("UNKNOWN_OP")),
+            "this device answers on the channel it opened"
+        );
         linked.close().await;
     }
 
