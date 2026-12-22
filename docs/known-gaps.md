@@ -4,7 +4,7 @@ Where the Rust backend differs from the JavaScript app. [PARITY.md](../PARITY.md
 
 - Soulseek downloads crossing volumes publish by hard link, or on volumes without links (exFAT) by renaming the synced temp copy onto a free name. If the temp folder and the album folder are on different volumes, the download stays pending rather than exposing a partial track in the library.
 - Test publishers can set `fixture: true` with a test `bootstrap` array in the node or FFI configuration.
-  An empty array uses loopback. Fixture writers mark media synthetic, but normal Rust catalogs still list it.
+  An empty array uses loopback only. Fixture writers mark media synthetic, and normal catalogs hide it, as in the app.
   Do not use a production store or public bootstrap for tests.
 - The newer-storage and unreadable-identity protections from app #930 are not ported at this pin.
 - JS plugins from `<storage>/plugins` (`PEARTUBE_PLUGINS_DIR`, `*.mjs`) are a permanent difference: this crate cannot load JavaScript. Its built-in plugins register through `MirrorHost::register`; `p2p-replicate` (`replicate`) and `hiverelay-seed` are built on `CoreNode` and registered by the relay.

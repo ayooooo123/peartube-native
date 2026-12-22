@@ -1555,6 +1555,105 @@ mod tests {
         }
     }
 
+    /// Hands each `create` options object to the test, then fails the start.
+    struct RecordingFactory(tokio_mpsc::UnboundedSender<Value>);
+
+    impl crate::node::api::NodeFactory for RecordingFactory {
+        type Node = MissingNode;
+        type Error = BackendError;
+        async fn create(&self, options: Value) -> Result<Arc<Self::Node>, Self::Error> {
+            let _ = self.0.send(options);
+            Err(BackendError("recorded".into()))
+        }
+    }
+
+    fn recording(
+        options: tokio_mpsc::UnboundedSender<Value>,
+    ) -> Adapters<RecordingFactory, SystemClock, Unconfigured, Unconfigured, Unconfigured> {
+        Adapters {
+            factory: Arc::new(RecordingFactory(options)),
+            clock: Arc::new(SystemClock),
+            lan: Arc::new(Unconfigured),
+            api: None,
+            cast: None,
+        }
+    }
+
+    /// The node options a `start` sends to the factory of a backend made with `config`, over
+    /// the line transport (`spawn_with`) and the FFI bytes transport (`spawn_with_bytes`).
+    async fn started_options(config: Value) -> [Value; 2] {
+        let (options_tx, mut options_rx) = tokio_mpsc::unbounded_channel();
+        let lines = Backend::spawn_with(config.clone(), recording(options_tx), |_| {})
+            .expect("spawn line backend");
+        lines
+            .send(r#"{"id":1,"method":"start","params":{}}"#)
+            .expect("send start");
+        let from_lines = tokio::time::timeout(UNSTUCK, options_rx.recv())
+            .await
+            .expect("line start reached the factory")
+            .expect("options");
+        lines.shutdown();
+
+        let (options_tx, mut options_rx) = tokio_mpsc::unbounded_channel();
+        let (_bonjour_tx, bonjour_rx) = tokio_mpsc::unbounded_channel();
+        let (from_backend_tx, from_backend_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+        let backend = Arc::new(
+            Backend::spawn_with_bytes(
+                config,
+                recording(options_tx),
+                Arc::new(MediaSessionManager::new()),
+                Arc::new(PeerCommands::new()),
+                bonjour_rx,
+                move |chunk| {
+                    let _ = from_backend_tx.send(Bytes::from(chunk));
+                },
+            )
+            .expect("spawn bytes backend"),
+        );
+        let (to_backend_tx, mut to_backend_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+        let sender = Arc::clone(&backend);
+        let forward = tokio::spawn(async move {
+            while let Some(bytes) = to_backend_rx.recv().await {
+                let _ = sender.send_bytes(bytes.to_vec());
+            }
+        });
+        let client = HrpcClient::new(Rpc::from_channels(
+            to_backend_tx,
+            from_backend_rx,
+            Arc::new(CommandRouter::new()),
+            Options::default(),
+        ));
+        let start = tokio::spawn(async move {
+            let _ = client
+                .control_call(&ControlReq {
+                    method: "start".into(),
+                    params_json: "{}".into(),
+                })
+                .await;
+        });
+        let from_bytes = tokio::time::timeout(UNSTUCK, options_rx.recv())
+            .await
+            .expect("bytes start reached the factory")
+            .expect("options");
+        start.abort();
+        forward.abort();
+        backend.shutdown();
+        [from_lines, from_bytes]
+    }
+
+    /// app #964: a host that configures a fixture publisher (`fixture: true` and a test
+    /// `bootstrap`) gets a fixture node from `start` on both transports, never a normal one.
+    #[tokio::test]
+    async fn a_fixture_config_reaches_the_node_on_both_transports() {
+        for options in started_options(json!({ "fixture": true, "bootstrap": [] })).await {
+            assert_eq!(options["fixture"], true, "{options}");
+            assert_eq!(options["bootstrap"], json!([]), "{options}");
+        }
+        for options in started_options(json!({})).await {
+            assert_eq!(options.get("fixture"), None, "{options}");
+        }
+    }
+
     #[test]
     fn engine_runtime_lifts_a_256_descriptor_limit() {
         let original = getrlimit(Resource::Nofile);
