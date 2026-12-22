@@ -1,6 +1,6 @@
 # Discover late-range probe: port notes for app PR #992
 
-App PR #992 (`e5983fe7c`, on app main `7fcb9b082`) is ported ahead of `JS_REF`, which does not move here. `JS_REF` stays at `f323f9857`; the PR manager's train moves it once. `git diff f323f9857 e5983fe7c -- src bin worklet/worker.js` changes only `src/discover-formats.js`, `src/discover-platforms.js` and `src/virtual-webm.js`.
+App PR #992 (`e5983fe7c`, on app main `7fcb9b082`) is ported. `JS_REF` was `f323f9857` when the port was written; train 2 moved it to `3ceaeaf67`, which contains #992. `git diff f323f9857 e5983fe7c -- src bin worklet/worker.js` changes only `src/discover-formats.js`, `src/discover-platforms.js` and `src/virtual-webm.js`.
 
 googlevideo refuses (HTTP 403) every range past about one minute of media in a player reply minted for a flagged visitor. The app now checks each playback mint and mints again with fresh visitors, and a virtual WebM track stops refreshing its URLs for every retry of a range that the fresh URL also refuses.
 
