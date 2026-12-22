@@ -13,7 +13,7 @@
 //! - PiP-resilient upstream reads: exponential backoff retries, immediate mid-slice exact
 //!   byte-offset resume on dropped connections, and single-flight URL refresh on `401/403/404/410`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -1714,9 +1714,28 @@ struct UpstreamState {
     refresh_gen: AtomicU64,
     retry_delays_ms: Vec<u64>,
     pool: Arc<GuardedHttpPool>,
+    /// Upstream positions per track (`[audio, video]`) whose refusal already refreshed the
+    /// URLs. A position refreshes once until the track serves bytes there, so a player that
+    /// retries a range the fresh URL also refuses gets the refusal at once, not a new mint.
+    refused: Mutex<[HashSet<u64>; 2]>,
 }
 
 impl UpstreamState {
+    /// True when a refresh-status answer at `pos` should refresh the URLs: the first refusal
+    /// of that position on this track since bytes were last served there.
+    fn claim_refresh(&self, is_video: bool, pos: u64) -> bool {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused[usize::from(is_video)].insert(pos)
+    }
+
+    /// Forgets the refusals at upstream positions in `[from, to)`: the track served bytes there.
+    fn served(&self, is_video: bool, from: u64, to: u64) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        let set = &mut refused[usize::from(is_video)];
+        if !set.is_empty() {
+            set.retain(|pos| !(from..to).contains(pos));
+        }
+    }
     fn current_url(&self, is_video: bool) -> String {
         let guard = self.urls.lock().unwrap_or_else(|e| e.into_inner());
         if is_video {
@@ -1791,7 +1810,11 @@ impl UpstreamState {
                 }
             };
 
-            if is_refresh_status(up.status) && self.on_refresh.is_some() && !refreshed {
+            if is_refresh_status(up.status)
+                && self.on_refresh.is_some()
+                && !refreshed
+                && self.claim_refresh(is_video, cursor)
+            {
                 drop(up);
                 refreshed = true;
                 self.refresh_single_flight().await?;
@@ -2030,6 +2053,7 @@ impl VirtualWebmSession {
             refresh_gen: AtomicU64::new(0),
             retry_delays_ms,
             pool: GuardedHttpPool::new(opts.allow_private),
+            refused: Mutex::new([HashSet::new(), HashSet::new()]),
         };
 
         let (v_hdr, a_hdr) = tokio::try_join!(
@@ -2173,6 +2197,9 @@ impl VirtualWebmSession {
                         .fetch_range_bytes(true, upstream_start, end)
                         .await
                         .map(Bytes::from);
+                    if res.is_ok() {
+                        self.upstream.served(true, upstream_start, end + 1);
+                    }
                     {
                         let mut cache = self.video_cache.lock().unwrap_or_else(|e| e.into_inner());
                         cache.inflight.remove(&upstream_start);
@@ -2306,6 +2333,7 @@ impl VirtualWebmSession {
                     if is_refresh_status(up.status)
                         && self.upstream.on_refresh.is_some()
                         && !refreshed
+                        && self.upstream.claim_refresh(true, up_cursor)
                     {
                         drop(up);
                         refreshed = true;
@@ -2374,6 +2402,11 @@ impl VirtualWebmSession {
                                 full_buf.extend_from_slice(&chunk);
                                 cursor += chunk_len;
                                 written += chunk_len;
+                                self.upstream.served(
+                                    true,
+                                    upstream_start + chunk_start,
+                                    upstream_start + cursor,
+                                );
 
                                 if chunk_start <= local_end && chunk_end >= local_start {
                                     let s = local_start.saturating_sub(chunk_start) as usize;
@@ -2591,10 +2624,14 @@ impl VirtualWebmSession {
                         armed: true,
                     };
                     let end = upstream_start.saturating_add(size).saturating_sub(1);
-                    let res = self
+                    let fetched = self
                         .upstream
                         .fetch_range_bytes(false, upstream_start, end)
-                        .await
+                        .await;
+                    if fetched.is_ok() {
+                        self.upstream.served(false, upstream_start, end + 1);
+                    }
+                    let res = fetched
                         .map(|raw| Bytes::from(patch_audio_cluster_track_number(&raw, 0x82)));
                     {
                         let mut cache = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2664,7 +2701,11 @@ impl VirtualWebmSession {
                 }
             };
 
-            if is_refresh_status(up.status) && self.upstream.on_refresh.is_some() && !refreshed {
+            if is_refresh_status(up.status)
+                && self.upstream.on_refresh.is_some()
+                && !refreshed
+                && self.upstream.claim_refresh(true, cursor)
+            {
                 drop(up);
                 refreshed = true;
                 self.upstream
@@ -2754,6 +2795,7 @@ impl VirtualWebmSession {
                 drop(recycle);
             }
 
+            self.upstream.served(true, cursor, cursor + written);
             cursor += written;
             if cursor > slice_end || tx.is_closed() {
                 return Ok(());
@@ -3958,6 +4000,250 @@ mod tests {
             }
             srv.abort();
         }
+    }
+
+    /// Whether the upstream refuses (403) a range: `(track, start, path and query)`.
+    type Refuse = Arc<dyn Fn(&str, u64, &str) -> bool + Send + Sync>;
+
+    /// Both tracks, each with a cluster at 0 s and a late cluster at 90 s, behind an upstream
+    /// that answers `Range` requests with 206, except where `refuse` says 403.
+    struct RefusingUpstream {
+        base: String,
+        video: Vec<u8>,
+        video_index_end: u64,
+        audio: Vec<u8>,
+        audio_index_end: u64,
+        srv: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RefusingUpstream {
+        fn drop(&mut self) {
+            self.srv.abort();
+        }
+    }
+
+    async fn start_refusing_upstream(refuse: Refuse) -> RefusingUpstream {
+        let track = |uid: u64, byte: u8| {
+            make_synthetic_webm(
+                uid,
+                &[
+                    (0, make_cluster(0, byte, 64, false)),
+                    (90_000, make_cluster(90_000, byte + 1, 64, false)),
+                ],
+            )
+        };
+        let (video, video_index_end) = track(3001, 0x31);
+        let (audio, audio_index_end) = track(3002, 0xc1);
+        let files = Arc::new((video.clone(), audio.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let files = Arc::clone(&files);
+                let refuse = Arc::clone(&refuse);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let is_video = req.uri().path().starts_with("/video");
+                        let file = if is_video { &files.0 } else { &files.1 };
+                        let len = file.len() as u64;
+                        let (start, end) = req
+                            .headers()
+                            .get("range")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("bytes="))
+                            .and_then(|v| v.split_once('-'))
+                            .and_then(|(s, e)| {
+                                Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+                            })
+                            .unwrap_or((0, len - 1));
+                        let end = end.min(len - 1);
+                        let full = req.uri().path_and_query().map_or("", |p| p.as_str());
+                        let track = if is_video { "video" } else { "audio" };
+                        let answer = if refuse(track, start, full) {
+                            Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Full::new(Bytes::new()))
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header("content-type", "video/webm")
+                                .header("content-range", format!("bytes {start}-{end}/{len}"))
+                                .body(Full::new(Bytes::copy_from_slice(
+                                    &file[start as usize..=end as usize],
+                                )))
+                        };
+                        async move { Ok::<_, std::convert::Infallible>(answer.expect("resp")) }
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                    {
+                        eprintln!("refusing upstream connection: {err}");
+                    }
+                });
+            }
+        });
+        RefusingUpstream {
+            base,
+            video,
+            video_index_end,
+            audio,
+            audio_index_end,
+            srv,
+        }
+    }
+
+    async fn refusing_session(
+        up: &RefusingUpstream,
+        on_refresh: RefreshUrlsFn,
+    ) -> Arc<VirtualWebmSession> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            VirtualWebmSession::create_with_delays(
+                VirtualWebmOptions {
+                    video_url: format!("{}/video.webm", up.base),
+                    video_size: up.video.len() as u64,
+                    video_index_end: up.video_index_end,
+                    audio_url: format!("{}/audio.webm", up.base),
+                    audio_size: up.audio.len() as u64,
+                    audio_index_end: up.audio_index_end,
+                    chapters: Vec::new(),
+                    headers: Vec::new(),
+                    allow_private: true,
+                    on_refresh: Some(on_refresh),
+                },
+                vec![1, 1, 1],
+            ),
+        )
+        .await
+        .expect("create in time")
+        .expect("create session")
+    }
+
+    fn late_segment(session: &VirtualWebmSession, kind: SegmentKind) -> VirtualSegment {
+        session
+            .layout
+            .segments
+            .iter()
+            .find(|s| s.kind == kind && s.time == 90_000)
+            .cloned()
+            .expect("late segment")
+    }
+
+    /// Reads one segment of the virtual file as the player does; `None` when the read fails.
+    async fn read_segment(
+        session: &Arc<VirtualWebmSession>,
+        seg: &VirtualSegment,
+    ) -> Option<Bytes> {
+        let range = format!("bytes={}-{}", seg.virt_start, seg.virt_end);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(session).serve(&Method::GET, Some(&range)),
+        )
+        .await
+        .expect("serve in time");
+        if resp.status != 206 {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_secs(5), resp.body.into_http_body().collect())
+            .await
+            .expect("body in time")
+            .ok()
+            .map(http_body_util::Collected::to_bytes)
+    }
+
+    // Vectors from app test/virtual-webm-refresh-once.test.js.
+    #[tokio::test]
+    async fn a_range_the_fresh_url_also_refuses_refreshes_once_per_track_not_per_retry() {
+        let cut_video = Arc::new(AtomicU64::new(u64::MAX));
+        let cut_audio = Arc::new(AtomicU64::new(u64::MAX));
+        let (cv, ca) = (Arc::clone(&cut_video), Arc::clone(&cut_audio));
+        let up = start_refusing_upstream(Arc::new(move |track, start, _| {
+            let cut = if track == "video" { &cv } else { &ca };
+            start >= cut.load(Ordering::SeqCst)
+        }))
+        .await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let (calls, base) = (Arc::clone(&refreshes), up.base.clone());
+        let session = refusing_session(
+            &up,
+            Arc::new(move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let base = base.clone();
+                Box::pin(async move {
+                    Ok(RefreshedUrls {
+                        video_url: Some(format!("{base}/video.webm?fresh={n}")),
+                        audio_url: Some(format!("{base}/audio.webm?fresh={n}")),
+                    })
+                })
+            }),
+        )
+        .await;
+        let late_video = late_segment(&session, SegmentKind::Video);
+        let late_audio = late_segment(&session, SegmentKind::Audio);
+        cut_video.store(late_video.upstream_start, Ordering::SeqCst);
+        cut_audio.store(late_audio.upstream_start, Ordering::SeqCst);
+        // The player retries each refused range for its whole retry budget.
+        for _ in 0..5 {
+            assert!(read_segment(&session, &late_video).await.is_none());
+        }
+        for _ in 0..5 {
+            assert!(read_segment(&session, &late_audio).await.is_none());
+        }
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_position_served_after_a_refusal_refreshes_again_when_its_url_expires_there_later() {
+        let min_gen = Arc::new(AtomicU64::new(0));
+        let floor = Arc::clone(&min_gen);
+        let up = start_refusing_upstream(Arc::new(move |track, _, full| {
+            let generation = Url::parse(&format!("http://up{full}"))
+                .ok()
+                .and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "gen")
+                        .and_then(|(_, v)| v.parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            track == "video" && generation < floor.load(Ordering::SeqCst)
+        }))
+        .await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let (calls, base) = (Arc::clone(&refreshes), up.base.clone());
+        let session = refusing_session(
+            &up,
+            Arc::new(move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let base = base.clone();
+                Box::pin(async move {
+                    Ok(RefreshedUrls {
+                        video_url: Some(format!("{base}/video.webm?gen={n}")),
+                        audio_url: None,
+                    })
+                })
+            }),
+        )
+        .await;
+        let seg = late_segment(&session, SegmentKind::Video);
+        let start = seg.upstream_start as usize;
+        let want = &up.video[start..start + seg.size as usize];
+        for generation in [1, 2] {
+            min_gen.store(generation, Ordering::SeqCst);
+            // The cluster leaves the cache, as eviction does, so the read goes upstream again.
+            session
+                .video_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .clear();
+            let got = read_segment(&session, &seg).await;
+            assert_eq!(got.as_deref(), Some(want));
+        }
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
