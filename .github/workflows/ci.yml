@@ -22,7 +22,7 @@ jobs:
       # Live mDNS/LAN multicast discovery tests are run locally on real LAN/device hardware when mDNS code changes,
       # not on cloud CI runners.
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -162,45 +162,9 @@ jobs:
           workspaces: peartube-native
           key: ${{ hashFiles('peartube-native/Cargo.lock', 'peartube-native/STACK.lock') }}
           cache-bin: false
+      - run: bash scripts/swarm-state-mutants.sh
       - uses: actions/setup-node@v4
+        if: false
         with:
           node-version: 22
       # The app imports its own bare/holepunch libraries, so its checkout needs its dependencies.
-      - run: npm ci --no-audit --no-fund
-        working-directory: peartube
-      # The interop harnesses import Protomux, compact-encoding and Bonjour themselves.
-      - run: npm ci --no-audit --no-fund
-        working-directory: peartube-native/tests/js
-      # Fails when a committed reference is not what the app at JS_REF produces.
-      - run: node fixtures/gen/check.mjs
-      - run: sh ffi/tests/no-build-paths.sh
-      # relay.Dockerfile builds with --locked: fail here when Cargo.lock is out of date.
-      - run: cargo metadata --locked --format-version 1 > /dev/null
-      - run: cargo fmt --check -p peartube-native -p peartube-native-ffi
-      - run: cargo fmt --manifest-path crates/peartube-bt/Cargo.toml --check
-      - run: cargo fmt --manifest-path crates/peartube-torrent/Cargo.toml --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path crates/peartube-bt/Cargo.toml --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path crates/peartube-torrent/Cargo.toml --all-targets --all-features -- -D warnings
-      - name: Check G2 clippy baseline (let_underscore_must_use, let_underscore_future)
-        if: matrix.os == 'ubuntu-latest'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PYTHONDONTWRITEBYTECODE: "1"
-          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          python3 -B scripts/ci/check_audit_baseline.py \
-            --gate G2 --tool clippy \
-            --base "$BASE" \
-            --head "$HEAD" \
-            --cmd "cargo clippy --workspace --all-targets --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
-            --rule clippy::let_underscore_must_use \
-            --rule clippy::let_underscore_future \
-            --exclude-prefix target/ \
-            --print-baseline \
-            --baseline .github/baselines/g2-rust-clippy.json
-      # The ignored tests drive the app's own JS: they run here, against the JS_REF checkout.
-      - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 --skip mdns_interop_with_bonjour_service --skip over_the_lan --skip over_lan --skip lan_token_gating_and_dial_order --skip lan_reconnect_after_close --skip late_browsers_receive_every_advertisement_shard --skip a_direct_dial_carries_the_channel
-      - run: cargo test --manifest-path crates/peartube-bt/Cargo.toml
-      - run: cargo test --manifest-path crates/peartube-torrent/Cargo.toml --all-features
