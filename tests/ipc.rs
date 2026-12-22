@@ -65,6 +65,7 @@ mod fake {
     use futures_util::future::BoxFuture;
     use peartube_native::node::api::*;
     use peartube_native::node::{Node, PutSource};
+    use peartube_native::search::SearchMode;
     use tokio::sync::watch;
 
     #[derive(Debug)]
@@ -298,6 +299,20 @@ mod fake {
         ) -> Result<Vec<Entry>, FakeError> {
             self.gate.access();
             Ok(serde_json::from_value(self.fixture("entries")).expect("entries"))
+        }
+        async fn search_global_with_mode(
+            &self,
+            _query: &str,
+            _id: Option<&Value>,
+            _limit: usize,
+            mode: SearchMode,
+        ) -> Result<Vec<Value>, String> {
+            self.gate.log(match mode {
+                SearchMode::Foreground => "search.foreground",
+                SearchMode::Prewarm => "search.prewarm",
+                SearchMode::Cached => "search.cached",
+            });
+            Ok(vec![json!({ "title": "Harbour Light" })])
         }
         async fn put(&self, _meta: PutMeta, _source: FakePutSource) -> Result<Announce, FakeError> {
             Err(FakeError("unused".into()))
@@ -994,6 +1009,33 @@ fn stop_during_lan_setup_prevents_play_dispatch() {
         "Play reached the controller after Stop"
     );
     assert_eq!(play["error"], "A newer cast or stop replaced this one");
+}
+
+/// The worker's `searchGlobal` reads only the rows in hand for `cached: true`; without it, or
+/// with a value that is not `true`, it is the user's search, which asks relays.
+#[test]
+fn search_global_asks_no_relay_when_cached() {
+    let gate = Arc::new(Gate::default());
+    let (backend, lines) = gated_backend(&gate);
+    let cases = [
+        (
+            json!({ "query": "harbour", "cached": true }),
+            "search.cached",
+        ),
+        (json!({ "query": "harbour" }), "search.foreground"),
+        (
+            json!({ "query": "harbour", "cached": 1 }),
+            "search.foreground",
+        ),
+    ];
+    for (id, (params, mode)) in (2..).zip(cases) {
+        let line = json!({ "id": id, "method": "searchGlobal", "params": params });
+        backend.send(&line.to_string()).expect("send");
+        let answer = reply(&lines, id, LONG).expect("searchGlobal answers");
+        assert_eq!(answer["result"][0]["title"], "Harbour Light", "{line}");
+        assert_eq!(gate.events().last(), Some(&mode), "{line}");
+    }
+    backend.shutdown();
 }
 
 /// The response to `id`, skipping other lines, if it comes within `wait`.
