@@ -347,8 +347,9 @@ pub trait ExternalNode: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn serve_magnet_index(&self, _enabled: bool) {}
-    fn has_lan(&self) -> bool {
-        false
+    /// This node's own LAN endpoint, when LAN discovery runs.
+    fn lan_address(&self) -> Option<(String, u16)> {
+        None
     }
     /// `connectHomeRelay`: the open LAN connection to the Home relay, or `None`.
     fn connect_home_relay(
@@ -1021,7 +1022,7 @@ impl ExternalHost {
     pub async fn apply_torrent_config(&self) {
         let cfg = self.store.get();
         self.home_relay
-            .update(&cfg.home_relay, &self.node, self.allow_private_urls);
+            .update(&cfg.home_relay.url, &self.node, self.allow_private_urls);
         let node = (self.node)();
         let private_routing = node.as_ref().is_some_and(|n| n.private_routing());
         if let Some(n) = node {
@@ -2691,7 +2692,9 @@ mod tests {
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-    struct MockNodeState {
+    pub(super) struct MockNodeState {
+        /// This node's own LAN endpoint.
+        pub(super) lan: Option<(String, u16)>,
         local_entries: Mutex<Vec<Entry>>,
         global_hits: Mutex<Vec<Value>>,
         global_search_calls: AtomicUsize,
@@ -2707,6 +2710,7 @@ mod tests {
     impl Default for MockNodeState {
         fn default() -> Self {
             Self {
+                lan: None,
                 local_entries: Mutex::new(Vec::new()),
                 global_hits: Mutex::new(Vec::new()),
                 global_search_calls: AtomicUsize::new(0),
@@ -2721,6 +2725,10 @@ mod tests {
     }
 
     impl ExternalNode for MockNodeState {
+        fn lan_address(&self) -> Option<(String, u16)> {
+            self.lan.clone()
+        }
+
         fn search<'a>(
             &'a self,
             id: Option<&'a str>,
@@ -3161,6 +3169,20 @@ mod tests {
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].0.as_deref(), Some("Bearer relay-secret"));
             assert_eq!(calls[0].1["source"]["url"], "http://cdn.test/matrix.mkv");
+        }
+
+        // Without a target the switch decides, and a change of the switch alone keeps the URL.
+        for (enabled, target) in [(true, "relay"), (false, "local")] {
+            let view = host
+                .update_config(json!({ "homeRelay": { "enabled": enabled } }))
+                .await
+                .expect("switch");
+            assert_eq!(view["homeRelay"]["url"], format!("http://127.0.0.1:{port}"));
+            let saved = host
+                .save_to_peartube(json!({ "token": http_tok }))
+                .await
+                .expect("save");
+            assert_eq!(saved.target, target);
         }
 
         // NNTP stream token cannot be saved directly

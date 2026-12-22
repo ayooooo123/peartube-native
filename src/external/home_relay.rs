@@ -4,8 +4,13 @@
 //!
 //! The relay's `/v1/status` gives its LAN endpoint, read again before each dial because the port
 //! changes on a restart. It is dialed only when it is the host of the configured URL: a status
-//! cannot point this node at another address. Nothing here is awaited by a search, and with no Home
-//! relay URL set nothing runs.
+//! cannot point this node at another address.
+//!
+//! Only the Relay URL matters here. The `enabled` switch beside it says where saves go. Account Sync
+//! copies the URL to the user's other devices. Away from home its private address can be a
+//! stranger's machine: the request carries no token and follows no redirect, and what is not a
+//! relay's status ends the try. Nothing here is awaited by a search, and with no URL set nothing
+//! runs.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
@@ -13,21 +18,37 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, watch};
 
 use crate::node::meta_helpers::parse_hex32;
 use crate::node::network::HomeRelayEndpoint;
 
-use super::http_client::{HttpFetchOptions, http_json, parse_http_url};
-use super::store::HomeRelayConfig;
+use super::http_client::{FetchExtras, HttpFetchOptions, http_json_with, parse_http_url};
 use super::{ExternalError, NodeGetter, lock};
 
-const RETRY_MIN: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(60);
 const STATUS_TIMEOUT_MS: u64 = 5_000;
+const MAX_STATUS_BYTES: usize = 1024 * 1024;
 /// A connection that lasted this long starts the backoff again when it closes.
 const STABLE: Duration = Duration::from_secs(30);
+
+/// The waits between two tries.
+#[derive(Clone, Copy)]
+struct Pace {
+    min: Duration,
+    /// The longest wait on the network where the relay was last connected.
+    home_max: Duration,
+    /// And on any other.
+    away_max: Duration,
+    /// A waiting retry looks this often whether the device is on another network.
+    look: Duration,
+}
+
+const PACE: Pace = Pace {
+    min: Duration::from_secs(1),
+    home_max: Duration::from_secs(60),
+    away_max: Duration::from_secs(15 * 60),
+    look: Duration::from_secs(30),
+};
 
 /// An open connection to the Home relay.
 pub struct HomeRelayConnection {
@@ -35,6 +56,14 @@ pub struct HomeRelayConnection {
     pub key: [u8; 32],
     /// Ends when the connection closes.
     pub closed: BoxFuture<'static, ()>,
+    /// Closes the connection if the dial opened it: one that LAN discovery made stays.
+    pub close: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for HomeRelayConnection {
+    fn drop(&mut self) {
+        (self.close)();
+    }
 }
 
 #[derive(Default)]
@@ -46,67 +75,94 @@ pub(super) struct HomeRelayLink {
 
 #[derive(Default)]
 struct LinkState {
-    target: Option<HomeRelayConfig>,
-    task: Option<JoinHandle<()>>,
+    /// The URL in use, empty when there is none.
+    target: String,
+    /// Its task ends when this sender goes, and closes the connection that it holds.
+    alive: Option<watch::Sender<()>>,
 }
 
 impl HomeRelayLink {
-    /// `update()`: follows the setting, and dials at once unless a connection is open or a dial runs.
+    /// `update()`: follows the URL, and dials at once unless a connection is open or a dial runs.
     /// Called when the node starts and when the configuration changes.
-    pub(super) fn update(&self, config: &HomeRelayConfig, node: &NodeGetter, allow_private: bool) {
-        let next = (config.enabled && !config.url.is_empty()).then(|| config.clone());
+    pub(super) fn update(&self, url: &str, node: &NodeGetter, allow_private: bool) {
         let mut state = lock(&self.state);
-        if state.target == next {
+        if state.target == url {
             self.kick.notify_one();
             return;
         }
-        if let Some(task) = state.task.take() {
-            task.abort();
-        }
-        state.task = next.clone().map(|config| {
+        url.clone_into(&mut state.target);
+        state.alive = (!url.is_empty()).then(|| {
+            let (alive, link) = watch::channel(());
             tokio::spawn(keep_connected(
-                config,
+                url.to_owned(),
                 Arc::clone(node),
                 allow_private,
                 Arc::clone(&self.kick),
-            ))
+                link,
+                PACE,
+            ));
+            alive
         });
-        state.target = next;
     }
 
-    /// `close()`: stops dialing. An open connection stays: something may be playing from it.
+    /// `close()`: ends the retries and closes the connection that this link opened.
     pub(super) fn close(&self) {
-        let mut state = lock(&self.state);
-        state.target = None;
-        if let Some(task) = state.task.take() {
-            task.abort();
-        }
+        *lock(&self.state) = LinkState::default();
     }
 }
 
-impl Drop for HomeRelayLink {
-    fn drop(&mut self) {
-        self.close();
-    }
+/// This node's own LAN endpoint: another network gives another one. `None` without LAN discovery,
+/// which has no socket to dial from, and with private routing, which dials no address directly.
+fn own_endpoint(node: &NodeGetter) -> Option<(String, u16)> {
+    node()
+        .filter(|node| !node.private_routing())
+        .and_then(|node| node.lan_address())
 }
 
 async fn keep_connected(
-    config: HomeRelayConfig,
+    url: String,
     node: NodeGetter,
     allow_private: bool,
     kick: Arc<Notify>,
+    mut link: watch::Receiver<()>,
+    pace: Pace,
 ) {
-    let mut wait = RETRY_MIN;
+    let mut wait = pace.min;
     let mut last_key = None;
+    let mut home = None;
     let mut reported = String::new();
     loop {
-        let reason = match connect(&config, &node, allow_private, last_key).await {
-            Ok(Some(connection)) => {
+        let network = own_endpoint(&node);
+        let read = async {
+            match &network {
+                Some(_) => read_endpoint(&url, allow_private, last_key).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let read = tokio::select! {
+            read = read => read,
+            _ = link.changed() => return,
+        };
+        // Not cancelled by `link`: a dial that opened has to reach this task, which then closes it.
+        let tried = match (read, node().filter(|node| !node.private_routing())) {
+            (Ok(Some(endpoint)), Some(node)) => Ok(node.connect_home_relay(endpoint).await),
+            (Err(error), _) => Err(error),
+            _ => Ok(None),
+        };
+        if link.has_changed().is_err() {
+            return;
+        }
+        let reason = match tried {
+            Ok(Some(mut connection)) => {
                 last_key = Some(connection.key);
+                home.clone_from(&network);
                 let opened = Instant::now();
-                connection.closed.await;
+                tokio::select! {
+                    () = &mut connection.closed => {}
+                    _ = link.changed() => return,
+                }
                 if opened.elapsed() >= STABLE {
-                    wait = RETRY_MIN;
+                    wait = pace.min;
                 }
                 String::new()
             }
@@ -117,34 +173,49 @@ async fn keep_connected(
             crate::relay::log("home relay not connected", json!({ "error": reason }));
         }
         reported = reason;
-        tokio::select! {
-            () = tokio::time::sleep(wait) => wait = (wait * 2).min(RETRY_MAX),
-            () = kick.notified() => wait = RETRY_MIN,
+        let due = Instant::now() + wait;
+        let longest = if network.is_some() && network == home {
+            pace.home_max
+        } else {
+            pace.away_max
+        };
+        wait = (wait * 2).min(longest);
+        loop {
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let kicked = tokio::select! {
+                () = tokio::time::sleep(left.min(pace.look)) => false,
+                () = kick.notified() => true,
+                _ = link.changed() => return,
+            };
+            if kicked || own_endpoint(&node) != network {
+                wait = pace.min;
+                break;
+            }
         }
     }
 }
 
-async fn connect(
-    config: &HomeRelayConfig,
-    node: &NodeGetter,
+async fn read_endpoint(
+    url: &str,
     allow_private: bool,
     last_key: Option<[u8; 32]>,
-) -> Result<Option<HomeRelayConnection>, ExternalError> {
-    // Without LAN discovery there is no socket to dial from, and private routing dials no address
-    // directly.
-    let ready = || node().filter(|node| !node.private_routing() && node.has_lan());
-    if ready().is_none() {
-        return Ok(None);
-    }
-    let base = config.url.trim_end_matches('/');
-    let response = http_json(
+) -> Result<HomeRelayEndpoint, ExternalError> {
+    let base = url.trim_end_matches('/');
+    let response = http_json_with(
         &format!("{base}/v1/status"),
         HttpFetchOptions {
-            headers: auth_headers(&config.api_token),
             timeout_ms: STATUS_TIMEOUT_MS,
+            max_bytes: MAX_STATUS_BYTES,
             allow_private,
             allow_lan: true,
             ..Default::default()
+        },
+        &FetchExtras {
+            allow_hop: Some(Arc::new(|_| false)),
+            ..FetchExtras::default()
         },
     )
     .await?;
@@ -163,10 +234,7 @@ async fn connect(
             "Home relay names a LAN address other than its own",
         ));
     }
-    let Some(node) = ready() else {
-        return Ok(None);
-    };
-    Ok(node.connect_home_relay(endpoint).await)
+    Ok(endpoint)
 }
 
 /// The LAN endpoint, peer key and channels that a relay's status names.
@@ -212,4 +280,77 @@ pub(super) fn auth_headers(token: &str) -> Vec<(String, String)> {
         return Vec::new();
     }
     vec![("authorization".to_owned(), format!("Bearer {token}"))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::external::ExternalNode;
+    use crate::external::tests::MockNodeState;
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// App `test/home-relay-dial.test.js`, "a stranger at the URL gets no token and is asked less
+    /// and less often". Account Sync copies the URL to the user's other devices, and away from home
+    /// another machine can have its address.
+    #[tokio::test]
+    async fn a_stranger_at_the_url_is_asked_less_and_less_often() {
+        for reply in [
+            "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\n<html>",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n{\"status\":\"ok\"}",
+            "HTTP/1.1 302 Found\r\nlocation: /target\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            "",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("address"));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&asked);
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = vec![0u8; 4096];
+                    let read = socket.read(&mut request).await.expect("request");
+                    request.truncate(read);
+                    let text = String::from_utf8(request).expect("text").to_lowercase();
+                    assert!(text.starts_with("get /v1/status "), "{text}");
+                    assert!(!text.contains("authorization"), "{text}");
+                    seen.fetch_add(1, Ordering::AcqRel);
+                    socket.write_all(reply.as_bytes()).await.expect("reply");
+                }
+            });
+
+            let port = Arc::new(AtomicU16::new(4100));
+            let node: NodeGetter = {
+                let port = Arc::clone(&port);
+                Arc::new(move || {
+                    let mut node = MockNodeState::default();
+                    node.lan = Some(("192.0.2.20".to_owned(), port.load(Ordering::Acquire)));
+                    Some(Arc::new(node) as Arc<dyn ExternalNode>)
+                })
+            };
+            let pace = Pace {
+                min: Duration::from_millis(20),
+                home_max: Duration::from_millis(20),
+                away_max: Duration::from_secs(60),
+                look: Duration::from_millis(50),
+            };
+            let (alive, link) = watch::channel(());
+            let kick = Arc::new(Notify::new());
+            let task = tokio::spawn(keep_connected(url, node, true, kick, link, pace));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let before = asked.load(Ordering::Acquire);
+            assert!((2..=8).contains(&before), "{reply:?} asked {before} times");
+
+            // Back on another network, the relay is asked at once and not after the long wait.
+            port.store(4200, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(asked.load(Ordering::Acquire) > before, "{reply:?}");
+
+            drop(alive);
+            task.await.expect("the link's task ends");
+            assert!(!server.is_finished(), "a request was not as expected");
+            server.abort();
+        }
+    }
 }

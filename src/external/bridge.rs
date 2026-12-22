@@ -146,8 +146,9 @@ impl ExternalNode for CoreExternalNode {
         self.0.serve_magnet_index(enabled);
     }
 
-    fn has_lan(&self) -> bool {
-        self.0.net().has_lan()
+    fn lan_address(&self) -> Option<(String, u16)> {
+        let lan = self.0.net().lan_endpoint()?;
+        Some((lan.host, lan.port))
     }
 
     fn connect_home_relay(
@@ -158,9 +159,15 @@ impl ExternalNode for CoreExternalNode {
         Box::pin(async move {
             let connection = net.connect_home_relay(relay).await?;
             let mux = connection.mux().clone();
+            let ours = net.is_home_connection(&connection);
             Some(HomeRelayConnection {
                 key: connection.peer_key(),
                 closed: Box::pin(async move { mux.closed().await }),
+                close: Box::new(move || {
+                    if ours {
+                        connection.close();
+                    }
+                }),
             })
         })
     }

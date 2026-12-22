@@ -966,7 +966,10 @@ fn merge_update(
         }
         next.home_relay = HomeRelayConfig {
             enabled: js_bool(v.get("enabled")),
-            url: clean_url(v.get("url"), "homeRelay.url")?,
+            url: match v.get("url") {
+                Some(url) => clean_url(Some(url), "homeRelay.url")?,
+                None => cur.home_relay.url.clone(),
+            },
             api_token: truncate_utf16(&api_token, 512),
         };
     }

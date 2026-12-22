@@ -7,7 +7,9 @@
 //!   4. again after the relay restarts on another port;
 //!   5. a relay that is down, or that never answers, holds up neither the public search nor its result;
 //!   6. with no Home relay URL set, nothing is read and nothing is dialed;
-//!   7. a channel that the device follows syncs on this connection.
+//!   7. only the URL decides that: these tests leave the switch beside it off, which says where saves
+//!      go, and an empty URL closes the connection;
+//!   8. a channel that the device follows syncs on this connection.
 //!
 //! mDNS reaches nobody here, as between two subnets.
 
@@ -203,7 +205,7 @@ async fn open_device(dir: &Path, bootstrap: &Value, home_relay: Value) -> Device
 }
 
 fn relay_at(url: &str) -> Value {
-    json!({ "enabled": true, "url": url })
+    json!({ "enabled": false, "url": url })
 }
 
 impl Device {
@@ -391,10 +393,38 @@ async fn with_no_home_relay_url_nothing_is_read_or_dialed() {
     let dead = json!([DEAD_DHT]);
     let relay = open_node(&dir.path().join("relay"), &dead).await;
     let http = StatusServer::open(status_of(&relay, "", true).await).await;
-    let off = json!({ "enabled": false, "url": http.url });
-    let device = open_device(dir.path(), &dead, off).await;
+    let empty = json!({ "enabled": true, "url": "" });
+    let device = open_device(dir.path(), &dead, empty).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(http.count(), 0);
+    assert_eq!(device.lan_peers(), 0);
+    device.close().await;
+    relay.close().await.expect("close the relay");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_url_closes_the_connection_and_ends_the_retries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dead = json!([DEAD_DHT]);
+    let relay = open_node(&dir.path().join("relay"), &dead).await;
+    let http = StatusServer::open(status_of(&relay, "", true).await).await;
+    let device = open_device(dir.path(), &dead, relay_at(&http.url)).await;
+    device.linked("the Home relay connection").await;
+
+    device
+        .external
+        .update_config(json!({ "homeRelay": relay_at("") }))
+        .await
+        .expect("configuration");
+    until(
+        "the connection to close",
+        Duration::from_secs(5),
+        async || device.lan_peers() == 0 && relay.net().lan_connection_count() == 0,
+    )
+    .await;
+    let reads = http.count();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(http.count(), reads);
     assert_eq!(device.lan_peers(), 0);
     device.close().await;
     relay.close().await.expect("close the relay");

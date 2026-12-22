@@ -1372,6 +1372,8 @@ pub struct Network {
     peer_owners: Mutex<HashMap<[u8; 32], HashSet<String>>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
+    /// The connection that `connect_home_relay` opened last.
+    home_connection: Mutex<Weak<ConnectionState>>,
     allowed: Mutex<Option<HashSet<String>>>,
     lan: Mutex<Option<LanState>>,
     traffic: Mutex<[Bucket; 3]>,
@@ -1562,6 +1564,7 @@ impl Network {
             next_explicit_join: AtomicU64::new(0),
             peer_owners: Mutex::new(HashMap::new()),
             lan_topics: Mutex::new(HashMap::new()),
+            home_connection: Mutex::new(Weak::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
             traffic: Mutex::new([Bucket::default(); 3]),
@@ -2950,7 +2953,7 @@ impl Network {
                 topics.push(*SEARCH_TOPIC);
             }
             let direct_unscoped = connection.direct && topics.is_empty();
-            network.wire(
+            let handle = network.wire(
                 connection.mux,
                 connection.remote_public_key.unwrap_or_default(),
                 true,
@@ -2960,6 +2963,9 @@ impl Network {
                 Some(connection.bytes),
                 topics,
             );
+            if connection.home {
+                *lock(&network.home_connection) = Arc::downgrade(&handle.0);
+            }
             if direct_unscoped && !network.closing.load(Ordering::Acquire) {
                 network.replication.grant_non_strict_scopes(&mux_for_direct);
             }
@@ -3052,6 +3058,14 @@ impl Network {
             }
         }
         None
+    }
+
+    /// Whether `connect_home_relay` opened this connection: LAN discovery may have made it before.
+    pub fn is_home_connection(&self, connection: &ConnectionHandle) -> bool {
+        std::ptr::eq(
+            lock(&self.home_connection).as_ptr(),
+            Arc::as_ptr(&connection.0),
+        )
     }
 
     async fn dial_home(
