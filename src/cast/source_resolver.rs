@@ -9,6 +9,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::device_profile::DeviceProfile;
+use crate::resolution::MediaInfo;
 
 /// Canonical error text returned when no format matches a device's capability envelope.
 pub const NOT_PLAYABLE_ERROR: &str = "not playable on this device";
@@ -253,7 +254,7 @@ pub fn normalize_acodec(raw: Option<&str>) -> Option<String> {
     if low.contains("vorbis") {
         return Some("vorbis".to_owned());
     }
-    if low.contains("ec-3") || low.contains("eac3") {
+    if low.contains("ec-3") || low.contains("eac3") || low.contains("e-ac-3") {
         return Some("eac3".to_owned());
     }
     if low.contains("ac-3") || low.contains("ac3") {
@@ -652,6 +653,40 @@ pub fn candidate_from_direct_url(
         filesize: 0,
         is_hls,
         mime_type,
+    }
+}
+
+/// `normalizeFromMediaProbe` for a library file: its container, first tracks and height as
+/// [`media_info`](crate::resolution::media_info) read them from the file. A file that the probe
+/// could not read keeps an unknown container, so no profile takes it.
+pub(crate) fn candidate_from_media_info(url: &str, info: Option<&MediaInfo>) -> FormatCandidate {
+    let codec = |name: Option<String>| Some(name.unwrap_or_else(|| "unknown".to_owned()));
+    let video = info.and_then(|info| info.video.first());
+    let audio = info.and_then(|info| info.audio.first());
+    let vcodec = video.and_then(|track| codec(normalize_vcodec(track.codec.as_deref())));
+    let acodec = audio.and_then(|track| codec(normalize_acodec(track.codec.as_deref())));
+    let container = match info.map(|info| info.container.as_str()) {
+        None => "unknown".to_owned(),
+        // `normalize_container` takes a .mov link for an MP4. The app refuses a QuickTime file.
+        Some("mov") => "mov".to_owned(),
+        Some(name) => normalize_container(Some(name), None, url, false),
+    };
+    FormatCandidate {
+        id: "library".to_owned(),
+        url: url.to_owned(),
+        mime_type: content_type_for(&container, false, vcodec.is_none()),
+        container,
+        vcodec,
+        acodec,
+        height: video
+            .and_then(|track| track.height)
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        width: 0,
+        fps: 0,
+        bitrate: 0,
+        filesize: 0,
+        is_hls: false,
     }
 }
 

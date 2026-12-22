@@ -35,6 +35,8 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::art::{self, CINEMETA_URL};
+use crate::cast::chromecast::ChromecastPlayError;
+use crate::cast::source_resolver::{FormatCandidate, candidate_from_media_info};
 use crate::mirror::sources::{OnSource, SearchReply, SourcePart};
 use crate::node::Node;
 use crate::node::api::{Announce, Entry, SearchOptions, Source, SourceSpec, Status};
@@ -655,8 +657,73 @@ impl<N: Node> Api<N> {
         self.chromecast()
     }
 
-    pub(crate) fn enrich_chromecast_play(&self, body: &mut Value) {
-        self.enrich_chromecast_play_body(body);
+    /// `chromecast.play(payload)`: a library `key` plays the file of its entry; any other request
+    /// names its own URL or formats.
+    pub(crate) async fn play_chromecast(
+        &self,
+        chromecast: &crate::cast::chromecast::ChromecastManager,
+        body: &mut Value,
+        origin: Option<&str>,
+    ) -> Result<Value, ChromecastPlayError> {
+        let has_formats = ["formats", "streamingData", "adaptiveFormats"]
+            .iter()
+            .any(|name| body.get(name).is_some());
+        let key = body
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty() && !has_formats)
+            .map(str::to_owned);
+        let Some(key) = key else {
+            self.enrich_chromecast_play_body(body);
+            return chromecast.play(body, origin).await;
+        };
+        chromecast.check_target(body)?;
+        let (file, title) = self.chromecast_library_file(&key, origin).await?;
+        chromecast.play_library(body, origin, file, title).await
+    }
+
+    /// The `payload.key` part of `resolveChromecastMedia`: the entry's file at an address that the
+    /// Chromecast reaches, with what the probe read from it. The Chromecast gets `/v1/blob` at the
+    /// address the caller reached this API by, when that is a plain LAN address. Otherwise it gets
+    /// the blob server's own link, which `play` relays on the LAN when it is a loopback one.
+    ///
+    /// As in the app, a private entry plays while this node can decrypt it: the route is the
+    /// owner's. A locked one gives the probe nothing to read, so the gate refuses it.
+    pub(crate) async fn chromecast_library_file(
+        &self,
+        key: &str,
+        origin: Option<&str>,
+    ) -> Result<(FormatCandidate, String), ChromecastPlayError> {
+        let node = self
+            .node()
+            .ok_or_else(|| ChromecastPlayError::other(503, "Node is not ready"))?;
+        let entry = node
+            .find_entry(key)
+            .await
+            .map_err(|error| ChromecastPlayError::other(500, error.to_string()))?
+            .and_then(|entry| serde_json::from_value::<Announce>(entry).ok())
+            .filter(|entry| !entry.blobs.is_empty())
+            .ok_or_else(|| ChromecastPlayError::other(404, "Library entry not found"))?;
+        let stream_url = node.stream_url(&entry).await;
+        let info = self.media_of(&stream_url).await;
+        let lan_origin = origin.filter(|origin| {
+            Url::parse(origin).is_ok_and(|url| {
+                url.scheme() == "http"
+                    && match url.host() {
+                        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
+                        _ => false,
+                    }
+            })
+        });
+        let query = Url::parse(&stream_url)
+            .ok()
+            .and_then(|url| url.query().map(str::to_owned));
+        let url = match (lan_origin, query) {
+            (Some(origin), Some(query)) => format!("{origin}/v1/blob?{query}"),
+            _ => stream_url,
+        };
+        Ok((candidate_from_media_info(&url, info.as_ref()), entry.title))
     }
 
     pub(crate) fn notify_update(&self) {
@@ -2342,10 +2409,9 @@ impl<N: Node> Api<N> {
             }
             if *method == Method::POST && path == "/v1/chromecast/play" {
                 let mut body = self.read_body(req.body).await?;
-                self.enrich_chromecast_play_body(&mut body);
                 let origin = Self::request_origin(req.headers, req.remote);
-                return chromecast
-                    .play(&body, origin.as_deref())
+                return self
+                    .play_chromecast(&chromecast, &mut body, origin.as_deref())
                     .await
                     .map(Some)
                     .map_err(|err| {

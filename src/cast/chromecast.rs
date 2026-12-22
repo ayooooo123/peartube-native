@@ -2208,11 +2208,41 @@ impl ChromecastManager {
         params: &Value,
         request_origin: Option<&str>,
     ) -> Result<Value, ChromecastPlayError> {
+        self.play_source(params, request_origin, None).await
+    }
+
+    /// Refuses a play request that names no Chromecast, before the caller reads a library file
+    /// for it.
+    pub(crate) fn check_target(&self, params: &Value) -> Result<(), ChromecastPlayError> {
+        self.resolve_target_device(params).map(|_| ())
+    }
+
+    /// [`play`](Self::play) with the file and title of a library entry in place of a URL.
+    pub(crate) async fn play_library(
+        &self,
+        params: &Value,
+        request_origin: Option<&str>,
+        file: FormatCandidate,
+        title: String,
+    ) -> Result<Value, ChromecastPlayError> {
+        self.play_source(params, request_origin, Some((file, title)))
+            .await
+    }
+
+    async fn play_source(
+        &self,
+        params: &Value,
+        request_origin: Option<&str>,
+        library: Option<(FormatCandidate, String)>,
+    ) -> Result<Value, ChromecastPlayError> {
         let device = self.resolve_target_device(params)?;
 
         let mut fallback_urls: HashMap<String, String> = HashMap::new();
         let mut token_title: Option<String> = None;
-        let mut candidates = if params.get("formats").is_some()
+        let mut candidates = if let Some((file, title)) = library {
+            token_title = Some(title).filter(|title| !title.trim().is_empty());
+            vec![file]
+        } else if params.get("formats").is_some()
             || params.get("streamingData").is_some()
             || params.get("adaptiveFormats").is_some()
         {

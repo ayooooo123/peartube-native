@@ -11,7 +11,11 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 
+use super::DeviceProfile;
 use super::chromecast::ChromecastManager;
+use super::source_resolver::{
+    candidate_from_media_info, normalize_acodec, normalize_vcodec, resolve_for_profile,
+};
 use crate::http::{Api, ApiServer, BlobAddr, Options};
 use crate::node::Node;
 use crate::node::api::PutMeta;
@@ -127,6 +131,63 @@ async fn a_library_key_plays_an_h264_mp4_and_refuses_what_the_chromecast_cannot_
     }
     assert_eq!(relay.chromecast.loads_sent(), 0);
     relay.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chromecast_gets_the_file_at_an_address_it_reaches() {
+    let relay = Relay::open().await;
+    let key = relay.publish("clip:mp4", H264_MP4).await;
+
+    let from_lan = Some("http://192.0.2.10:8174");
+    let (file, title) = relay
+        .api
+        .chromecast_library_file(&key, from_lan)
+        .await
+        .expect("file");
+    assert_eq!(title, "Tiny");
+    assert_eq!(file.mime_type, "video/mp4");
+    let query = file
+        .url
+        .strip_prefix("http://192.0.2.10:8174/v1/blob?")
+        .expect("the relay's blob route");
+    // The same path on this relay serves the published bytes.
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let url = format!("{}/v1/blob?{query}", relay.server.url());
+    let response = client.get(url.parse().expect("uri")).await.expect("blob");
+    let served = response.into_body().collect().await.expect("bytes");
+    assert_eq!(served.to_bytes(), H264_MP4);
+
+    // A name may not resolve on the TV, and TLS there has no public certificate.
+    for origin in [
+        None,
+        Some("http://127.0.0.1:8174"),
+        Some("http://relay.local:8174"),
+        Some("https://192.0.2.10:8175"),
+    ] {
+        let (file, _) = relay
+            .api
+            .chromecast_library_file(&key, origin)
+            .await
+            .expect("file");
+        assert!(file.url.starts_with("http://127.0.0.1:"), "{}", file.url);
+    }
+    relay.close().await;
+}
+
+#[test]
+fn a_file_that_the_probe_cannot_read_is_never_taken_for_an_mp4() {
+    // A locked entry reads like this: the blob server has no key for it.
+    let unread = candidate_from_media_info("http://192.0.2.10:8174/v1/blob?key=a", None);
+    let refused = resolve_for_profile(&[unread], &DeviceProfile::ultra_4k()).expect_err("refused");
+    assert_eq!(refused.formats[0].container, "unknown");
+
+    // The probe's own names for the codecs.
+    for (name, codec) in [("AC-3", "ac3"), ("E-AC-3", "eac3"), ("AAC", "aac")] {
+        assert_eq!(normalize_acodec(Some(name)).as_deref(), Some(codec));
+    }
+    for (name, codec) in [("H.264", "h264"), ("HEVC", "hevc"), ("AV1", "av1")] {
+        assert_eq!(normalize_vcodec(Some(name)).as_deref(), Some(codec));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
