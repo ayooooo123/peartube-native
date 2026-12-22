@@ -1594,7 +1594,32 @@ async fn probe_loopback_content_type(url: &str) -> Option<String> {
         .ok()?;
     let ct = up.header("content-type").map(str::to_owned);
     drop(up.body);
+    // The blob server names no container. Without this, a Matroska file passes for an MP4.
+    if ct.as_deref() == Some("application/octet-stream") && is_matroska(url).await {
+        return Some("video/x-matroska".to_owned());
+    }
     ct
+}
+
+async fn is_matroska(url: &str) -> bool {
+    let range = vec![("range".to_owned(), "bytes=0-127".to_owned())];
+    let timeout = Duration::from_secs(5);
+    let read = async {
+        let mut up = open_upstream_stream(url, Method::GET, range, timeout, true)
+            .await
+            .ok()?;
+        let mut head = Vec::new();
+        while head.len() < 128 {
+            let Some(Ok(frame)) = up.body.frame().await else {
+                break;
+            };
+            if let Some(data) = frame.data_ref() {
+                head.extend_from_slice(data);
+            }
+        }
+        crate::protocol::media_format(&head)
+    };
+    tokio::time::timeout(timeout, read).await == Ok(Some("mkv"))
 }
 
 // ---------------------------------------------------------------------------
