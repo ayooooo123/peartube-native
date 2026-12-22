@@ -44,6 +44,9 @@ pub const MAX_ANNOUNCED: usize = 48;
 pub const ANNOUNCE_ROTATE_MS: u64 = 20_000;
 /// Titles looked up at once: the one playing and the last few opened.
 pub const MAX_LOOKUPS: usize = 4;
+/// How long a lookup without an answer counts as running (`LOOKUP_MS`). A DHT query or a swarm
+/// flush can hang offline.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(15);
 /// Ephemeral watch-link source swarms capped in LRU order.
 pub const MAX_EPHEMERAL_SOURCES: usize = 4;
 /// Opt-in coarse 256-bucket content discovery topics.
@@ -401,6 +404,28 @@ struct LookupRound {
     settled: bool,
     seen: HashSet<[u8; 32]>,
     found: Vec<[u8; 32]>,
+    search: Search,
+}
+
+/// The rounds of one lookup from its first round without an answer to its next answer. Reads
+/// during playback start round after round, so the time limit runs from the first of them.
+#[derive(Clone, Copy)]
+struct Search {
+    /// The round that began it.
+    first: u64,
+    /// No round has answered since `first`.
+    unanswered: bool,
+    /// It counts as running: no answer yet, and the limit has not passed.
+    running: bool,
+    /// A caller saw it run, so its end is reported.
+    reported: bool,
+}
+
+impl Search {
+    /// Stops it and says whether its end must be reported.
+    fn stop(&mut self) -> bool {
+        std::mem::take(&mut self.running) && std::mem::take(&mut self.reported)
+    }
 }
 
 /// The latest round of each held lookup, by blob key. Each round clears the last verdict, and
@@ -421,6 +446,17 @@ impl LookupRounds {
         connected: impl IntoIterator<Item = [u8; 32]>,
     ) -> u64 {
         self.last += 1;
+        let search = self
+            .by_key
+            .get(&key)
+            .map(|held| held.search)
+            .filter(|search| search.unanswered)
+            .unwrap_or(Search {
+                first: self.last,
+                unanswered: true,
+                running: true,
+                reported: false,
+            });
         self.by_key.insert(
             key,
             LookupRound {
@@ -429,14 +465,50 @@ impl LookupRounds {
                 settled: false,
                 seen: connected.into_iter().collect(),
                 found: Vec::new(),
+                search,
             },
         );
         self.last
     }
 
-    /// The lookup is dropped: none of its rounds may settle.
-    fn end(&mut self, key: &[u8; 32]) {
-        self.by_key.remove(key);
+    /// Whether this round began a search, so its time limit starts now.
+    fn begins_search(&self, key: &[u8; 32], round: u64) -> bool {
+        self.by_key
+            .get(key)
+            .is_some_and(|held| held.search.first == round)
+    }
+
+    /// Whether a lookup runs now (`isLookingUp`). The caller is told when it ends.
+    fn looking_up(&mut self, key: &[u8; 32]) -> bool {
+        let Some(held) = self.by_key.get_mut(key).filter(|held| held.search.running) else {
+            return false;
+        };
+        held.search.reported = true;
+        true
+    }
+
+    /// The round ended, with or without a verdict. True when a caller saw the search run.
+    fn finish(&mut self, key: &[u8; 32], round: u64) -> bool {
+        let Some(held) = self.by_key.get_mut(key).filter(|held| held.round == round) else {
+            return false;
+        };
+        held.search.unanswered = false;
+        held.search.stop()
+    }
+
+    /// The time limit of the search that `first` began passed. True when a caller saw it run.
+    fn expire(&mut self, key: &[u8; 32], first: u64) -> bool {
+        self.by_key
+            .get_mut(key)
+            .filter(|held| held.search.first == first)
+            .is_some_and(|held| held.search.stop())
+    }
+
+    /// The lookup is dropped: none of its rounds may settle. True when a caller saw it run.
+    fn end(&mut self, key: &[u8; 32]) -> bool {
+        self.by_key
+            .remove(key)
+            .is_some_and(|mut held| held.search.stop())
     }
 
     fn topic(&self, key: &[u8; 32]) -> Option<[u8; 32]> {
@@ -477,6 +549,36 @@ impl LookupRounds {
             .get(key)
             .filter(|held| held.settled)
             .map(|held| (held.topic, held.found.clone()))
+    }
+}
+
+/// `lookupRound`'s query: refreshes the topic, waits for the connections it found and settles the
+/// round if it is still the latest one. Every other end leaves the round without a verdict.
+async fn run_round(
+    swarm: &SwarmHandle,
+    network: &Weak<Network>,
+    key: [u8; 32],
+    topic: [u8; 32],
+    round: u64,
+) {
+    if swarm.refresh(topic).await.is_err() {
+        return;
+    }
+    let live = || {
+        network.upgrade().filter(|network| {
+            !network.suspended.load(Ordering::Acquire) && network.round_is_latest(&key, round)
+        })
+    };
+    if live().is_none() {
+        return;
+    }
+    // As in the app, a failed flush leaves the round unsettled.
+    if let Err(err) = swarm.flush().await {
+        eprintln!("lookup round: the swarm flush failed: {err}");
+        return;
+    }
+    if let Some(network) = live() {
+        network.settle_round(&key, round);
     }
 }
 
@@ -592,11 +694,12 @@ enum TopicCommand {
         topic: [u8; 32],
     },
     /// One lookup round for a held lookup: refresh its topic, flush, then settle it if it is
-    /// still the latest round.
+    /// still the latest round. `begins` starts the search's time limit.
     Round {
         key: [u8; 32],
         topic: [u8; 32],
         round: u64,
+        begins: bool,
     },
     Leave {
         topic: [u8; 32],
@@ -1207,6 +1310,8 @@ pub struct Network {
     last_lookup_refresh: Mutex<HashMap<[u8; 32], u64>>,
     /// The latest round of each held lookup. A leaf lock: nothing else is taken while it is held.
     rounds: Mutex<LookupRounds>,
+    /// `onchange`: tells the app that a lookup it saw running has ended. Set once at open.
+    lookup_ended: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// The public swarm is suspended: a round that ends then proves nothing.
     suspended: AtomicBool,
     /// Files LAN peers look up, waiting to be announced. A leaf lock.
@@ -1409,6 +1514,7 @@ impl Network {
             last_overlay_refresh: Mutex::new(HashMap::new()),
             last_lookup_refresh: Mutex::new(HashMap::new()),
             rounds: Mutex::default(),
+            lookup_ended: std::sync::OnceLock::new(),
             suspended: AtomicBool::new(false),
             lan_demand: Mutex::default(),
             overlay_disc_keys: Mutex::new(HashMap::new()),
@@ -1482,32 +1588,32 @@ impl Network {
                             let _ = swarm.refresh(topic).await;
                         });
                     }
-                    TopicCommand::Round { key, topic, round } => {
+                    TopicCommand::Round {
+                        key,
+                        topic,
+                        round,
+                        begins,
+                    } => {
                         if worker_closing.load(Ordering::Acquire) {
                             continue;
+                        }
+                        if begins {
+                            let network = worker_network.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(LOOKUP_LIMIT).await;
+                                if let Some(network) = network.upgrade() {
+                                    let seen = lock(&network.rounds).expire(&key, round);
+                                    network.report_lookup_end(seen);
+                                }
+                            });
                         }
                         let swarm = worker_swarm.clone();
                         let network = worker_network.clone();
                         tokio::spawn(async move {
-                            if swarm.refresh(topic).await.is_err() {
-                                return;
-                            }
-                            let live = |network: &Weak<Network>| {
-                                network.upgrade().filter(|network| {
-                                    !network.suspended.load(Ordering::Acquire)
-                                        && network.round_is_latest(&key, round)
-                                })
-                            };
-                            if live(&network).is_none() {
-                                return;
-                            }
-                            // As in the app, a failed flush leaves the round unsettled.
-                            if let Err(err) = swarm.flush().await {
-                                eprintln!("lookup round: the swarm flush failed: {err}");
-                                return;
-                            }
-                            if let Some(network) = live(&network) {
-                                network.settle_round(&key, round);
+                            run_round(&swarm, &network, key, topic, round).await;
+                            if let Some(network) = network.upgrade() {
+                                let seen = lock(&network.rounds).finish(&key, round);
+                                network.report_lookup_end(seen);
                             }
                         });
                     }
@@ -1687,10 +1793,37 @@ impl Network {
     /// the content lock, so a round never starts for a lookup that has just been dropped.
     fn start_round(&self, key: [u8; 32], topic: [u8; 32]) {
         let connected = self.peers_on(&topic);
-        let round = lock(&self.rounds).start(key, topic, connected);
-        let _ = self
-            .topic_commands
-            .send(TopicCommand::Round { key, topic, round });
+        let (round, begins) = {
+            let mut rounds = lock(&self.rounds);
+            let round = rounds.start(key, topic, connected);
+            (round, rounds.begins_search(&key, round))
+        };
+        let _ = self.topic_commands.send(TopicCommand::Round {
+            key,
+            topic,
+            round,
+            begins,
+        });
+    }
+
+    /// `isLookingUp`: a lookup for this blob runs now. No other event reports a lookup that found
+    /// no peer, so a caller that sees one run is told when it ends (`on_lookup_end`).
+    pub fn is_looking_up(&self, key: &[u8; 32]) -> bool {
+        !self.suspended.load(Ordering::Acquire) && lock(&self.rounds).looking_up(key)
+    }
+
+    /// Sets the callback for the end of a lookup that a caller saw running. The first call wins.
+    pub fn on_lookup_end(&self, callback: Box<dyn Fn() + Send + Sync>) {
+        self.lookup_ended.set(callback).ok();
+    }
+
+    fn report_lookup_end(&self, seen: bool) {
+        if seen
+            && !self.closing.load(Ordering::Acquire)
+            && let Some(callback) = self.lookup_ended.get()
+        {
+            callback();
+        }
     }
 
     fn round_is_latest(&self, key: &[u8; 32], round: u64) -> bool {
@@ -2522,7 +2655,8 @@ impl Network {
         // the topic is rejoined as a server (the LAN join never left).
         if let Some(position) = state.lookups.iter().position(|held| held.key == key) {
             let held = state.lookups.remove(position);
-            lock(&self.rounds).end(&key);
+            let seen = lock(&self.rounds).end(&key);
+            self.report_lookup_end(seen);
             self.queue_topic_leave(held.topic);
             let _ = self.topic_commands.send(TopicCommand::Join {
                 topic: held.topic,
@@ -2572,7 +2706,8 @@ impl Network {
         if state.lookups.len() >= MAX_LOOKUPS {
             let victim = state.lookups.remove(0);
             lock(&self.last_lookup_refresh).remove(&victim.key);
-            lock(&self.rounds).end(&victim.key);
+            let seen = lock(&self.rounds).end(&victim.key);
+            self.report_lookup_end(seen);
             if !state.announced.iter().any(|h| h.key == victim.key) {
                 self.replication
                     .unregister_topic(victim.topic, &format!("watch:{}", hex(&victim.key)));
@@ -2634,7 +2769,8 @@ impl Network {
         if let Some(position) = state.lookups.iter().position(|held| &held.key == key) {
             let held = state.lookups.remove(position);
             lock(&self.last_lookup_refresh).remove(key);
-            lock(&self.rounds).end(key);
+            let seen = lock(&self.rounds).end(key);
+            self.report_lookup_end(seen);
             self.queue_topic_leave(held.topic);
             self.leave_lan_topic(held.topic);
             dropped = Some(held.topic);
@@ -2657,7 +2793,8 @@ impl Network {
         };
         let held = state.lookups.remove(position);
         lock(&self.last_lookup_refresh).remove(key);
-        lock(&self.rounds).end(key);
+        let seen = lock(&self.rounds).end(key);
+        self.report_lookup_end(seen);
         if !state.announced.iter().any(|h| h.key == held.key) {
             self.replication
                 .unregister_topic(held.topic, &format!("watch:{}", hex(key)));
@@ -3296,6 +3433,9 @@ impl super::blobs::ContentSwarm for Arc<Network> {
     fn is_discovery_settled(&self, key: &[u8; 32]) -> bool {
         Network::is_discovery_settled(self, key)
     }
+    fn is_looking_up(&self, key: &[u8; 32]) -> bool {
+        Network::is_looking_up(self, key)
+    }
     fn discovered_peers(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
         Network::discovered_peers(self, key)
     }
@@ -3563,6 +3703,49 @@ mod tests {
             rounds.verdict(&BLOB).is_none(),
             "a dropped lookup never settles"
         );
+    }
+
+    /// App `test/swarm-state-idle.test.js` ("a lookup that gets no answer is discovering for a
+    /// limited time, and its end is reported").
+    #[test]
+    fn a_lookup_without_an_answer_runs_for_a_limited_time_and_its_end_is_reported() {
+        let mut rounds = LookupRounds::default();
+        assert!(!rounds.looking_up(&BLOB), "no lookup runs");
+        let first = rounds.start(BLOB, TOPIC, []);
+        assert!(rounds.begins_search(&BLOB, first));
+        assert!(rounds.looking_up(&BLOB), "the lookup runs");
+
+        // A second round starts before the first answers: the limit still runs from the first.
+        let second = rounds.start(BLOB, TOPIC, []);
+        assert!(!rounds.begins_search(&BLOB, second));
+        assert!(
+            !rounds.finish(&BLOB, first),
+            "a round that was replaced does not end the search"
+        );
+        assert!(rounds.looking_up(&BLOB));
+        assert!(
+            rounds.expire(&BLOB, first),
+            "a caller saw it run, so its end is reported"
+        );
+        assert!(!rounds.looking_up(&BLOB), "a hung lookup does not count");
+
+        // The late answer of the latest round settles the blob, and the next round is a new search.
+        rounds.settle(&BLOB, second, []);
+        assert!(!rounds.finish(&BLOB, second), "its end was reported before");
+        assert!(settled(&rounds, &[]));
+        let third = rounds.start(BLOB, TOPIC, []);
+        assert!(rounds.begins_search(&BLOB, third));
+        assert!(
+            !rounds.expire(&BLOB, first),
+            "the limit of an earlier search does not end this one"
+        );
+        assert!(rounds.looking_up(&BLOB));
+        assert!(rounds.finish(&BLOB, third), "a failed round ends it");
+        assert!(!rounds.looking_up(&BLOB));
+
+        // Nobody saw this search, so dropping the lookup reports nothing.
+        rounds.start(BLOB, TOPIC, []);
+        assert!(!rounds.end(&BLOB));
     }
 
     /// A node announces only what it published: the title being watched is looked up, so the DHT

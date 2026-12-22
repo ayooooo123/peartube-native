@@ -2018,6 +2018,12 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
         net.join_overlay_topic(&format!("channel:{}", channel.primary_key()), channel.key());
     }
     let _ = shared.net.set(net.clone());
+    let ended = weak.clone();
+    net.on_lookup_end(Box::new(move || {
+        if let Some(shared) = ended.upgrade() {
+            shared.changed();
+        }
+    }));
 
     let host = Host(weak.clone());
     let blobs = Blobs::open(

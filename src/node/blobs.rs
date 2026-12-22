@@ -451,6 +451,10 @@ pub trait ContentSwarm: Send + Sync {
     fn is_discovery_settled(&self, _key: &[u8; 32]) -> bool {
         false
     }
+    /// `net.isLookingUp(hex)`: a lookup for this blob runs now.
+    fn is_looking_up(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
     /// `net.discoveredPeers(hex)`: the connected peers a lookup found on this blob's topic.
     fn discovered_peers(&self, _key: &[u8; 32]) -> Vec<[u8; 32]> {
         Vec::new()
@@ -1869,7 +1873,7 @@ where
                 && session.remote_contiguous_length() >= session.length(),
         );
         let (rate_bps, sources) = self.read_meter(&key);
-        // Both read the serving core's own topic: after a failover, the lookup and the peers are
+        // All read the serving core's own topic: after a failover, the lookup and the peers are
         // the other copy's.
         let discovered = self.inner.swarm.discovered_peers(&key);
         EntryHealth {
@@ -1880,6 +1884,7 @@ where
             peers,
             whole_peers,
             discovery_settled: Some(self.inner.swarm.is_discovery_settled(&key)),
+            discovering: Some(self.inner.swarm.is_looking_up(&key)),
             ranges_known: Some(ranges_known(peers, whole_peers, discovered.len())),
             lan_peers: lan_peers_for(&key),
             rate_bps,
