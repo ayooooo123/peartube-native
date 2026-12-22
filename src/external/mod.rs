@@ -351,10 +351,12 @@ pub trait ExternalNode: Send + Sync {
     fn lan_address(&self) -> Option<(String, u16)> {
         None
     }
-    /// `connectHomeRelay`: the open LAN connection to the Home relay, or `None`.
+    /// `connectHomeRelay`: the open LAN connection to the Home relay, or `None`. Nothing more is
+    /// looked up or dialed once `link` has lost its sender.
     fn connect_home_relay(
         &self,
         _relay: HomeRelayEndpoint,
+        _link: tokio::sync::watch::Receiver<()>,
     ) -> BoxFuture<'_, Option<HomeRelayConnection>> {
         Box::pin(async { None })
     }

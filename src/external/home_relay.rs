@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
+use url::Url;
 
 use crate::node::meta_helpers::parse_hex32;
 use crate::node::network::HomeRelayEndpoint;
@@ -143,9 +144,12 @@ async fn keep_connected(
             read = read => read,
             _ = link.changed() => return,
         };
-        // Not cancelled by `link`: a dial that opened has to reach this task, which then closes it.
+        // Not dropped when `link` ends: it checks `link` itself, and a dial that opened has to reach
+        // this task, which then closes it.
         let tried = match (read, node().filter(|node| !node.private_routing())) {
-            (Ok(Some(endpoint)), Some(node)) => Ok(node.connect_home_relay(endpoint).await),
+            (Ok(Some(endpoint)), Some(node)) => {
+                Ok(node.connect_home_relay(endpoint, link.clone()).await)
+            }
             (Err(error), _) => Err(error),
             _ => Ok(None),
         };
@@ -203,9 +207,14 @@ async fn read_endpoint(
     allow_private: bool,
     last_key: Option<[u8; 32]>,
 ) -> Result<HomeRelayEndpoint, ExternalError> {
-    let base = url.trim_end_matches('/');
+    let mut url = parse_http_url(&format!("{}/v1/status", url.trim_end_matches('/')))?;
+    // A user and password in the URL stay here.
+    let bare = url.set_username("").and_then(|()| url.set_password(None));
+    if bare.is_err() {
+        return Err(ExternalError::bad_request("Invalid URL"));
+    }
     let response = http_json_with(
-        &format!("{base}/v1/status"),
+        url.as_str(),
         HttpFetchOptions {
             timeout_ms: STATUS_TIMEOUT_MS,
             max_bytes: MAX_STATUS_BYTES,
@@ -229,7 +238,7 @@ async fn read_endpoint(
     let Some(endpoint) = endpoint_of(&status, last_key) else {
         return Err(ExternalError::bad_gateway("Home relay has no LAN endpoint"));
     };
-    if !addresses_of(base).await?.contains(endpoint.address.ip()) {
+    if !addresses_of(&url).await?.contains(endpoint.address.ip()) {
         return Err(ExternalError::bad_gateway(
             "Home relay names a LAN address other than its own",
         ));
@@ -261,8 +270,7 @@ fn endpoint_of(status: &Value, last_key: Option<[u8; 32]>) -> Option<HomeRelayEn
     })
 }
 
-async fn addresses_of(base: &str) -> Result<Vec<Ipv4Addr>, ExternalError> {
-    let url = parse_http_url(base)?;
+async fn addresses_of(url: &Url) -> Result<Vec<Ipv4Addr>, ExternalError> {
     let host = url.host_str().unwrap_or_default().to_owned();
     let found = tokio::net::lookup_host((host, 0))
         .await

@@ -3033,27 +3033,30 @@ impl Network {
     /// endpoint that its own status gave. `key` is its peer key from that status, and then the
     /// only one tried. An older relay names none: `last_key` (the key it had before) and then the
     /// keys that announce the search topic are tried at that endpoint alone, one at a time.
-    pub async fn connect_home_relay(&self, relay: HomeRelayEndpoint) -> Option<ConnectionHandle> {
-        if !self.can_announce() || self.closing.load(Ordering::Acquire) {
+    /// `link` belongs to the caller: once its sender is gone, nothing more is looked up or dialed.
+    pub async fn connect_home_relay(
+        &self,
+        relay: HomeRelayEndpoint,
+        mut link: tokio::sync::watch::Receiver<()>,
+    ) -> Option<ConnectionHandle> {
+        if !self.can_announce() {
             return None;
         }
-        if let Some(key) = relay.key {
-            return self.dial_home(key, &relay).await;
+        if let Some(key) = relay.key.or(relay.last_key) {
+            let connection = self.dial_home(key, &relay, &link).await;
+            if connection.is_some() || relay.key.is_some() {
+                return connection;
+            }
         }
-        if let Some(key) = relay.last_key
-            && let Some(connection) = self.dial_home(key, &relay).await
-        {
-            return Some(connection);
-        }
-        let announcers = self.announcers(*SEARCH_TOPIC).await?;
+        let announcers = tokio::select! {
+            found = self.announcers(*SEARCH_TOPIC) => found?,
+            _ = link.changed() => return None,
+        };
         let keys = announcers
             .into_iter()
             .filter(|key| Some(*key) != relay.last_key);
         for key in keys.take(HOME_RELAY_TRIES) {
-            if self.closing.load(Ordering::Acquire) {
-                return None;
-            }
-            if let Some(connection) = self.dial_home(key, &relay).await {
+            if let Some(connection) = self.dial_home(key, &relay, &link).await {
                 return Some(connection);
             }
         }
@@ -3072,7 +3075,11 @@ impl Network {
         &self,
         key: [u8; 32],
         relay: &HomeRelayEndpoint,
+        link: &tokio::sync::watch::Receiver<()>,
     ) -> Option<ConnectionHandle> {
+        if link.has_changed().is_err() || self.closing.load(Ordering::Acquire) {
+            return None;
+        }
         let lan = lock(&self.lan)
             .as_ref()
             .map(|state| state.binding.clone())?;

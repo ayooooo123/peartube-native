@@ -154,10 +154,11 @@ impl ExternalNode for CoreExternalNode {
     fn connect_home_relay(
         &self,
         relay: HomeRelayEndpoint,
+        link: tokio::sync::watch::Receiver<()>,
     ) -> BoxFuture<'_, Option<HomeRelayConnection>> {
         let net = self.0.net();
         Box::pin(async move {
-            let connection = net.connect_home_relay(relay).await?;
+            let connection = net.connect_home_relay(relay, link).await?;
             let mux = connection.mux().clone();
             let ours = net.is_home_connection(&connection);
             Some(HomeRelayConnection {
