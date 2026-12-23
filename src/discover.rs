@@ -62,6 +62,21 @@ const THUMB_URLS_MAX: usize = 2048;
 const THUMB_CACHE_MAX: usize = 512;
 const THUMB_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
 
+/// Permissive URL normalization for thumbnails and storyboard sheets. Private/loopback
+/// addresses are allowed here because the fetch path enforces `allow_private_urls`.
+fn normalize_thumb_url(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.starts_with("//") {
+        return format!("https:{clean}");
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        clean.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// `normalizeCreatorAvatarUrl` (`src/discover-store.js`): an external http(s) URL, `//` read as https.
 pub(crate) fn normalize_creator_avatar_url(raw: &str) -> String {
     let clean = raw.trim();
@@ -190,7 +205,7 @@ impl State {
     }
 
     fn register_thumb_with_kind(&mut self, raw_url: &str, storyboard_sheet: bool) -> String {
-        let normalized = normalize_creator_avatar_url(raw_url);
+        let normalized = normalize_thumb_url(raw_url);
         if normalized.is_empty() {
             return String::new();
         }
@@ -317,8 +332,9 @@ impl DiscoverHost {
         let creators = load_saved(&file);
         let mut state = State::default();
         for c in &creators {
-            if !c.avatar_url.is_empty() {
-                let _ = state.register_thumb(&c.avatar_url);
+            let avatar_url = normalize_creator_avatar_url(&c.avatar_url);
+            if !avatar_url.is_empty() {
+                let _ = state.register_thumb(&avatar_url);
             }
         }
         state.creators = creators;
@@ -384,8 +400,9 @@ impl DiscoverHost {
             return false;
         }
         for creator in &missing {
-            if !creator.avatar_url.is_empty() {
-                let _ = state.register_thumb(&creator.avatar_url);
+            let avatar_url = normalize_creator_avatar_url(&creator.avatar_url);
+            if !avatar_url.is_empty() {
+                let _ = state.register_thumb(&avatar_url);
             }
         }
         true
@@ -463,6 +480,7 @@ impl DiscoverHost {
         } else {
             String::new()
         };
+        let raw_avatar = normalize_creator_avatar_url(&raw_avatar);
         if raw_avatar.is_empty() {
             return;
         }
