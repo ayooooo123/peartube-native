@@ -1668,11 +1668,12 @@ mod tests {
                             return;
                         }
                         read += n;
-                        let text = String::from_utf8_lossy(&buf[..read]).to_string();
-                        let Some(end) = text.find("\r\n\r\n") else {
+                        let Some(end) = buf[..read].windows(4).position(|w| w == b"\r\n\r\n")
+                        else {
                             continue;
                         };
-                        let length = text[..end]
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let length = head
                             .lines()
                             .find_map(|line| {
                                 let (name, value) = line.split_once(':')?;
@@ -1683,12 +1684,16 @@ mod tests {
                         if read < end + 4 + length {
                             continue;
                         }
-                        let post = text.starts_with("POST /seed-core ");
+                        let post = head.starts_with("POST /seed-core ");
                         if post {
                             counted.fetch_add(1, Ordering::SeqCst);
                         }
                         let body = r#"{"error":"Unauthorized"}"#;
-                        let status = if post { "401 Unauthorized" } else { "404 Not Found" };
+                        let status = if post {
+                            "401 Unauthorized"
+                        } else {
+                            "404 Not Found"
+                        };
                         let reply = format!(
                             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
