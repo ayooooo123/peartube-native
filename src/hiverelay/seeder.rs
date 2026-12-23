@@ -24,8 +24,8 @@ use protomux::{ChannelSender, Event, Mux};
 use serde_json::{Map, Value, json};
 
 use super::{
-    BlobId, Core, HttpRequest, PAGE_INTERVAL_MS, PAGE_SIZE, PROTOCOL, SeedMessage, SeedRequest,
-    bound_bytes, epoch_topics, hyperdrive_header, hyperdrive_root, publisher_key,
+    BlobId, Core, DENY_RETRY_MS, HttpRequest, PAGE_INTERVAL_MS, PAGE_SIZE, PROTOCOL, SeedMessage,
+    SeedRequest, bound_bytes, epoch_topics, hyperdrive_header, hyperdrive_root, publisher_key,
     seed_core_request, select_page,
 };
 use crate::app_settings::js_truthy;
@@ -294,12 +294,16 @@ struct Inner {
     /// The status lists keep their `Map` insertion order, so each first insertion is numbered.
     relay_seq: AtomicU64,
     http_pinned: Mutex<HashMap<String, Pinned>>,
+    /// `httpRefused`: relays whose `/seed-core` answered 401 or 403. The key is wrong, so it is
+    /// not sent again until a forced run; a new key takes a restart, which builds a new seeder.
+    http_refused: Mutex<HashSet<String>>,
     url_pubkeys: Mutex<HashMap<String, String>>,
     joined_peers: Mutex<HashSet<String>>,
     channels: Mutex<HashMap<String, Arc<SeedChannel>>>,
     /// Connections with a seed channel being opened, so the pairing callback never opens a second.
     opening: Mutex<HashSet<u64>>,
-    current_requests: Mutex<Vec<SeedRequest>>,
+    /// The page on offer: each request with the core it offers.
+    current_requests: Mutex<Vec<(String, SeedRequest)>>,
     cursor: Mutex<usize>,
     last_page_at: AtomicU64,
     next_channel_id: AtomicU64,
@@ -432,6 +436,7 @@ impl HiverelaySeeder {
             denied: Mutex::new(HashMap::new()),
             relay_seq: AtomicU64::new(0),
             http_pinned: Mutex::new(HashMap::new()),
+            http_refused: Mutex::new(HashSet::new()),
             url_pubkeys: Mutex::new(HashMap::new()),
             joined_peers: Mutex::new(HashSet::new()),
             channels: Mutex::new(HashMap::new()),
@@ -472,6 +477,41 @@ impl HiverelaySeeder {
         if let Some(onchange) = &self.0.onchange {
             onchange();
         }
+    }
+
+    /// `sendOffers`: the requests of `offers` this relay has not denied within `DENY_RETRY_MS`.
+    fn unrefused_offers<'a>(
+        &self,
+        remote_hex: &str,
+        offers: &'a [(String, SeedRequest)],
+        now: u64,
+    ) -> Vec<&'a SeedRequest> {
+        let denied = self.0.denied.lock().expect("denied");
+        offers
+            .iter()
+            .filter(|(core_key, _)| {
+                denied
+                    .get(&format!("{remote_hex}|{core_key}"))
+                    .is_none_or(|denial| now.saturating_sub(denial.at) >= DENY_RETRY_MS)
+            })
+            .map(|(_, request)| request)
+            .collect()
+    }
+
+    /// Sends the offers this relay has not denied lately; returns how many went out.
+    fn send_offers(
+        &self,
+        remote_hex: &str,
+        sender: &ChannelSender,
+        offers: &[(String, SeedRequest)],
+    ) -> u64 {
+        let mut sent = 0;
+        for request in self.unrefused_offers(remote_hex, offers, now_ms()) {
+            if sender.send_raw(0, &request.encode()) {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     async fn run_payload(&self, payload: Value) -> Result<Value, MirrorError> {
@@ -559,6 +599,16 @@ impl HiverelaySeeder {
                 break;
             }
             self.ensure_relay_connected(&target.url).await;
+            {
+                let mut refused = self.0.http_refused.lock().expect("refused");
+                if force {
+                    refused.remove(&target.url);
+                }
+                if refused.contains(&target.url) {
+                    need_p2p = true;
+                    continue;
+                }
+            }
             let mut unauthorized = false;
             for core in &cores {
                 let pin_key = format!("{}|{}", target.url, core.key);
@@ -593,6 +643,12 @@ impl HiverelaySeeder {
                     http_pinned += 1;
                 } else if reply.status == 401 || reply.status == 403 {
                     unauthorized = true;
+                    self.0
+                        .http_refused
+                        .lock()
+                        .expect("refused")
+                        .insert(target.url.clone());
+                    self.changed();
                     break;
                 } else {
                     let detail = reply
@@ -647,7 +703,7 @@ impl HiverelaySeeder {
                 let _ = self.0.node.net().swarm().leave(disc).await;
             }
 
-            let mut requests: Vec<SeedRequest> = Vec::with_capacity(page.len());
+            let mut requests: Vec<(String, SeedRequest)> = Vec::with_capacity(page.len());
             for core in &page {
                 let discovery_key = unhex32(&core.key)
                     .ok_or_else(|| MirrorError::plain(format!("Invalid core key {}", core.key)))?;
@@ -677,7 +733,7 @@ impl HiverelaySeeder {
                     durability: 0,
                 };
                 request.sign(&self.0.publisher);
-                requests.push(request);
+                requests.push((core.key.clone(), request));
             }
             *self.0.current_requests.lock().expect("requests") = requests.clone();
 
@@ -692,15 +748,15 @@ impl HiverelaySeeder {
                 }
             }
             self.0.last_page_at.store(now_ms(), Ordering::SeqCst);
-            let peers: Vec<Arc<SeedChannel>> = self
+            let peers: Vec<(String, Arc<SeedChannel>)> = self
                 .0
                 .channels
                 .lock()
                 .expect("channels")
-                .values()
-                .cloned()
+                .iter()
+                .map(|(remote, peer)| (remote.clone(), peer.clone()))
                 .collect();
-            for peer in peers {
+            for (remote_hex, peer) in peers {
                 let last = peer.last_sent_at.load(Ordering::SeqCst);
                 if last > 0 {
                     let delta = now_ms().saturating_sub(last);
@@ -709,11 +765,7 @@ impl HiverelaySeeder {
                     }
                 }
                 peer.last_sent_at.store(now_ms(), Ordering::SeqCst);
-                for request in &requests {
-                    if peer.sender.send_raw(0, &request.encode()) {
-                        p2p_broadcasts += 1;
-                    }
-                }
+                p2p_broadcasts += self.send_offers(&remote_hex, &peer.sender, &requests);
             }
         }
 
@@ -892,7 +944,7 @@ impl HiverelaySeeder {
                         }
                         seeder.register_channel(&remote_hex, id, channel.sender());
                         inner.traffic.mark_bulk(conn.clone());
-                        let page: Vec<SeedRequest> = inner
+                        let page: Vec<(String, SeedRequest)> = inner
                             .current_requests
                             .lock()
                             .expect("requests")
@@ -904,10 +956,7 @@ impl HiverelaySeeder {
                             if let Some(peer) = seeder.peer(&remote_hex, id) {
                                 peer.last_sent_at.store(now_ms(), Ordering::SeqCst);
                             }
-                            let sender = channel.sender();
-                            for request in &page {
-                                sender.send_raw(0, &request.encode());
-                            }
+                            seeder.send_offers(&remote_hex, &channel.sender(), &page);
                         }
                         seeder.changed();
                     }
@@ -1262,6 +1311,7 @@ impl HiverelaySeeder {
         let targets = self.0.targets.lock().expect("targets");
         let urls = self.0.url_pubkeys.lock().expect("url pubkeys");
         let pinned = self.0.http_pinned.lock().expect("pinned");
+        let refused = self.0.http_refused.lock().expect("refused");
         let configured: Vec<Value> = targets
             .iter()
             .map(|target| {
@@ -1269,6 +1319,7 @@ impl HiverelaySeeder {
                     "url": public_url(&target.url),
                     "hasApiKey": target.api_key.as_deref().is_some_and(|key| !key.is_empty()),
                     "pubkey": urls.get(&target.url).cloned(),
+                    "refused": refused.contains(&target.url),
                 })
             })
             .collect();
@@ -1559,6 +1610,215 @@ mod tests {
         assert_eq!(rows[0]["pubkey"], "ff".repeat(32));
         assert_eq!(rows[0]["at"].as_u64(), Some(200), "the last denial wins");
         assert_eq!(rows[1]["pubkey"], "ee".repeat(32));
+    }
+
+    /// A node with one published video, so it has seedable cores.
+    async fn publishing_node(dir: &std::path::Path) -> Arc<CoreNode> {
+        use crate::node::Node;
+        use crate::node::api::PutMeta;
+        use crate::node::core::NodeSource;
+
+        let node = crate::node::core::create_node(json!({
+            "storage": dir, "bootstrap": ["127.0.0.1:9"], "worklet": false,
+            "streamHost": "127.0.0.1", "streamPort": 0,
+        }))
+        .await
+        .expect("node");
+        node.publish(
+            PutMeta {
+                id: "imdb:tt0816692".into(),
+                title: "Refused".into(),
+                private_entry: None,
+                epoch: None,
+                store: None,
+                expected_size: None,
+                extra: Map::new(),
+            },
+            NodeSource::bytes(vec![7u8; 1024]),
+        )
+        .await
+        .expect("publish");
+        node
+    }
+
+    /// A `/seed-core` that answers 401 is not sent again on the next run, the status shows the
+    /// refusal, and a forced run tries the key again. The relay is a local stand-in.
+    #[tokio::test]
+    async fn a_seed_core_that_answers_401_is_not_retried_on_the_next_run() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let posts = Arc::new(AtomicU64::new(0));
+        let counted = posts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut read = 0;
+                    // Read the head and its body (`content-length`), then answer and close.
+                    loop {
+                        let Ok(n) = socket.read(&mut buf[read..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        read += n;
+                        let text = String::from_utf8_lossy(&buf[..read]).to_string();
+                        let Some(end) = text.find("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if read < end + 4 + length {
+                            continue;
+                        }
+                        let post = text.starts_with("POST /seed-core ");
+                        if post {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let body = r#"{"error":"Unauthorized"}"#;
+                        let status = if post { "401 Unauthorized" } else { "404 Not Found" };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("dir");
+        let node = publishing_node(dir.path()).await;
+        let (traffic, detach) = node.traffic_gate(50.0);
+        let seeder = HiverelaySeeder::new(
+            node.clone(),
+            traffic,
+            HiverelayConfig {
+                relays: vec![format!("http://{addr}=wrong-key")],
+                api_key: None,
+                discover: false,
+                replicas: 3,
+                ttl_days: 30,
+                include_cached: false,
+            },
+            None,
+        );
+
+        seeder
+            .sync_once(&json!({ "once": true }))
+            .await
+            .expect("first run");
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "the first run asks once");
+        assert_eq!(
+            seeder.info()["configuredRelays"][0]["refused"],
+            json!(true),
+            "the status shows the refused key"
+        );
+        seeder
+            .sync_once(&json!({ "once": true }))
+            .await
+            .expect("second run");
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "a refused key is not sent again"
+        );
+        seeder
+            .sync_once(&json!({ "once": true, "force": true }))
+            .await
+            .expect("forced run");
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            2,
+            "a forced run tries the key again"
+        );
+
+        seeder.stop().await;
+        detach();
+        server.abort();
+        node.close().await.expect("close");
+    }
+
+    /// A relay that denied a core is not offered it again for `DENY_RETRY_MS`; other relays and
+    /// other cores still are.
+    #[tokio::test]
+    async fn a_relay_that_denied_a_core_is_not_offered_it_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let node = publishing_node(dir.path()).await;
+        let (traffic, detach) = node.traffic_gate(50.0);
+        let seeder = HiverelaySeeder::new(
+            node.clone(),
+            traffic,
+            HiverelayConfig {
+                discover: true,
+                replicas: 3,
+                ttl_days: 30,
+                ..HiverelayConfig::default()
+            },
+            None,
+        );
+        let request = |byte: u8| SeedRequest {
+            app_key: [byte; 32],
+            discovery_keys: vec![[byte; 32]],
+            replication_factor: 3,
+            geo_preference: String::new(),
+            max_storage_bytes: 1,
+            bounty_rate: 0,
+            ttl_seconds: 1,
+            publisher_pubkey: [0; 32],
+            publisher_signature: [0; 64],
+            revocable: 1,
+            unseed_freeze_ms: 0,
+            durability: 0,
+        };
+        let offers = vec![
+            ("core1".to_owned(), request(1)),
+            ("core2".to_owned(), request(2)),
+        ];
+        let relay = "ab".repeat(32);
+        let (key, denial) = denial(&relay, "core1", 0, 1_000);
+        seeder.0.denied.lock().expect("denied").insert(key, denial);
+
+        let sent = |remote: &str, now: u64| -> Vec<[u8; 32]> {
+            seeder
+                .unrefused_offers(remote, &offers, now)
+                .iter()
+                .map(|request| request.app_key)
+                .collect()
+        };
+        assert_eq!(
+            sent(&relay, 1_000 + 60_000),
+            vec![[2; 32]],
+            "the denied core is not offered again"
+        );
+        assert_eq!(
+            sent(&"cd".repeat(32), 1_000 + 60_000),
+            vec![[1; 32], [2; 32]],
+            "another relay is still offered it"
+        );
+        assert_eq!(
+            sent(&relay, 1_000 + DENY_RETRY_MS),
+            vec![[1; 32], [2; 32]],
+            "a day later it is offered again"
+        );
+
+        seeder.stop().await;
+        detach();
+        node.close().await.expect("close");
     }
 
     /// A body that starts arriving and never ends: `requestJson` must give up at 1 MiB rather
