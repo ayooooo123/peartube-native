@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::discover::normalize_creator_avatar_url;
 use crate::external::http_client::{BROWSER_UA, HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::http::HttpError;
 use crate::virtual_webm::Chapter;
@@ -1660,6 +1661,7 @@ pub async fn search_odysee_creators(
             "url": format!("{}/{url_seg}", DEFAULT_ODYSEE_SITE.trim_end_matches('/')),
             "channelId": claim_id,
             "avatar": if raw_avatar.is_empty() { String::new() } else { register_thumb(raw_avatar) },
+            "avatarUrl": normalize_creator_avatar_url(raw_avatar),
             "subscriberText": "",
             "verified": false,
             "followedAt": 0,
@@ -2290,6 +2292,7 @@ pub async fn search_peertube_creators(
             "url": ch_url,
             "channelId": cid,
             "avatar": if raw_avatar.is_empty() { String::new() } else { register_thumb(raw_avatar) },
+            "avatarUrl": normalize_creator_avatar_url(raw_avatar),
             "subscriberText": subscriber_text,
             "verified": false,
             "followedAt": 0,

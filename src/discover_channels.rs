@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use hyper::Method;
 use serde_json::{Map, Value, json};
 
+use crate::discover::normalize_creator_avatar_url;
 use crate::discover_platforms::{
     DEFAULT_YT_API_BASE, DirectStream, DirectSubtitle, DirectVideoResolution, PlatformCreator,
     YoutubePlayerOptions, acquire_id_for, extract_youtube_video_id,
@@ -339,6 +340,7 @@ fn parse_yt_channel_renderer(
         "url": format!("https://www.youtube.com/channel/{cid}"),
         "channelId": cid,
         "avatar": if raw_avatar.is_empty() { String::new() } else { register_thumb(&raw_avatar) },
+        "avatarUrl": normalize_creator_avatar_url(&raw_avatar),
         "subscriberText": subscriber_text,
         "verified": verified,
         "followedAt": 0,
@@ -1587,13 +1589,17 @@ fn parse_rumble_channel_search_entries(
                 .unwrap_or(slug),
             120,
         );
-        let avatar = entry
+        let raw_avatar = entry
             .get("thumbnail")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(register_thumb)
-            .unwrap_or_default();
+            .unwrap_or("");
+        let avatar = if raw_avatar.is_empty() {
+            String::new()
+        } else {
+            register_thumb(raw_avatar)
+        };
         let subscriber_text = entry
             .get("subscriberText")
             .and_then(Value::as_str)
@@ -1614,6 +1620,7 @@ fn parse_rumble_channel_search_entries(
                 "url": url,
                 "channelId": cid,
                 "avatar": avatar,
+                "avatarUrl": normalize_creator_avatar_url(raw_avatar),
                 "subscriberText": subscriber_text,
                 "verified": verified,
                 "followedAt": 0,
@@ -1670,6 +1677,7 @@ fn parse_rumble_direct_channel(
         "url": ch_url,
         "channelId": format!("c/{slug}"),
         "avatar": avatar,
+        "avatarUrl": normalize_creator_avatar_url(raw_thumb),
         "subscriberText": "",
         "verified": false,
         "followedAt": 0,
@@ -1753,6 +1761,7 @@ fn rumble_creator_from_oembed(
         "url": format!("{origin}/{cid}"),
         "channelId": cid,
         "avatar": avatar,
+        "avatarUrl": normalize_creator_avatar_url(thumb_raw),
         "subscriberText": "",
         "verified": false,
         "followedAt": 0,
@@ -1946,6 +1955,7 @@ mod tests {
             res.creators[0]["avatar"],
             "/thumb?u=https://yt3.ggpht.com/av.jpg"
         );
+        assert_eq!(res.creators[0]["avatarUrl"], "https://yt3.ggpht.com/av.jpg");
 
         assert_eq!(res.items.len(), 1);
         assert_eq!(res.items[0]["id"], "youtube:dQw4w9WgXcQ");
