@@ -65,15 +65,38 @@ const THUMB_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8"
 /// `normalizeCreatorAvatarUrl` (`src/discover-store.js`): an external http(s) URL, `//` read as https.
 pub(crate) fn normalize_creator_avatar_url(raw: &str) -> String {
     let clean = raw.trim();
-    if clean.starts_with("//") {
-        return format!("https:{clean}");
-    }
-    let lower = clean.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        clean.to_owned()
+    let normalized = if clean.starts_with("//") {
+        format!("https:{clean}")
     } else {
-        String::new()
+        clean.to_owned()
+    };
+    let Ok(parsed) = Url::parse(&normalized) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return String::new();
     }
+    let Some(host) = parsed.host() else {
+        return String::new();
+    };
+    let loopback = match host {
+        url::Host::Domain(domain) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost") || host == "peartube.ipc"
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
+        url::Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    };
+    if loopback {
+        return String::new();
+    }
+    normalized
 }
 
 pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -3094,6 +3117,18 @@ mod tests {
             normalize_creator_avatar_url("/v1/discover/thumb/0123456789abcdef0123"),
             ""
         );
+        for rejected in [
+            "http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://127.1.2.3/avatar.jpg",
+            "http://localhost:8174/avatar.jpg",
+            "http://relay.localhost/avatar.jpg",
+            "http://peartube.ipc/v1/discover/thumb/0123456789abcdef0123",
+            "http://0.0.0.0/avatar.jpg",
+            "http://[::1]:8174/avatar.jpg",
+            "http://[::ffff:127.0.0.1]/avatar.jpg",
+        ] {
+            assert_eq!(normalize_creator_avatar_url(rejected), "", "{rejected}");
+        }
         assert_eq!(normalize_creator_avatar_url("  "), "");
     }
 

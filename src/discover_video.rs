@@ -3434,10 +3434,11 @@ impl DiscoverVideo {
         let in_lib = is_in_library(&lib_ids, &lib_titles, &acquire_id, &title);
         let followed = ops.followed_creators();
         let creator_followed = is_followed(&followed, "youtube", &chan_url, &creator_id);
-        let avatar = if next_meta.avatar_url.is_empty() {
+        let avatar_url = normalize_creator_avatar_url(&next_meta.avatar_url);
+        let avatar = if avatar_url.is_empty() {
             String::new()
         } else {
-            ops.register_thumb(&next_meta.avatar_url)
+            ops.register_thumb(&avatar_url)
         };
 
         self.prewarm_stream_token(&picked.stream_url);
@@ -3461,7 +3462,7 @@ impl DiscoverVideo {
                 "url": chan_url,
                 "channelId": chan_id,
                 "avatar": avatar,
-                "avatarUrl": next_meta.avatar_url.clone(),
+                "avatarUrl": avatar_url,
                 "subscriberText": next_meta.subscriber_text,
                 "followed": creator_followed,
             },
