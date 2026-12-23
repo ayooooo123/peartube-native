@@ -1698,8 +1698,8 @@ mod tests {
                             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        let _ = socket.write_all(reply.as_bytes()).await;
-                        let _ = socket.shutdown().await;
+                        // Returning drops the socket, which closes the connection.
+                        socket.write_all(reply.as_bytes()).await.expect("reply");
                         return;
                     }
                 });
