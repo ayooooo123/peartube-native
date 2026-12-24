@@ -85,7 +85,9 @@ async fn cinemeta() -> (String, Arc<Mutex<Vec<Instant>>>) {
             let answered = Arc::clone(&answered_srv);
             tokio::spawn(async move {
                 let mut request = [0u8; 4096];
-                stream.read(&mut request).await.ok();
+                let Ok(_read) = stream.read(&mut request).await else {
+                    return;
+                };
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 let body = json!({ "metas": [
                     { "id": "tt0068149", "type": "series", "name": "The Waltons", "releaseInfo": "1972-1981" }
