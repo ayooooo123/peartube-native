@@ -581,3 +581,47 @@ pub fn format_warnings(errors: &[IndexerError]) -> Vec<String> {
         .map(|e| format!("{}: {}", e.indexer, e.error))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::release_parser::{build_match_spec, match_relevance};
+
+    /// A P2P hit is ranked by its release name first (`releaseName || title`), so a hit whose
+    /// display title names another show still counts as the exact episode asked for.
+    #[test]
+    fn p2p_release_name_ranks_before_the_title() {
+        let hit = MagnetHit {
+            id: "p2p-1".to_owned(),
+            kind: "magnet".to_owned(),
+            source_kind: "p2p-magnet".to_owned(),
+            provider_type: "torrent".to_owned(),
+            playable: true,
+            cached: false,
+            info_hash: "6666666666666666666666666666666666666666".to_owned(),
+            file_idx: None,
+            imdb_id: String::new(),
+            media_type: String::new(),
+            season: None,
+            episode: None,
+            title: "Garden Hour".to_owned(),
+            display_title: String::new(),
+            release_name: "Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264".to_owned(),
+            filename: "video.mkv".to_owned(),
+            size_bytes: 1,
+            seeders: 1,
+            quality: String::new(),
+            resolution: String::new(),
+            trackers: Vec::new(),
+            magnet: String::new(),
+            magnet_url: String::new(),
+            updated_at: 0,
+            relays: 1,
+            exact: false,
+            indexers: Vec::new(),
+        };
+        let (candidate, _) = p2p_hit_to_candidate(hit);
+        let spec = build_match_spec("Weeds S01E01", None, None, None, false);
+        assert_eq!(match_relevance(&candidate, Some(&spec)), 15);
+    }
+}
