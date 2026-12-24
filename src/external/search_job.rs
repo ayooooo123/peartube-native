@@ -553,3 +553,74 @@ impl SearchJobs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A debrid cache check gets only the time left in the search budget,
+    /// max(peer, indexer + 250 ms): a stalled provider cannot hold the search open for its own
+    /// `cache` timeout (`src/external/unified.js` `endsAt`).
+    #[tokio::test]
+    async fn a_cache_check_ends_with_the_search_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if !head.starts_with("GET /ix") {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        return;
+                    }
+                    let body = r#"<rss><channel><item><title>Weeds.S01E01.720p.WEB-DL</title>
+                        <torznab:attr name="infohash" value="4444444444444444444444444444444444444444"/>
+                        <torznab:attr name="seeders" value="12"/></item></channel></rss>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let mut cfg = ExternalConfig::default();
+        cfg.indexers = serde_json::from_value(serde_json::json!([{
+            "id": "ix", "type": "torznab", "preset": "", "name": "ix", "enabled": true,
+            "priority": 0, "url": format!("http://127.0.0.1:{port}/ix"), "apiKey": "",
+            "categories": ""
+        }]))
+        .expect("indexers");
+        cfg.debrid = serde_json::from_value(serde_json::json!([{
+            "id": "tb", "type": "torbox", "name": "tb", "enabled": true, "priority": 0,
+            "apiKey": "k", "baseUrl": format!("http://127.0.0.1:{port}/tb"),
+            "autoClearQueue": false
+        }]))
+        .expect("debrid");
+        let (parsed, meta) =
+            super::super::unified::prepare_search_request(&serde_json::json!({ "query": "Weeds S01E01" }));
+        let started = Instant::now();
+        let job = UnifiedSearch::start(SearchInput {
+            parsed,
+            meta,
+            cfg,
+            node: None,
+            include_peartube: false,
+            include_p2p: false,
+            prefetched_p2p: None,
+            prewarm: false,
+            allow_private_urls: true,
+            timeouts: SearchTimeouts {
+                peer: Duration::from_millis(300),
+                indexer: Duration::from_millis(300),
+                cache: Duration::from_secs(5),
+            },
+        });
+        tokio::time::timeout(Duration::from_secs(8), job.done()).await.expect("done");
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(1500), "search held open {took:?}");
+    }
+}
