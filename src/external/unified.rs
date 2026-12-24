@@ -586,7 +586,9 @@ pub fn format_warnings(errors: &[IndexerError]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::release_parser::{build_match_spec, match_relevance};
+    use super::super::release_parser::{
+        RankingConfig, build_match_spec, match_relevance, rank_candidates,
+    };
     use super::*;
 
     fn weeds_hit() -> MagnetHit {
@@ -630,10 +632,11 @@ mod tests {
         assert_eq!(match_relevance(&candidate, Some(&spec)), 15);
     }
 
-    /// An indexer found the same torrent first: the merged candidate keeps the P2P release
-    /// name, as the app's merge (`...prev` over the P2P hit) does.
+    /// An indexer found the same torrent first: the merged candidate is the indexer's
+    /// (`mergeTwoCandidates` spreads `prev` and has no `releaseName` line; externals enter the
+    /// map first), so the P2P release name is not carried over.
     #[test]
-    fn a_p2p_release_name_survives_the_merge_into_an_indexer_duplicate() {
+    fn an_indexer_duplicate_keeps_its_own_release_name_in_a_merge() {
         let hit = weeds_hit();
         let ext = Candidate {
             id: "ext-1".to_owned(),
@@ -644,19 +647,44 @@ mod tests {
         };
         let (merged, _) = merge_and_dedupe_sources(vec![hit], vec![ext]);
         assert_eq!(merged.len(), 1, "one torrent");
-        assert_eq!(
-            merged[0].release_name,
-            "Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264"
-        );
+        assert_eq!(merged[0].release_name, "");
     }
 
-    /// The app clips `releaseName` to 300 bytes (`clipUtf8(releaseRaw || titleRaw, 300)`,
-    /// `src/external/unified.js:45`), on a character boundary.
+    fn publish_one(c: Candidate) -> Vec<MagnetRecord> {
+        let ranked = rank_candidates(vec![c], &RankingConfig::default(), None);
+        build_publish_records(&ranked, &HashMap::new(), &CanonicalId::default(), "")
+    }
+
+    fn magnet_without_filename(release_name: String) -> Candidate {
+        Candidate {
+            id: "ext-1".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Weeds".to_owned(),
+            release_name,
+            info_hash: "6666666666666666666666666666666666666666".to_owned(),
+            ..Candidate::default()
+        }
+    }
+
+    /// A published record names the release `filename || releaseName || title`
+    /// (`src/external/unified.js:28`).
     #[test]
-    fn a_p2p_release_name_is_clipped_to_300_bytes() {
-        let mut hit = weeds_hit();
-        hit.release_name = "é".repeat(200);
-        let (candidate, _) = p2p_hit_to_candidate(hit);
-        assert_eq!(candidate.release_name, "é".repeat(150));
+    fn a_published_record_falls_back_to_the_release_name_before_the_title() {
+        let records = publish_one(magnet_without_filename(
+            "Weeds.S01E01.720p.WEB-DL".to_owned(),
+        ));
+        assert_eq!(records.len(), 1, "one record");
+        assert_eq!(records[0].release_name, "Weeds.S01E01.720p.WEB-DL");
+    }
+
+    /// The record's release name is clipped to 300 bytes on a character boundary
+    /// (`clipUtf8(releaseRaw || titleRaw, 300)`, `src/external/unified.js:45`).
+    #[test]
+    fn a_published_release_name_is_clipped_to_300_bytes() {
+        let mut c = magnet_without_filename(String::new());
+        c.filename = "é".repeat(200);
+        let records = publish_one(c);
+        assert_eq!(records.len(), 1, "one record");
+        assert_eq!(records[0].release_name, "é".repeat(150));
     }
 }
