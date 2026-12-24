@@ -824,7 +824,7 @@ fn ranked_to_candidate(r: RankedCandidate) -> Candidate {
         kind: r.kind,
         title: r.title,
         filename: r.filename,
-        release_name: String::new(),
+        release_name: r.release_name,
         info_hash: r.info_hash,
         magnet: r.magnet,
         direct_url: r.direct_url,

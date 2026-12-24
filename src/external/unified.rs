@@ -291,7 +291,7 @@ fn p2p_hit_to_candidate(hit: MagnetHit) -> (Candidate, CandidateExtra) {
         kind: "magnet".to_owned(),
         title,
         filename: hit.filename,
-        release_name: hit.release_name,
+        release_name: clip_utf8(&hit.release_name, 300),
         info_hash: hit.info_hash,
         magnet,
         direct_url: String::new(),
@@ -394,6 +394,9 @@ pub fn merge_and_dedupe_sources(
             }
             if prev.filename.is_empty() && !c.filename.is_empty() {
                 prev.filename = c.filename;
+            }
+            if prev.release_name.is_empty() && !c.release_name.is_empty() {
+                prev.release_name = c.release_name;
             }
             if prev.magnet.is_empty() && !c.magnet.is_empty() {
                 prev.magnet = c.magnet;

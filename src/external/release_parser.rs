@@ -170,6 +170,8 @@ pub struct RankedCandidate {
     pub kind: String,
     pub title: String,
     pub filename: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_name: String,
     pub info_hash: String,
     pub magnet: String,
     pub direct_url: String,
@@ -1356,6 +1358,7 @@ pub fn rank_candidates(
                 kind: c.kind,
                 title: c.title,
                 filename: c.filename,
+                release_name: c.release_name,
                 info_hash: c.info_hash,
                 magnet: c.magnet,
                 direct_url: c.direct_url,
