@@ -2119,6 +2119,183 @@ mod tests {
         handle.abort();
     }
 
+    /// A node whose library listing waits for `release`, as one with an unreachable followed
+    /// channel does.
+    struct StalledListingNode {
+        entries: Vec<Entry>,
+        release: tokio::sync::watch::Receiver<bool>,
+        search_calls: AtomicUsize,
+    }
+
+    impl ExternalNode for StalledListingNode {
+        fn search<'a>(
+            &'a self,
+            _id: Option<&'a str>,
+            _opts: SearchOptions,
+        ) -> BoxFuture<'a, Result<Vec<Entry>, String>> {
+            self.search_calls.fetch_add(1, Ordering::SeqCst);
+            let mut release = self.release.clone();
+            Box::pin(async move {
+                release.wait_for(|released| *released).await.ok();
+                Ok(self.entries.clone())
+            })
+        }
+        fn search_global<'a>(
+            &'a self,
+            _query: &'a str,
+            _id: Option<&'a str>,
+            _limit: usize,
+            _background: bool,
+        ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn open_uri<'a>(
+            &'a self,
+            _uri: &'a str,
+            _join_source: bool,
+        ) -> BoxFuture<'a, Result<OpenUri, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+        fn private_routing(&self) -> bool {
+            false
+        }
+        fn meta(&self) -> Option<Arc<dyn super::super::ExternalMeta>> {
+            None
+        }
+        fn vault_locked(&self) -> BoxFuture<'static, bool> {
+            Box::pin(async { false })
+        }
+        fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
+            Box::pin(async { Ok(AccountState::default()) })
+        }
+        fn account_put(
+            &self,
+            _key: String,
+            _value: Value,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A Cinemeta stand-in that answers every request after 150 ms and records when.
+    async fn delayed_cinemeta() -> (
+        String,
+        Arc<Mutex<Vec<Instant>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let answered = Arc::new(Mutex::new(Vec::new()));
+        let answered_srv = Arc::clone(&answered);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let answered = Arc::clone(&answered_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let answered = Arc::clone(&answered);
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            lock(&answered).push(Instant::now());
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                                json!({
+                                    "metas": [
+                                        { "id": "tt0068149", "type": "series", "name": "The Waltons", "releaseInfo": "1972-1981" },
+                                        { "id": "tt0133093", "type": "series", "name": "Saved Show" }
+                                    ]
+                                })
+                                .to_string(),
+                            ))))
+                        }
+                    });
+                    http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                        .ok();
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), answered, handle)
+    }
+
+    #[tokio::test]
+    async fn catalog_results_arrive_within_a_second_while_the_library_listing_never_finishes() {
+        let (cinemeta, answered, handle) = delayed_cinemeta().await;
+        let (release, released) = tokio::sync::watch::channel(false);
+        let node = Arc::new(StalledListingNode {
+            entries: vec![mk_entry("imdb:tt0133093:s01e01", true)],
+            release: released,
+            search_calls: AtomicUsize::new(0),
+        });
+        let getter_node: Arc<dyn ExternalNode> = node.clone();
+        let svc = CatalogService::new(true)
+            .with_node_getter(Arc::new(move || Some(Arc::clone(&getter_node))));
+        let settings = StaticSettings {
+            cinemeta,
+            p2p_only: false,
+        };
+        let query = || CatalogBrowseQuery {
+            media_type: "series".to_owned(),
+            query: "waltons".to_owned(),
+            ..Default::default()
+        };
+
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(3),
+            svc.browse(query(), Some(node.as_ref()), &settings),
+        )
+        .await
+        .ok();
+        let arrived = Instant::now();
+        let fresh = fresh.expect("a fresh search must not wait for the library listing");
+        let since_answer = arrived.duration_since(lock(&answered)[0]);
+        assert!(
+            since_answer < Duration::from_secs(1),
+            "results came {since_answer:?} after the catalog answered"
+        );
+        assert_eq!(fresh.source, "cinemeta");
+        assert_eq!(fresh.items[0].title, "The Waltons");
+        assert!(
+            !fresh.items[1].in_library,
+            "no badge is invented without a listing"
+        );
+
+        let started = Instant::now();
+        let cached = tokio::time::timeout(
+            Duration::from_secs(3),
+            svc.browse(query(), Some(node.as_ref()), &settings),
+        )
+        .await
+        .expect("a cached search must not wait for the library listing");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(cached.items[0].title, "The Waltons");
+        assert_eq!(
+            node.search_calls.load(Ordering::SeqCst),
+            1,
+            "searches share the one listing that is still running"
+        );
+
+        // The listing lands later: the next search carries its badges.
+        release.send_replace(true);
+        let badged = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                let res = svc.browse(query(), Some(node.as_ref()), &settings).await;
+                if res.items[1].in_library {
+                    break res;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("badges from the finished listing");
+        assert!(badged.items[1].saved_locally);
+        assert_eq!(badged.items[1].library_copies, 1);
+
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn cinemeta_titles_are_written_through_to_the_node_meta_cache() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
