@@ -3734,6 +3734,68 @@ mod tests {
         }
     }
 
+    /// Owner case `Weeds S01E01`: a fast indexer's exact episode comes back at once and ranks
+    /// first, above a cached-quality near-match, while a stalled indexer is still pending.
+    #[tokio::test]
+    async fn release_search_answers_fast_sources_first_with_the_exact_title_on_top() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        if req.uri().path() == "/slow" {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        let xml = r#"<rss><channel>
+                            <item><title>Weed.Nation.S01E01.2160p.WEB-DL.DDP5.1.x265</title>
+                              <torznab:attr name="infohash" value="5555555555555555555555555555555555555555"/>
+                              <torznab:attr name="seeders" value="1100"/></item>
+                            <item><title>Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264</title>
+                              <torznab:attr name="infohash" value="4444444444444444444444444444444444444444"/>
+                              <torznab:attr name="seeders" value="12"/></item>
+                            </channel></rss>"#;
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(xml))))
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let host = ExternalHost::open(ExternalOptions {
+            storage: dir.path().to_path_buf(),
+            node: Arc::new(|| None),
+            acquirer: Arc::new(|| None),
+            settings: Arc::new(DefaultExternalSettings),
+            native_torrent_resolver: None,
+            allow_private_urls: true,
+            onchange: None,
+        });
+        host.update_config(json!({ "indexers": [
+            { "type": "torznab", "name": "fast", "url": format!("http://127.0.0.1:{port}/fast") },
+            { "type": "torznab", "name": "slow", "url": format!("http://127.0.0.1:{port}/slow") }
+        ] }))
+        .await
+        .expect("config");
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            host.search_streams(json!({ "query": "Weeds S01E01", "partial": true })),
+        )
+        .await
+        .expect("search timeout")
+        .expect("search ok");
+        let took = started.elapsed();
+        assert!(
+            res.candidates.first().is_some_and(|c| c.public.title.starts_with("Weeds.S01E01")),
+            "first was {:?}",
+            res.candidates.first().map(|c| &c.public.title)
+        );
+        assert!(took < Duration::from_secs(3), "fast source waited {took:?}");
+    }
+
     #[tokio::test]
     async fn resolve_play_does_not_duplicate_global_search() {
         let dir = tempfile::tempdir().expect("tempdir");
