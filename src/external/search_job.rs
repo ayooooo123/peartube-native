@@ -86,6 +86,8 @@ struct Shared {
     can_ask_external: bool,
     allow_private_urls: bool,
     timeouts: SearchTimeouts,
+    /// The search budget's end: max(peer, indexer + `DEADLINE_SLACK`) after the start.
+    ends_at: Instant,
     state: Mutex<State>,
     version: watch::Sender<u64>,
 }
@@ -169,6 +171,7 @@ impl UnifiedSearch {
             can_ask_external,
             allow_private_urls,
             timeouts,
+            ends_at: Instant::now() + timeouts.peer.max(timeouts.indexer + DEADLINE_SLACK),
             state: Mutex::new(State::default()),
             version,
         });
@@ -313,18 +316,29 @@ impl UnifiedSearch {
             r.info_hash = h;
             fresh.push(r);
         }
-        if fresh.is_empty() {
+        // A cache check gets only the time left in the search budget; none starts once it is spent.
+        let left = self
+            .shared
+            .timeouts
+            .cache
+            .min(self.shared.ends_at.saturating_duration_since(Instant::now()));
+        if fresh.is_empty() || left.is_zero() {
             return;
         }
         add_pending(s, "Debrid cache");
         let job = self.clone();
-        tokio::spawn(async move { job.run_cache(fresh).await });
+        tokio::spawn(async move { job.run_cache(fresh, left).await });
     }
 
-    async fn run_cache(&self, fresh: Vec<Candidate>) {
+    async fn run_cache(&self, fresh: Vec<Candidate>, left: Duration) {
         let sh = &self.shared;
-        let ms = u64::try_from(sh.timeouts.cache.as_millis()).unwrap_or(u64::MAX);
-        let out = check_debrid_cache(&sh.cfg.debrid, fresh, ms, sh.allow_private_urls).await;
+        let ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+        let out = tokio::time::timeout(
+            left,
+            check_debrid_cache(&sh.cfg.debrid, fresh, ms, sh.allow_private_urls),
+        )
+        .await
+        .unwrap_or_default();
         sh.finish("Debrid cache", |s| {
             for c in out {
                 if c.cached && !c.cached_providers.is_empty() {
