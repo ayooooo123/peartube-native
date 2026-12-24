@@ -3222,6 +3222,210 @@ mod tests {
         handle.abort();
     }
 
+    type AcquirePosts = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
+    /// A home relay that records each `POST /v1/acquire` (authorization, body) and queues a job.
+    async fn fake_home_relay() -> (u16, AcquirePosts, tokio::task::JoinHandle<()>) {
+        let posts: AcquirePosts = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv_posts = Arc::clone(&posts);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let posts = Arc::clone(&srv_posts);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let posts = Arc::clone(&posts);
+                        async move {
+                            let acquire =
+                                req.method() == Method::POST && req.uri().path() == "/v1/acquire";
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let body = req.into_body().collect().await.expect("body").to_bytes();
+                            let resp = if acquire {
+                                let val = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                                lock(&posts).push((auth, val));
+                                Response::new(Full::new(Bytes::from(
+                                    json!({"jobId": "relay-job-1", "status": "queued"}).to_string(),
+                                )))
+                            } else {
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .expect("resp")
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (port, posts, handle)
+    }
+
+    async fn host_with_relay(
+        dir: &std::path::Path,
+        port: u16,
+        enabled: bool,
+    ) -> (Arc<ExternalHost>, Arc<MockAcquirer>) {
+        let acquirer = Arc::new(MockAcquirer::new());
+        let acq_getter: AcquirerGetter = {
+            let a = Arc::clone(&acquirer);
+            Arc::new(move || Some(Arc::clone(&a) as Arc<dyn ExternalAcquirer>))
+        };
+        let host = ExternalHost::open(ExternalOptions {
+            storage: dir.to_path_buf(),
+            node: Arc::new(|| None),
+            acquirer: acq_getter,
+            settings: Arc::new(DefaultExternalSettings),
+            native_torrent_resolver: None,
+            allow_private_urls: true,
+            onchange: None,
+        });
+        host.update_config(json!({
+            "homeRelay": {
+                "enabled": enabled,
+                "url": format!("http://127.0.0.1:{port}"),
+                "apiToken": "relay-tok"
+            }
+        }))
+        .await
+        .expect("config");
+        (host, acquirer)
+    }
+
+    const DISCOVER_PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    const DISCOVER_CLIP: &str = "clip:0123456789abcdef";
+
+    #[tokio::test]
+    async fn relay_save_of_a_page_url_with_no_token_posts_the_page_to_the_home_relay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, posts, handle) = fake_home_relay().await;
+        let (host, acquirer) = host_with_relay(dir.path(), port, true).await;
+        let out = tokio::time::timeout(
+            TEST_TIMEOUT,
+            host.save_to_peartube(json!({
+                "url": DISCOVER_PAGE, "id": DISCOVER_CLIP, "title": "A video", "target": "relay"
+            })),
+        )
+        .await
+        .expect("save timeout");
+        {
+            let posts = lock(&posts);
+            assert_eq!(posts.len(), 1, "one POST /v1/acquire");
+            assert_eq!(
+                posts[0].1,
+                json!({
+                    "id": DISCOVER_CLIP,
+                    "title": "A video",
+                    "source": { "url": DISCOVER_PAGE, "page": true, "audio": false },
+                    "private": false
+                })
+            );
+            assert_eq!(posts[0].0.as_deref(), Some("Bearer relay-tok"));
+        }
+        let out = out.expect("relay save");
+        assert_eq!(out.target, "relay");
+        assert_eq!(out.job["jobId"], "relay-job-1");
+        assert!(lock(&acquirer.calls).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_save_of_a_page_url_with_the_relay_switched_off_is_refused_before_any_post() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, posts, handle) = fake_home_relay().await;
+        let (host, acquirer) = host_with_relay(dir.path(), port, false).await;
+        let err = host
+            .save_to_peartube(json!({
+                "url": DISCOVER_PAGE, "id": DISCOVER_CLIP, "title": "A video", "target": "relay"
+            }))
+            .await
+            .expect_err("switched-off relay refuses");
+        assert_eq!(
+            (err.status, err.message.as_str()),
+            (400, "Home relay is not enabled or configured")
+        );
+        assert!(lock(&posts).is_empty());
+        assert!(lock(&acquirer.calls).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn local_save_with_no_token_still_needs_a_stream_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, posts, handle) = fake_home_relay().await;
+        let (host, acquirer) = host_with_relay(dir.path(), port, true).await;
+        let err = host
+            .save_to_peartube(json!({
+                "url": DISCOVER_PAGE, "id": DISCOVER_CLIP, "title": "A video", "target": "local"
+            }))
+            .await
+            .expect_err("no token");
+        assert_eq!(
+            (err.status, err.message.as_str()),
+            (400, "No stream token or candidateId provided")
+        );
+        assert!(lock(&posts).is_empty());
+        assert!(lock(&acquirer.calls).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_save_with_a_stream_token_posts_the_stream_url_as_before() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, posts, handle) = fake_home_relay().await;
+        let (host, _) = host_with_relay(dir.path(), port, true).await;
+        let token = host.register_stream_token(
+            ResolvedStream::Http {
+                url: "https://cdn.example.com/movie.mkv".to_owned(),
+                headers: Vec::new(),
+                filename: "movie.mkv".to_owned(),
+                size_bytes: 100,
+                provider: "direct".to_owned(),
+            },
+            CachedMeta {
+                id: "imdb:tt0133093".to_owned(),
+                imdb_id: "tt0133093".to_owned(),
+                media_type: "movie".to_owned(),
+                season: None,
+                episode: None,
+                title: "Matrix".to_owned(),
+                year: None,
+            },
+        );
+        let out = host
+            .save_to_peartube(json!({
+                "token": token, "url": DISCOVER_PAGE, "id": "imdb:tt0133093",
+                "title": "Matrix", "target": "relay"
+            }))
+            .await
+            .expect("relay save");
+        {
+            let posts = lock(&posts);
+            assert_eq!(posts.len(), 1);
+            assert_eq!(
+                posts[0].1,
+                json!({
+                    "id": "imdb:tt0133093",
+                    "title": "Matrix",
+                    "source": { "url": "https://cdn.example.com/movie.mkv" },
+                    "private": false
+                })
+            );
+            assert_eq!(posts[0].0.as_deref(), Some("Bearer relay-tok"));
+        }
+        assert_eq!(out.target, "relay");
+        assert_eq!(out.job["jobId"], "relay-job-1");
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn private_routing_fail_closed_and_override() {
         let dir = tempfile::tempdir().expect("tempdir");
