@@ -3049,6 +3049,16 @@ impl CatalogBlobs for BlobOps {
         self.blobs().is_some_and(|blobs| blobs.is_owned_blob(blob))
     }
 
+    fn owns_whole(&self, entry: &Announce) -> bool {
+        let end = entry
+            .blob
+            .block_offset
+            .saturating_add(entry.blob.block_length);
+        parse_hex32(&entry.blobs)
+            .and_then(|blob| self.blobs()?.owned(&blob))
+            .is_some_and(|meta| meta.length >= end)
+    }
+
     fn slot_contains(&self, blob: &[u8; 32]) -> bool {
         self.blobs()
             .is_some_and(|blobs| blobs.slot_keys().contains(blob))

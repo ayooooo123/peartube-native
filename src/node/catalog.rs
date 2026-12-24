@@ -89,6 +89,10 @@ impl EntryUsage {
 /// What the catalog asks of the blob store.
 pub trait CatalogBlobs: Send + Sync {
     fn owned(&self, blob: &[u8; 32]) -> bool;
+    /// Whether this node wrote the core and it reaches the end of the entry. A cut-short write does not.
+    fn owns_whole(&self, _entry: &Announce) -> bool {
+        false
+    }
     /// `blobs.entryHealth(entry)`: what is already open here, from memory only.
     fn entry_health(&self, _entry: &Announce) -> EntryHealth {
         EntryHealth::default()
@@ -704,8 +708,8 @@ impl Catalog {
             let private_entry = item.entry.get("wrappedKey").is_some();
             let locked = private_entry && !self.blobs.resolve_video_key(&item.source, &announce);
             let blob = parse_hex32(&announce.blobs).unwrap_or_default();
-            let owned = self.blobs.owned(&blob);
-            let usage = if owned {
+            let whole = self.blobs.owns_whole(&announce);
+            let usage = if whole {
                 EntryUsage {
                     bytes: announce.size,
                     ..Default::default()
@@ -714,10 +718,10 @@ impl Catalog {
                 self.blobs.entry_usage(&blob, &announce).await
             };
             let cached = usage.bytes;
-            if !owned && announce.size > 0 && cached > 0 && cached >= announce.size {
+            if announce.size > 0 && cached >= announce.size && !self.blobs.owned(&blob) {
                 self.blobs.offer_copy(&blob);
             }
-            let local = owned
+            let local = whole
                 || ((self.blobs.slot_contains(&blob) || self.blobs.is_held(&blob))
                     && announce.size > 0
                     && cached >= announce.size);
