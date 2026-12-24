@@ -94,11 +94,17 @@ const PART: i64 = 1;
 
 fn is_year(w: &str) -> bool {
     let b = w.as_bytes();
-    b.len() == 4 && (b.starts_with(b"19") || b.starts_with(b"20")) && b[2..].iter().all(u8::is_ascii_digit)
+    b.len() == 4
+        && (b.starts_with(b"19") || b.starts_with(b"20"))
+        && b[2..].iter().all(u8::is_ascii_digit)
 }
 
 fn required(ws: &[String]) -> Vec<&str> {
-    let core: Vec<&str> = ws.iter().map(String::as_str).filter(|w| !is_year(w)).collect();
+    let core: Vec<&str> = ws
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_year(w))
+        .collect();
     if core.is_empty() {
         ws.iter().map(String::as_str).collect()
     } else {
@@ -152,7 +158,11 @@ pub fn rank_title(title: &str, ws: &[String]) -> i64 {
     };
     let mut year = 0;
     if !only_years {
-        let asked: Vec<&str> = ws.iter().map(String::as_str).filter(|w| is_year(w)).collect();
+        let asked: Vec<&str> = ws
+            .iter()
+            .map(String::as_str)
+            .filter(|w| is_year(w))
+            .collect();
         if !asked.is_empty() {
             let mut has = all.iter().filter(|w| is_year(w)).peekable();
             if all.iter().any(|w| is_year(w) && asked.contains(w)) {
@@ -185,7 +195,10 @@ mod relevance_tests {
         assert_eq!(rank("Weeds 2010", "weeds 2005"), 4900);
         assert_eq!(rank("The Office", "office"), 5000);
         assert_eq!(rank("Schindler’s List", "schindler's list"), 5000);
-        assert!(matches_words(&fold("Weeds S01E01 imdb:tt0439100"), &words("weeds 2005")));
+        assert!(matches_words(
+            &fold("Weeds S01E01 imdb:tt0439100"),
+            &words("weeds 2005")
+        ));
         assert!(!matches_words(&fold("Tumbleweeds"), &words("weeds s01e01")));
     }
 }

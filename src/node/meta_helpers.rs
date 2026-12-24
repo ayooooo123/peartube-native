@@ -299,7 +299,11 @@ pub fn meta_query_words(query: &str) -> Vec<String> {
 
 /// Whether a bucket hit answers every query word, over its title, subtitle and year.
 pub fn bucket_hit_matches(hit: &MetaIndexHit, ws: &[String]) -> bool {
-    let year = if hit.year > 0 { hit.year.to_string() } else { String::new() };
+    let year = if hit.year > 0 {
+        hit.year.to_string()
+    } else {
+        String::new()
+    };
     crate::search::matches_words(
         &crate::search::fold(&format!("{} {} {}", hit.title, hit.subtitle, year)),
         ws,
@@ -325,7 +329,11 @@ where
     use futures_util::stream::{FuturesUnordered, StreamExt};
     let mut pending: FuturesUnordered<_> = reads
         .into_iter()
-        .map(|read| async move { tokio::time::timeout(timeout, read).await.unwrap_or_default() })
+        .map(|read| async move {
+            tokio::time::timeout(timeout, read)
+                .await
+                .unwrap_or_default()
+        })
         .collect();
     let mut out = Vec::new();
     let mut deadline: Option<tokio::time::Instant> = None;
@@ -2094,8 +2102,16 @@ mod tests {
         ];
         for q in ["weeds", "Weeds 2005"] {
             let got = ranked(&bucket, q);
-            assert_eq!(got.first().map(String::as_str), Some("Weeds"), "{q}: {got:?}");
-            assert_eq!(got.get(1).map(String::as_str), Some("Weeds of Wrath"), "{q}");
+            assert_eq!(
+                got.first().map(String::as_str),
+                Some("Weeds"),
+                "{q}: {got:?}"
+            );
+            assert_eq!(
+                got.get(1).map(String::as_str),
+                Some("Weeds of Wrath"),
+                "{q}"
+            );
         }
     }
 
@@ -2105,8 +2121,10 @@ mod tests {
         let slow = Box::pin(async {
             tokio::time::sleep(Duration::from_secs(2)).await;
             vec![1]
-        }) as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
-        let fast = Box::pin(async { vec![2] }) as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
+        })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
+        let fast = Box::pin(async { vec![2] })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
         let started = std::time::Instant::now();
         let got = gather_sources(
             vec![slow, fast],
@@ -2114,7 +2132,11 @@ mod tests {
             Duration::from_millis(100),
         )
         .await;
-        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(got, [vec![2]]);
     }
 

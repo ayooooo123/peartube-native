@@ -36,16 +36,15 @@ use crate::meta_wire::{
     MetaSearchSnapshot, MetaShardEntry, art_hash_hex, art_mime_from_code, canonical_meta_id,
     decode_art_ptr, decode_card, decode_detail, decode_index_bucket, decode_list,
     decode_search_snapshot, decode_shard_entry, encode_card, encode_detail, encode_index_bucket,
-    encode_list, encode_meta_op, meta_discovery_topic,
-    shard_index_for_hash_hex,
+    encode_list, encode_meta_op, meta_discovery_topic, shard_index_for_hash_hex,
 };
 use crate::node::key_order::KeyOrder;
 use crate::node::meta_helpers::{
     ArtDiskCache, CacheLocalMetaInput, CacheLocalMetaResult, MAX_BUCKET_CAP, MetaApply, MetaBatch,
     MetaBatchHook, MetaCardWithSource, MetaDetailWithSource, MetaGrantResult, MetaListWithCards,
     MetaRevokeResult, MetaSearchHit, MetaSourceInfo, MetaSourceSpec, ResolvedArt, StoredArt,
-    as_mime_code, build_lists_and_buckets, cache_local_meta, is_removable_key,
-    bucket_hit_matches, bucket_hit_rank, bucket_prefixes, gather_sources, manifest_key_for_key_pair,
+    as_mime_code, bucket_hit_matches, bucket_hit_rank, bucket_prefixes, build_lists_and_buckets,
+    cache_local_meta, gather_sources, is_removable_key, manifest_key_for_key_pair,
     meta_query_words, now_unix_ms, pad5, parse_hex32, parse_meta_spec,
 };
 use crate::node::meta_tombstones::{MetaCacheLimits, MetaCacheOptions, MetaCaches};
@@ -2023,8 +2022,10 @@ impl MetaStore {
                         })
                     });
                     let mut out = Vec::new();
-                    for (cur_kind, bucket) in
-                        futures_util::future::join_all(gets).await.into_iter().flatten()
+                    for (cur_kind, bucket) in futures_util::future::join_all(gets)
+                        .await
+                        .into_iter()
+                        .flatten()
                     {
                         for hit in bucket.hits {
                             if bucket_hit_matches(&hit, ws) {
