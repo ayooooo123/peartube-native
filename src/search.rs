@@ -945,7 +945,7 @@ impl Inner {
             })
             .map(|offer| (rank_title(&offer.entry.title, &ws), offer))
             .collect();
-        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut hits = Vec::new();
         for (_, offer) in found {
             let uri = format_watch_uri(&watch_entry(&offer.entry), "", "");

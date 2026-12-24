@@ -176,33 +176,6 @@ pub fn rank_title(title: &str, ws: &[String]) -> i64 {
     level * 1000 + year * 100 - extra
 }
 
-#[cfg(test)]
-mod relevance_tests {
-    use super::*;
-
-    fn rank(title: &str, q: &str) -> i64 {
-        rank_title(title, &words(q))
-    }
-
-    /// The owner's `weeds` cases, levels as the JS rules (`rankTitle`) define them.
-    #[test]
-    fn weeds_levels_match_the_js_rules() {
-        assert_eq!(rank("Weeds", "weeds"), 5000);
-        assert_eq!(rank("Weeds S01E01", "weeds"), 3999);
-        assert_eq!(rank("In the Weeds", "weeds"), 2998);
-        assert_eq!(rank("Tumbleweeds", "weeds"), 1000);
-        assert_eq!(rank("Weeds (2005)", "weeds 2005"), 5100);
-        assert_eq!(rank("Weeds 2010", "weeds 2005"), 4900);
-        assert_eq!(rank("The Office", "office"), 5000);
-        assert_eq!(rank("Schindler’s List", "schindler's list"), 5000);
-        assert!(matches_words(
-            &fold("Weeds S01E01 imdb:tt0439100"),
-            &words("weeds 2005")
-        ));
-        assert!(!matches_words(&fold("Tumbleweeds"), &words("weeds s01e01")));
-    }
-}
-
 /// `validId`: a lowercased catalog id of at most 80 characters.
 pub(super) fn valid_id(mid: Option<&str>) -> Option<String> {
     let mid = mid?;
@@ -309,4 +282,31 @@ pub(super) fn holders_in<'a>(
         .take(HOLDERS_PER_FILE)
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod relevance_tests {
+    use super::*;
+
+    fn rank(title: &str, q: &str) -> i64 {
+        rank_title(title, &words(q))
+    }
+
+    /// The owner's `weeds` cases, levels as the JS rules (`rankTitle`) define them.
+    #[test]
+    fn weeds_levels_match_the_js_rules() {
+        assert_eq!(rank("Weeds", "weeds"), 5000);
+        assert_eq!(rank("Weeds S01E01", "weeds"), 3999);
+        assert_eq!(rank("In the Weeds", "weeds"), 2998);
+        assert_eq!(rank("Tumbleweeds", "weeds"), 1000);
+        assert_eq!(rank("Weeds (2005)", "weeds 2005"), 5100);
+        assert_eq!(rank("Weeds 2010", "weeds 2005"), 4900);
+        assert_eq!(rank("The Office", "office"), 5000);
+        assert_eq!(rank("Schindler’s List", "schindler's list"), 5000);
+        assert!(matches_words(
+            &fold("Weeds S01E01 imdb:tt0439100"),
+            &words("weeds 2005")
+        ));
+        assert!(!matches_words(&fold("Tumbleweeds"), &words("weeds s01e01")));
+    }
 }
