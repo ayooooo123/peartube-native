@@ -89,6 +89,9 @@ pub struct Candidate {
     pub kind: String,
     pub title: String,
     pub filename: String,
+    /// The P2P hit's release name (`releaseName`); ranking reads it before the title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_name: String,
     pub info_hash: String,
     #[serde(default)]
     pub magnet: String,
@@ -167,6 +170,8 @@ pub struct RankedCandidate {
     pub kind: String,
     pub title: String,
     pub filename: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_name: String,
     pub info_hash: String,
     pub magnet: String,
     pub direct_url: String,
@@ -189,6 +194,9 @@ pub struct RankedCandidate {
     pub parsed: ParsedRelease,
     pub badges: Vec<String>,
     pub score: i64,
+    /// `match_relevance` to the search, 0..15.
+    #[serde(default)]
+    pub relevance: u32,
     pub rejected: bool,
     pub rejected_reason: String,
     pub score_breakdown: Vec<ScoreBreakdownItem>,
@@ -213,6 +221,8 @@ pub struct PublicCandidate {
     pub parsed: ParsedRelease,
     pub badges: Vec<String>,
     pub score: i64,
+    #[serde(default)]
+    pub relevance: u32,
     pub rejected: bool,
     pub rejected_reason: String,
     pub score_breakdown: Vec<ScoreBreakdownItem>,
@@ -237,6 +247,7 @@ impl RankedCandidate {
             parsed: self.parsed.clone(),
             badges: self.badges.clone(),
             score: self.score,
+            relevance: self.relevance,
             rejected: self.rejected,
             rejected_reason: self.rejected_reason.clone(),
             score_breakdown: self.score_breakdown.clone(),
@@ -594,37 +605,49 @@ fn parse_u32_bytes(slice: &[u8]) -> Option<u32> {
     std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
 }
 
-fn detect_season_episode(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
-    // 1) \bS(\d{1,2})E(\d{1,3})\b
+/// `\bS(\d{1,2})[ ._-]?E(\d{1,3})(?![0-9])`, case-insensitive: `S01E01`, `S01 E01`, and the
+/// first episode of `S01E01E02` / `S01E01-E02`.
+pub(crate) fn find_sxxeyy(bytes: &[u8]) -> Option<(Option<u32>, Option<u32>)> {
     for idx in 0..bytes.len() {
-        if (idx == 0 || !is_word_byte(bytes[idx - 1])) && matches!(bytes[idx], b's' | b'S') {
-            let mut p = idx + 1;
-            let s_start = p;
-            while p < bytes.len() && p - s_start < 2 && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
-            if p > s_start && p < bytes.len() && matches!(bytes[p], b'e' | b'E') {
-                p += 1;
-                let e_start = p;
-                while p < bytes.len() && p - e_start < 3 && bytes[p].is_ascii_digit() {
-                    p += 1;
-                }
-                if p > e_start
-                    && (p == bytes.len() || !is_word_byte(bytes[p]))
-                    && let (Some(s), Some(e)) = (
-                        parse_u32_bytes(bytes.get(s_start..p.min(s_start + 2)).unwrap_or(&[])),
-                        parse_u32_bytes(bytes.get(e_start..p).unwrap_or(&[])),
-                    )
-                {
-                    let _ = s;
-                    if let Some(s_val) =
-                        parse_u32_bytes(bytes.get(s_start..e_start - 1).unwrap_or(&[]))
-                    {
-                        return (Some(s_val), Some(e));
-                    }
-                }
-            }
+        if !((idx == 0 || !is_word_byte(bytes[idx - 1])) && matches!(bytes[idx], b's' | b'S')) {
+            continue;
         }
+        let s_start = idx + 1;
+        let mut p = s_start;
+        while p < bytes.len() && p - s_start < 2 && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == s_start {
+            continue;
+        }
+        let s_end = p;
+        if p < bytes.len() && matches!(bytes[p], b' ' | b'.' | b'_' | b'-') {
+            p += 1;
+        }
+        if p >= bytes.len() || !matches!(bytes[p], b'e' | b'E') {
+            continue;
+        }
+        let e_start = p + 1;
+        p = e_start;
+        while p < bytes.len() && p - e_start < 3 && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == e_start || (p < bytes.len() && bytes[p].is_ascii_digit()) {
+            continue;
+        }
+        if let (Some(s), Some(e)) = (
+            parse_u32_bytes(&bytes[s_start..s_end]),
+            parse_u32_bytes(&bytes[e_start..p]),
+        ) {
+            return Some((Some(s), Some(e)));
+        }
+    }
+    None
+}
+
+fn detect_season_episode(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    if let Some(se) = find_sxxeyy(bytes) {
+        return se;
     }
 
     // 2) \b(\d{1,2})x(\d{1,3})\b
@@ -689,26 +712,6 @@ fn detect_season_episode(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
-fn detect_year(bytes: &[u8]) -> Option<u32> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    for idx in 0..=bytes.len() - 4 {
-        let lead_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
-        let trail_ok = idx + 4 == bytes.len() || !is_word_byte(bytes[idx + 4]);
-        if !lead_ok || !trail_ok {
-            continue;
-        }
-        if let Some(chunk) = bytes.get(idx..idx + 4)
-            && chunk.iter().all(|b| b.is_ascii_digit())
-            && ((chunk[0] == b'1' && chunk[1] == b'9') || (chunk[0] == b'2' && chunk[1] == b'0'))
-        {
-            return parse_u32_bytes(chunk);
-        }
-    }
-    None
-}
-
 fn detect_release_group(raw: &str) -> String {
     let trimmed = js_trim(raw);
     let mut clean = trimmed;
@@ -753,7 +756,7 @@ pub fn parse_release(title: &str, extra: &str) -> ParsedRelease {
     let audio = detect_audio(bytes).to_owned();
     let channels = detect_channels(bytes).to_owned();
     let (season, episode) = detect_season_episode(bytes);
-    let year = detect_year(bytes);
+    let year = split_release_title(if title.is_empty() { extra } else { title }).year;
     let is_sample = has_word(bytes, b"sample");
     let is_3d = has_any_word(bytes, &[b"3d", b"hsbs", b"sbs", b"hou"]);
     let is_cam = source == "CAM";
@@ -979,20 +982,383 @@ pub fn score_candidate(candidate: &Candidate, ranking: &RankingConfig) -> ScoreR
     }
 }
 
+// ---- Query relevance (`matchRelevance`) ----------------------------------------------------
+// A release name is `<title> [year] <SxxEyy | Season N | quality tags…> -GROUP`. Relevance
+// compares the title part, as words, with the searched words, so an exact title ranks above
+// releases that only contain a searched word (`weeds` vs `Tumbleweeds`, `Weed Wars`) whatever
+// their seeders or quality.
+
+const RELEASE_TAGS: &[&str] = &[
+    "2160p",
+    "1440p",
+    "1080p",
+    "1080i",
+    "720p",
+    "576p",
+    "480p",
+    "360p",
+    "4k",
+    "uhd",
+    "fhd",
+    "sdr",
+    "hdr",
+    "hdr10",
+    "hdr10plus",
+    "dovi",
+    "hlg",
+    "bluray",
+    "bdrip",
+    "brrip",
+    "bdremux",
+    "remux",
+    "webdl",
+    "webrip",
+    "hdtv",
+    "pdtv",
+    "sdtv",
+    "dvdrip",
+    "dvdscr",
+    "hdrip",
+    "tvrip",
+    "x264",
+    "x265",
+    "h264",
+    "h265",
+    "hevc",
+    "av1",
+    "xvid",
+    "divx",
+    "10bit",
+    "8bit",
+    "aac",
+    "ac3",
+    "eac3",
+    "ddp",
+    "ddp5",
+    "dts",
+    "truehd",
+    "atmos",
+    "flac",
+    "proper",
+    "repack",
+    "rerip",
+    "complete",
+    "multi",
+    "internal",
+    "extended",
+    "unrated",
+    "remastered",
+    "amzn",
+    "dsnp",
+    "hmax",
+    "atvp",
+    "hdcam",
+    "hdts",
+    "telesync",
+    "mkv",
+    "mp4",
+    "avi",
+];
+
+/// `LEADING_GROUPS`: leading `[..]`, `(..)` or `【..】` groups.
+fn strip_leading_groups(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        let t = rest.trim_start();
+        let Some(open) = t.chars().next().filter(|c| matches!(c, '[' | '(' | '【')) else {
+            return rest;
+        };
+        let inner = t.strip_prefix(open).unwrap_or(t);
+        let Some((_, after)) = inner.split_once([']', ')', '】']) else {
+            return rest;
+        };
+        rest = after;
+    }
+}
+
+/// `releaseWords`: NFKD without combining accents, lowercase, `'’`` dropped, `&` read as
+/// `and`, split at anything but letters and numbers.
+pub fn release_words(text: &str) -> Vec<String> {
+    use icu_normalizer::DecomposingNormalizerBorrowed;
+    use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
+    let mut cleaned = String::with_capacity(text.len());
+    for c in
+        DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(strip_leading_groups(text).chars())
+    {
+        if matches!(c, '\u{0300}'..='\u{036F}') {
+            continue;
+        }
+        cleaned.extend(c.to_lowercase());
+    }
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for c in cleaned.chars() {
+        match c {
+            '\'' | '’' | '`' => {}
+            '&' => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                out.push("and".to_owned());
+            }
+            _ => {
+                let cat = GeneralCategory::for_char(c);
+                if GeneralCategoryGroup::Letter.contains(cat)
+                    || GeneralCategoryGroup::Number.contains(cat)
+                {
+                    word.push(c);
+                } else if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+fn is_se_token(w: &str) -> bool {
+    let b = w.as_bytes();
+    let digits = |s: &[u8], min: usize, max: usize| {
+        (min..=max).contains(&s.len()) && s.iter().all(u8::is_ascii_digit)
+    };
+    if let Some(rest) = b.strip_prefix(b"s") {
+        // s\d{1,2}(e\d{1,3})*
+        let n = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=2).contains(&n) {
+            return false;
+        }
+        let mut r = &rest[n..];
+        while !r.is_empty() {
+            let Some(after) = r.strip_prefix(b"e") else {
+                return false;
+            };
+            let m = after.iter().take_while(|c| c.is_ascii_digit()).count();
+            if !(1..=3).contains(&m) {
+                return false;
+            }
+            r = &after[m..];
+        }
+        return true;
+    }
+    if let Some(rest) = b.strip_prefix(b"e") {
+        return digits(rest, 1, 3);
+    }
+    if let Some(x) = b.iter().position(|&c| c == b'x') {
+        return digits(&b[..x], 1, 2) && digits(&b[x + 1..], 1, 3);
+    }
+    false
+}
+
+fn is_year_token(w: &str) -> bool {
+    let b = w.as_bytes();
+    b.len() == 4
+        && (b.starts_with(b"19") || b.starts_with(b"20"))
+        && b[2..].iter().all(u8::is_ascii_digit)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseTitle {
+    pub title: Vec<String>,
+    pub year: Option<u32>,
+}
+
+/// `splitReleaseTitle`: the words before the year, episode or quality tags, and the year. A year
+/// in first place is the title (`2012`); of several years before the tags the last is the release
+/// year (`Blade.Runner.2049.2017` → `blade runner 2049`, 2017).
+pub fn split_release_title(text: &str) -> ReleaseTitle {
+    let mut words = release_words(text);
+    let mut cut = words.len();
+    for i in 1..words.len() {
+        let w = words[i].as_str();
+        if is_se_token(w)
+            || RELEASE_TAGS.contains(&w)
+            || (w == "season"
+                && words
+                    .get(i + 1)
+                    .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())))
+        {
+            cut = i;
+            break;
+        }
+    }
+    let year_at = (1..cut).rev().find(|&i| is_year_token(&words[i]));
+    if let Some(at) = year_at {
+        let year = words[at].parse().ok();
+        words.truncate(at);
+        return ReleaseTitle { title: words, year };
+    }
+    words.truncate(cut);
+    ReleaseTitle {
+        title: words,
+        year: None,
+    }
+}
+
+/// What a search asks for (`buildMatchSpec`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchSpec {
+    pub title: Vec<String>,
+    pub year: Option<u32>,
+    /// The query's year may be part of the title (`Blade Runner 2049`).
+    pub title_with_year: Option<Vec<String>>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+}
+
+/// `buildMatchSpec`: `query` is free text; with `by_id` (an IMDb lookup, every result is the
+/// title already) only the episode is compared.
+pub fn build_match_spec(
+    query: &str,
+    year: Option<u32>,
+    season: Option<u32>,
+    episode: Option<u32>,
+    by_id: bool,
+) -> MatchSpec {
+    let split = if by_id {
+        ReleaseTitle {
+            title: Vec::new(),
+            year: None,
+        }
+    } else {
+        split_release_title(query)
+    };
+    let (mut s, mut e) = (season, episode);
+    if s.is_none() && e.is_none() && !by_id {
+        (s, e) = detect_season_episode(query.as_bytes());
+    }
+    let title_with_year = split.year.map(|y| {
+        let mut t = split.title.clone();
+        t.push(y.to_string());
+        t
+    });
+    MatchSpec {
+        year: if by_id {
+            None
+        } else {
+            year.filter(|&y| y > 0).or(split.year)
+        },
+        title: split.title,
+        title_with_year,
+        season: s,
+        episode: if s.is_none() { None } else { e },
+    }
+}
+
+fn title_tier(rel: &ReleaseTitle, spec: &MatchSpec) -> u32 {
+    let mut year_asked = spec.year;
+    let tier = if spec.title.is_empty() || rel.title == spec.title {
+        3
+    } else if spec.title_with_year.as_ref() == Some(&rel.title) {
+        year_asked = None;
+        3
+    } else {
+        let hits = spec.title.iter().filter(|w| rel.title.contains(w)).count();
+        if hits == spec.title.len() {
+            2
+        } else if hits > 0 {
+            1
+        } else {
+            0
+        }
+    };
+    match (year_asked, rel.year) {
+        (Some(asked), Some(y)) if asked != y => u32::saturating_sub(tier, 1),
+        _ => tier,
+    }
+}
+
+/// `matchRelevance`, 0..15, read from the release name, else the title, else the filename:
+/// title tier (exact 3, every word 2, some word 1, none 0; one lower
+/// when its year contradicts the search) × 4 + episode fit (same episode 3, pack of that season
+/// 2, unknown 1, other season or episode 0; 1 when no episode was asked).
+pub fn match_relevance(candidate: &Candidate, spec: Option<&MatchSpec>) -> u32 {
+    let Some(spec) = spec else { return 0 };
+    let primary = if candidate.release_name.is_empty() {
+        &candidate.title
+    } else {
+        &candidate.release_name
+    };
+    let first = primary.split('\n').next().unwrap_or("");
+    let name = if first.is_empty() {
+        candidate.filename.as_str()
+    } else {
+        first
+    };
+    let mut tier = 3;
+    if !spec.title.is_empty() {
+        // `Дурман / Косяки / Weeds / Сезон: 1 …` names one title in several languages.
+        tier = split_aliases(name)
+            .map(|alias| title_tier(&split_release_title(alias), spec))
+            .max()
+            .unwrap_or(0);
+    } else if spec.year.is_some() {
+        tier = title_tier(&split_release_title(name), spec);
+    }
+    let mut fit = 1;
+    if let Some(want_s) = spec.season {
+        let text = format!("{name} {}", candidate.filename);
+        let (season, episode) = detect_season_episode(text.as_bytes());
+        fit = match season {
+            None => 1,
+            Some(s) if s != want_s => 0,
+            Some(_) => match (spec.episode, episode) {
+                (None, None) => 3,
+                (None, Some(_)) => 2,
+                (Some(want), Some(e)) if e == want => 3,
+                (Some(_), None) => 2,
+                (Some(_), Some(_)) => 0,
+            },
+        };
+    }
+    tier * 4 + fit
+}
+
+/// `name.split(/\s+\/\s+/)`.
+fn split_aliases(name: &str) -> impl Iterator<Item = &str> {
+    let mut parts = Vec::new();
+    let mut rest = name;
+    let mut from = 0;
+    while let Some((at, _)) = rest.char_indices().skip(from).find(|&(_, c)| c == '/') {
+        let (left, right) = (
+            rest.get(..at).unwrap_or(""),
+            rest.get(at + 1..).unwrap_or(""),
+        );
+        let ws_before = left.chars().next_back().is_some_and(char::is_whitespace);
+        let ws_after = right.chars().next().is_some_and(char::is_whitespace);
+        if ws_before && ws_after {
+            parts.push(left.trim_end());
+            rest = right.trim_start();
+            from = 0;
+        } else {
+            from = left.chars().count() + 1;
+        }
+    }
+    parts.push(rest);
+    parts.into_iter()
+}
+
+/// Order: playable before rejected, then relevance to `spec` (`match_relevance`), then quality
+/// score, seeders, title.
 pub fn rank_candidates(
     candidates: Vec<Candidate>,
     ranking: &RankingConfig,
+    spec: Option<&MatchSpec>,
 ) -> Vec<RankedCandidate> {
     let mut scored: Vec<RankedCandidate> = candidates
         .into_iter()
         .map(|c| {
             let s = score_candidate(&c, ranking);
+            let relevance = match_relevance(&c, spec);
             let badges = s.parsed.badges.clone();
             RankedCandidate {
                 id: c.id,
                 kind: c.kind,
                 title: c.title,
                 filename: c.filename,
+                release_name: c.release_name,
                 info_hash: c.info_hash,
                 magnet: c.magnet,
                 direct_url: c.direct_url,
@@ -1010,6 +1376,7 @@ pub fn rank_candidates(
                 parsed: s.parsed,
                 badges,
                 score: s.score,
+                relevance,
                 rejected: s.rejected,
                 rejected_reason: s.rejected_reason,
                 score_breakdown: s.breakdown,
@@ -1020,6 +1387,7 @@ pub fn rank_candidates(
     scored.sort_by(|a, b| {
         a.rejected
             .cmp(&b.rejected)
+            .then(b.relevance.cmp(&a.relevance))
             .then(b.score.cmp(&a.score))
             .then(b.seeders.cmp(&a.seeders))
             .then_with(|| {
@@ -1072,6 +1440,74 @@ mod tests {
             format!(
                 "magnet:?xt=urn:btih:{hex40}&dn=Movie%202024&tr=udp%3A%2F%2Fone.test%3A80&tr=udp%3A%2F%2Ftwo.test%3A6969"
             )
+        );
+    }
+
+    fn named(title: &str, seeders: u64, cached: bool) -> Candidate {
+        Candidate {
+            title: title.to_owned(),
+            seeders,
+            cached,
+            info_hash: format!("{:040x}", seeders + 1),
+            ..Default::default()
+        }
+    }
+
+    /// Owner case `weeds`: an exact title outranks cached 2160p near-matches with far more
+    /// seeders, for the bare title, the episode and the year.
+    #[test]
+    fn weeds_exact_title_outranks_quality_and_seeders() {
+        let pool = || {
+            vec![
+                named(
+                    "Weed.Nation.S03E03.2160p.WEB-DL.DDP5.1.x265-GRP",
+                    1100,
+                    true,
+                ),
+                named("Tumbleweeds.2016.2160p.BluRay.x265", 900, true),
+                named("Weed.Wars.S01E01.1080p.WEB.h264", 700, false),
+                named("Weeds.S01E02.720p.WEB-DL.AAC2.0.H.264", 20, false),
+                named("Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264", 15, false),
+                named("Weeds.Season.1.Complete.720p.BluRay.x264", 30, false),
+                named("Weeds.2005.S01.1080p.BluRay.x265", 10, false),
+            ]
+        };
+        for (query, season, episode, first) in [
+            ("weeds", None, None, "Weeds."),
+            ("Weeds S01E01", None, None, "Weeds.S01E01."),
+            ("Weeds 2005", None, None, "Weeds."),
+        ] {
+            let spec = build_match_spec(query, None, season, episode, false);
+            let ranked = rank_candidates(pool(), &RankingConfig::default(), Some(&spec));
+            let titles: Vec<&str> = ranked.iter().map(|c| c.title.as_str()).collect();
+            assert!(titles[0].starts_with(first), "{query}: {titles:?}");
+            let weeds = titles
+                .iter()
+                .take(4)
+                .filter(|t| t.starts_with("Weeds."))
+                .count();
+            assert_eq!(weeds, 4, "{query}: {titles:?}");
+        }
+    }
+
+    #[test]
+    fn release_title_split_and_episode_forms() {
+        let t = split_release_title("Blade.Runner.2049.2017.2160p.UHD");
+        assert_eq!(t.title, ["blade", "runner", "2049"]);
+        assert_eq!(t.year, Some(2017));
+        assert_eq!(split_release_title("[Grp] 1917.2019.1080p").title, ["1917"]);
+        assert_eq!(
+            detect_season_episode(b"Weeds S01 E03 720p"),
+            (Some(1), Some(3))
+        );
+        assert_eq!(
+            detect_season_episode(b"Weeds.S02E01E02.720p"),
+            (Some(2), Some(1))
+        );
+        let spec = build_match_spec("Weeds S01E01", None, None, None, false);
+        assert_eq!(
+            (spec.title.clone(), spec.season, spec.episode),
+            (vec!["weeds".to_owned()], Some(1), Some(1))
         );
     }
 
@@ -1247,7 +1683,7 @@ mod tests {
             "Larger than 2 GB"
         );
 
-        let ranked = rank_candidates(vec![cam, too_high, base], &RankingConfig::default());
+        let ranked = rank_candidates(vec![cam, too_high, base], &RankingConfig::default(), None);
         assert_eq!(ranked[0].id, "1");
         assert!(!ranked[0].rejected);
         assert!(ranked[2].rejected);

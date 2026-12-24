@@ -14,7 +14,8 @@ use super::CanonicalId;
 use super::indexers::IndexerError;
 use super::parse_canonical_id;
 use super::release_parser::{
-    Candidate, PublicCandidate, RankedCandidate, build_magnet, extract_info_hash, parse_release,
+    Candidate, PublicCandidate, RankedCandidate, build_magnet, extract_info_hash, find_sxxeyy,
+    parse_release,
 };
 
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000";
@@ -109,7 +110,7 @@ pub fn prepare_search_request(req: &Value) -> (CanonicalId, SearchRequestMeta) {
             .unwrap_or(""),
     )
     .to_ascii_lowercase();
-    let explicit_type = match raw_type.as_str() {
+    let mut explicit_type = match raw_type.as_str() {
         "series" | "show" | "tv" => "series".to_owned(),
         "movie" => "movie".to_owned(),
         _ => String::new(),
@@ -141,6 +142,27 @@ pub fn prepare_search_request(req: &Value) -> (CanonicalId, SearchRequestMeta) {
             .is_some_and(|s| !js_trim(s).is_empty());
         if !has_id && looks_like_imdb_id(&raw_query) {
             obj.insert("id".to_owned(), Value::String(raw_query.clone()));
+        }
+        // A free-text `Show S01E02` asks for that episode of a series (clients may send only
+        // `query`).
+        let has_id = obj
+            .get("id")
+            .or_else(|| obj.get("imdbId"))
+            .is_some_and(|v| v.as_str().is_none_or(|s| !s.is_empty()) && !v.is_null());
+        let season_given = obj
+            .get("season")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+        if !has_id && let Some((Some(s), Some(e))) = find_sxxeyy(raw_query.as_bytes()) {
+            if !season_given {
+                obj.insert("season".to_owned(), Value::from(s));
+                obj.insert("episode".to_owned(), Value::from(e));
+                if explicit_type.is_empty() {
+                    obj.insert("type".to_owned(), Value::String("series".to_owned()));
+                }
+            }
+            if explicit_type.is_empty() {
+                explicit_type = "series".to_owned();
+            }
         }
     }
 
@@ -269,6 +291,7 @@ fn p2p_hit_to_candidate(hit: MagnetHit) -> (Candidate, CandidateExtra) {
         kind: "magnet".to_owned(),
         title,
         filename: hit.filename,
+        release_name: hit.release_name,
         info_hash: hit.info_hash,
         magnet,
         direct_url: String::new(),
@@ -474,6 +497,8 @@ pub fn build_publish_records(
         }
         let release_raw = if !r.filename.is_empty() {
             js_trim(&r.filename)
+        } else if !r.release_name.is_empty() {
+            js_trim(&r.release_name)
         } else {
             js_trim(&r.title)
         };
@@ -556,4 +581,109 @@ pub fn format_warnings(errors: &[IndexerError]) -> Vec<String> {
         .iter()
         .map(|e| format!("{}: {}", e.indexer, e.error))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::release_parser::{
+        RankingConfig, build_match_spec, match_relevance, rank_candidates,
+    };
+    use super::*;
+
+    fn weeds_hit() -> MagnetHit {
+        MagnetHit {
+            id: "p2p-1".to_owned(),
+            kind: "magnet".to_owned(),
+            source_kind: "p2p-magnet".to_owned(),
+            provider_type: "torrent".to_owned(),
+            playable: true,
+            cached: false,
+            info_hash: "6666666666666666666666666666666666666666".to_owned(),
+            file_idx: None,
+            imdb_id: String::new(),
+            media_type: String::new(),
+            season: None,
+            episode: None,
+            title: "Garden Hour".to_owned(),
+            display_title: String::new(),
+            release_name: "Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264".to_owned(),
+            filename: "video.mkv".to_owned(),
+            size_bytes: 1,
+            seeders: 1,
+            quality: String::new(),
+            resolution: String::new(),
+            trackers: Vec::new(),
+            magnet: String::new(),
+            magnet_url: String::new(),
+            updated_at: 0,
+            relays: 1,
+            exact: false,
+            indexers: Vec::new(),
+        }
+    }
+
+    /// A P2P hit is ranked by its release name first (`releaseName || title`), so a hit whose
+    /// display title names another show still counts as the exact episode asked for.
+    #[test]
+    fn p2p_release_name_ranks_before_the_title() {
+        let (candidate, _) = p2p_hit_to_candidate(weeds_hit());
+        let spec = build_match_spec("Weeds S01E01", None, None, None, false);
+        assert_eq!(match_relevance(&candidate, Some(&spec)), 15);
+    }
+
+    /// An indexer found the same torrent first: the merged candidate is the indexer's
+    /// (`mergeTwoCandidates` spreads `prev` and has no `releaseName` line; externals enter the
+    /// map first), so the P2P release name is not carried over.
+    #[test]
+    fn an_indexer_duplicate_keeps_its_own_release_name_in_a_merge() {
+        let hit = weeds_hit();
+        let ext = Candidate {
+            id: "ext-1".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Garden Hour".to_owned(),
+            info_hash: hit.info_hash.clone(),
+            ..Candidate::default()
+        };
+        let (merged, _) = merge_and_dedupe_sources(vec![hit], vec![ext]);
+        assert_eq!(merged.len(), 1, "one torrent");
+        assert_eq!(merged[0].release_name, "");
+    }
+
+    fn publish_one(c: Candidate) -> Vec<MagnetRecord> {
+        let ranked = rank_candidates(vec![c], &RankingConfig::default(), None);
+        build_publish_records(&ranked, &HashMap::new(), &CanonicalId::default(), "")
+    }
+
+    fn magnet_without_filename(release_name: String) -> Candidate {
+        Candidate {
+            id: "ext-1".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Weeds".to_owned(),
+            release_name,
+            info_hash: "6666666666666666666666666666666666666666".to_owned(),
+            ..Candidate::default()
+        }
+    }
+
+    /// A published record names the release `filename || releaseName || title`
+    /// (`src/external/unified.js:28`).
+    #[test]
+    fn a_published_record_falls_back_to_the_release_name_before_the_title() {
+        let records = publish_one(magnet_without_filename(
+            "Weeds.S01E01.720p.WEB-DL".to_owned(),
+        ));
+        assert_eq!(records.len(), 1, "one record");
+        assert_eq!(records[0].release_name, "Weeds.S01E01.720p.WEB-DL");
+    }
+
+    /// The record's release name is clipped to 300 bytes on a character boundary
+    /// (`clipUtf8(releaseRaw || titleRaw, 300)`, `src/external/unified.js:45`).
+    #[test]
+    fn a_published_release_name_is_clipped_to_300_bytes() {
+        let mut c = magnet_without_filename(String::new());
+        c.filename = "é".repeat(200);
+        let records = publish_one(c);
+        assert_eq!(records.len(), 1, "one record");
+        assert_eq!(records[0].release_name, "é".repeat(150));
+    }
 }

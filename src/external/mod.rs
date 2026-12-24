@@ -12,6 +12,7 @@ pub mod http_client;
 pub mod indexers;
 pub mod proxy;
 pub mod release_parser;
+pub mod search_job;
 pub mod similar;
 pub mod similar_jobs;
 pub mod similar_score;
@@ -51,25 +52,23 @@ use crate::ssrf::{SsrfError, private_urls_allowed};
 use self::catalog::{
     CatalogBrowseQuery, CatalogBrowseResponse, CatalogService, TitleDetailResponse,
 };
-use self::debrid::{DebridSelection, check_debrid_cache, resolve_with_debrid};
+use self::debrid::{DebridSelection, resolve_with_debrid};
 use self::home_relay::{HomeRelayConnection, HomeRelayLink, auth_headers, home_relay_acquire};
 use self::http_client::{HttpFetchOptions, http_json};
-use self::indexers::{IndexerError, IndexerSearchRequest, search_indexers, test_indexer};
+use self::indexers::{IndexerError, test_indexer};
 use self::proxy::{
     ResolvedStream, StreamProxyResponse, direct_play_url_for, parse_byte_range,
     release_proxied_stream_session, resolve_direct_candidate, resolve_save_upstream_url,
     serve_proxied_stream_with_torrent,
 };
-use self::release_parser::{Candidate, RankedCandidate, rank_candidates};
+use self::release_parser::{Candidate, RankedCandidate};
 use self::similar::{SimilarEngine, SimilarQuery, SimilarResponse};
 use self::store::{
     DebridProviderConfig, ExternalStore, IndexerConfig, KEEP_SECRET, UsenetServerConfig,
 };
 use self::torrent::{NativeTorrentResolver, TorrentAdapter, TorrentResolveOptions, TorrentStatus};
 use self::unified::{
-    SearchCounts, UnifiedPublicCandidate, build_publish_records, format_peartube_hits,
-    format_warnings, has_magnet_query, merge_and_dedupe_sources, prepare_search_request,
-    to_unified_public,
+    SearchCounts, UnifiedPublicCandidate, has_magnet_query, prepare_search_request,
 };
 use self::usenet::{resolve_usenet_candidate, test_nntp_server};
 
@@ -448,6 +447,15 @@ pub struct SearchStreamsResponse {
     pub errors: Vec<IndexerError>,
     pub warnings: Vec<String>,
     pub home_relay_configured: bool,
+    /// Sources still answering; a `partial` search's caller asks again until `complete`.
+    #[serde(default)]
+    pub pending: Vec<String>,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -717,6 +725,72 @@ pub fn parse_canonical_id(req: &Value) -> CanonicalId {
     }
 }
 
+/// `searchPearTube`: this node's library for the id, and global search for the words or id.
+async fn search_peartube(
+    node: Option<Arc<dyn ExternalNode>>,
+    parsed: &CanonicalId,
+    query_text: &str,
+    background: bool,
+) -> PearTubeSearchHits {
+    let Some(node) = node else {
+        return PearTubeSearchHits {
+            library: Vec::new(),
+            global: Vec::new(),
+        };
+    };
+    let library = if !parsed.id.is_empty() {
+        node.search(Some(&parsed.id), SearchOptions::default())
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let global = if !node.private_routing() && (!parsed.id.is_empty() || !query_text.is_empty()) {
+        let id_arg = (!parsed.id.is_empty()).then_some(parsed.id.as_str());
+        node.search_global(query_text, id_arg, 24, background)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    PearTubeSearchHits { library, global }
+}
+
+/// The shared P2P magnet index's hits for the search.
+async fn query_p2p_magnets(
+    node: Option<Arc<dyn ExternalNode>>,
+    parsed: &CanonicalId,
+    req_meta: &unified::SearchRequestMeta,
+) -> Vec<MagnetHit> {
+    let Some(node) = node else {
+        return Vec::new();
+    };
+    if !has_magnet_query(parsed, &req_meta.query) {
+        return Vec::new();
+    }
+    let media_type = if !req_meta.explicit_type.is_empty() {
+        req_meta.explicit_type.clone()
+    } else if parsed.season.is_some() {
+        "series".to_owned()
+    } else {
+        String::new()
+    };
+    let magnet_q = if !req_meta.query.is_empty() {
+        req_meta.query.clone()
+    } else {
+        req_meta.title.clone()
+    };
+    let q = MagnetQuery {
+        query: magnet_q,
+        imdb_id: parsed.imdb_id.clone(),
+        media_type,
+        season: u64::from(parsed.season.unwrap_or(0)),
+        episode: u64::from(parsed.episode.unwrap_or(0)),
+        limit: 40,
+    };
+    node.search_magnets(q).await.unwrap_or_default()
+}
+
 fn format_acquire_title(title: &str, year: Option<u32>, parsed: &CanonicalId) -> String {
     let base_raw = js_trim(title);
     let base = if !base_raw.is_empty() {
@@ -750,6 +824,7 @@ fn ranked_to_candidate(r: RankedCandidate) -> Candidate {
         kind: r.kind,
         title: r.title,
         filename: r.filename,
+        release_name: r.release_name,
         info_hash: r.info_hash,
         magnet: r.magnet,
         direct_url: r.direct_url,
@@ -781,6 +856,7 @@ pub struct ExternalHost {
     candidate_cache: Mutex<HashMap<String, CachedCandidateEntry>>,
     stream_tokens: Mutex<HashMap<String, ActiveTokenEntry>>,
     prewarm_cache: Mutex<HashMap<String, CachedPrewarmEntry>>,
+    search_jobs: search_job::SearchJobs,
 }
 
 impl ExternalHost {
@@ -819,6 +895,7 @@ impl ExternalHost {
             candidate_cache: Mutex::new(HashMap::new()),
             stream_tokens: Mutex::new(HashMap::new()),
             prewarm_cache: Mutex::new(HashMap::new()),
+            search_jobs: search_job::SearchJobs::default(),
         })
     }
 
@@ -1432,86 +1509,16 @@ impl ExternalHost {
         }
     }
 
-    async fn search_peartube(
-        &self,
-        parsed: &CanonicalId,
-        query_text: &str,
-        background: bool,
-    ) -> PearTubeSearchHits {
-        let Some(node) = (self.node)() else {
-            return PearTubeSearchHits {
-                library: Vec::new(),
-                global: Vec::new(),
-            };
-        };
-        let library = if !parsed.id.is_empty() {
-            node.search(Some(&parsed.id), SearchOptions::default())
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let global = if !node.private_routing() && (!parsed.id.is_empty() || !query_text.is_empty())
-        {
-            let id_arg = (!parsed.id.is_empty()).then_some(parsed.id.as_str());
-            node.search_global(query_text, id_arg, 24, background)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        PearTubeSearchHits { library, global }
-    }
-
     async fn query_p2p_magnets(
         &self,
         parsed: &CanonicalId,
         req_meta: &unified::SearchRequestMeta,
         can_use_p2p: bool,
     ) -> Vec<MagnetHit> {
-        if !can_use_p2p || !has_magnet_query(parsed, &req_meta.query) {
+        if !can_use_p2p {
             return Vec::new();
         }
-        let Some(node) = (self.node)() else {
-            return Vec::new();
-        };
-        let media_type = if !req_meta.explicit_type.is_empty() {
-            req_meta.explicit_type.clone()
-        } else if parsed.season.is_some() {
-            "series".to_owned()
-        } else {
-            String::new()
-        };
-        let magnet_q = if !req_meta.query.is_empty() {
-            req_meta.query.clone()
-        } else {
-            req_meta.title.clone()
-        };
-        let q = MagnetQuery {
-            query: magnet_q,
-            imdb_id: parsed.imdb_id.clone(),
-            media_type,
-            season: u64::from(parsed.season.unwrap_or(0)),
-            episode: u64::from(parsed.episode.unwrap_or(0)),
-            limit: 40,
-        };
-        node.search_magnets(q).await.unwrap_or_default()
-    }
-
-    async fn publish_unified_magnets(
-        &self,
-        ranked: &[RankedCandidate],
-        extras_by_id: &HashMap<String, unified::CandidateExtra>,
-        parsed: &CanonicalId,
-        req_title: &str,
-    ) {
-        let Some(node) = (self.node)() else {
-            return;
-        };
-        let records = build_publish_records(ranked, extras_by_id, parsed, req_title);
-        if !records.is_empty() {
-            let _ = node.publish_magnets(records, false).await;
-        }
+        query_p2p_magnets((self.node)(), parsed, req_meta).await
     }
 
     fn cache_ranked_candidates(
@@ -1539,13 +1546,42 @@ impl ExternalHost {
         }
     }
 
-    async fn search_streams_internal(
+    /// Starts every source of a release search at once (`startUnifiedSearch`).
+    fn start_search(
         &self,
         req: &Value,
         include_peartube: bool,
-    ) -> (SearchStreamsResponse, Vec<RankedCandidate>) {
-        self.search_streams_with_p2p(req, include_peartube, true, None)
-            .await
+        include_p2p_magnets: bool,
+        prefetched_p2p: Option<Vec<MagnetHit>>,
+    ) -> search_job::UnifiedSearch {
+        let (parsed, meta) = prepare_search_request(req);
+        search_job::UnifiedSearch::start(search_job::SearchInput {
+            parsed,
+            meta,
+            cfg: self.store.get(),
+            node: (self.node)(),
+            include_peartube,
+            include_p2p: include_p2p_magnets,
+            prefetched_p2p,
+            prewarm: req["_prewarm"] == true,
+            allow_private_urls: self.allow_private_urls,
+            timeouts: search_job::SEARCH_TIMEOUTS,
+        })
+    }
+
+    /// The ranking of what `job` has, with every candidate kept playable.
+    fn answer_search(
+        &self,
+        job: &search_job::UnifiedSearch,
+        remember: bool,
+    ) -> search_job::Snapshot {
+        let parsed_id = job.parsed_id();
+        let snap = job.snapshot(self.get_cached_candidates_for_id(&parsed_id));
+        if remember {
+            let (parsed, meta) = job.cache_meta();
+            self.cache_ranked_candidates(&snap.ranked, &parsed, &meta.0, meta.1);
+        }
+        snap
     }
 
     async fn search_streams_with_p2p(
@@ -1555,132 +1591,42 @@ impl ExternalHost {
         include_p2p_magnets: bool,
         prefetched_p2p: Option<Vec<MagnetHit>>,
     ) -> (SearchStreamsResponse, Vec<RankedCandidate>) {
-        let (parsed, req_meta) = prepare_search_request(req);
-        let cfg = self.store.get();
-        let private_routing = (self.node)().is_some_and(|n| n.private_routing());
-        let can_ask_external = !private_routing || cfg.allow_external_over_clearnet;
-        let can_use_p2p = !private_routing
-            && include_p2p_magnets
-            && cfg.share_magnet_index
-            && (self.node)().is_some();
-        let has_indexers = can_ask_external && cfg.indexers.iter().any(|i| i.enabled);
-
-        let pt_fut = async {
-            if include_peartube {
-                tokio::time::timeout(
-                    Duration::from_secs(4),
-                    self.search_peartube(&parsed, &req_meta.query, req["_prewarm"] == true),
-                )
-                .await
-                .unwrap_or(PearTubeSearchHits {
-                    library: Vec::new(),
-                    global: Vec::new(),
-                })
-            } else {
-                PearTubeSearchHits {
-                    library: Vec::new(),
-                    global: Vec::new(),
-                }
-            }
-        };
-        let p2p_fut = async {
-            match prefetched_p2p {
-                Some(hits) => hits,
-                None => tokio::time::timeout(
-                    Duration::from_secs(4),
-                    self.query_p2p_magnets(&parsed, &req_meta, can_use_p2p),
-                )
-                .await
-                .unwrap_or_default(),
-            }
-        };
-        let ix_fut = async {
-            if has_indexers {
-                let ix_req = IndexerSearchRequest {
-                    imdb_id: parsed.imdb_id.clone(),
-                    media_type: parsed.media_type.clone(),
-                    title: req_meta.title.clone(),
-                    query: req_meta.query.clone(),
-                    year: req_meta.year,
-                    season: parsed.season,
-                    episode: parsed.episode,
-                };
-                search_indexers(&cfg.indexers, &ix_req, 12_000, self.allow_private_urls).await
-            } else {
-                self::indexers::IndexerSearchResult {
-                    candidates: Vec::new(),
-                    errors: Vec::new(),
-                }
-            }
-        };
-
-        let (peartube, p2p_hits, mut ix_res) = tokio::join!(pt_fut, p2p_fut, ix_fut);
-        if ix_res.candidates.is_empty() && !ix_res.errors.is_empty() && !parsed.id.is_empty() {
-            let fallback = self.get_cached_candidates_for_id(&parsed.id);
-            if !fallback.is_empty() {
-                ix_res.candidates = fallback;
-            }
-        }
-        let p2p_count = p2p_hits.len();
-        let ext_count = ix_res.candidates.len();
-        let errors = ix_res.errors;
-
-        let (merged, extras_by_id) = merge_and_dedupe_sources(p2p_hits, ix_res.candidates);
-        let with_cache = if can_ask_external && !merged.is_empty() {
-            check_debrid_cache(&cfg.debrid, merged, 4_000, self.allow_private_urls).await
-        } else {
-            merged
-        };
-        let ranked_list = rank_candidates(with_cache, &cfg.ranking);
-
-        let meta_title = if !req_meta.title.is_empty() {
-            req_meta.title.clone()
-        } else {
-            req_meta.query.clone()
-        };
-        self.cache_ranked_candidates(&ranked_list, &parsed, &meta_title, req_meta.year);
-
-        if !private_routing && cfg.share_magnet_index && (self.node)().is_some() {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.publish_unified_magnets(&ranked_list, &extras_by_id, &parsed, &req_meta.title),
-            )
-            .await;
-        }
-
-        let public_candidates: Vec<UnifiedPublicCandidate> = ranked_list
-            .iter()
-            .map(|r| to_unified_public(r, &extras_by_id))
-            .collect();
-        let peartube_hits = format_peartube_hits(&peartube.library, &peartube.global);
-        let counts = SearchCounts {
-            peartube: peartube_hits.len(),
-            p2p_magnets: p2p_count,
-            external_indexers: ext_count,
-        };
-        let warnings = format_warnings(&errors);
-
-        let resp = SearchStreamsResponse {
-            id: parsed.id,
-            imdb_id: parsed.imdb_id,
-            media_type: parsed.media_type,
-            season: parsed.season,
-            episode: parsed.episode,
-            query: req_meta.display_query,
-            peartube,
-            peartube_hits,
-            candidates: public_candidates,
-            counts,
-            errors,
-            warnings,
-            home_relay_configured: cfg.home_relay.enabled && !cfg.home_relay.url.is_empty(),
-        };
-        (resp, ranked_list)
+        let job = self.start_search(req, include_peartube, include_p2p_magnets, prefetched_p2p);
+        job.done().await;
+        let snap = self.answer_search(&job, true);
+        (snap.response, snap.ranked)
     }
 
-    pub async fn search_streams(&self, req: Value) -> Result<SearchStreamsResponse, ExternalError> {
-        let (resp, _) = self.search_streams_internal(&req, true).await;
-        Ok(resp)
+    /// `searchStreams` (`createSearchJobs().search`): with `partial: true` it answers once any
+    /// source has results, with `searchId`, `version` and the `pending` sources; asking again
+    /// with that `searchId` and `version` waits for the next source and answers the merged
+    /// ranking, until `complete`. Without either it answers once every source has.
+    pub async fn search_streams(
+        &self,
+        mut req: Value,
+    ) -> Result<SearchStreamsResponse, ExternalError> {
+        let ask = search_job::take_job_ask(&mut req);
+        if let Some(id) = ask.search_id.as_deref()
+            && let Some(job) = self.search_jobs.get(id)
+        {
+            job.wait_for(ask.version, ask.wait).await;
+            return Ok(self.answer_job(id, &job));
+        }
+        if !ask.partial {
+            return Ok(self.search_streams_with_p2p(&req, true, true, None).await.0);
+        }
+        let job = self.start_search(&req, true, true, None);
+        let id = self.search_jobs.add(job.clone());
+        job.first_results(|| self.get_cached_candidates_for_id(&job.parsed_id()))
+            .await;
+        Ok(self.answer_job(&id, &job))
+    }
+
+    fn answer_job(&self, id: &str, job: &search_job::UnifiedSearch) -> SearchStreamsResponse {
+        let remember = self.search_jobs.should_remember(id, job.version());
+        let mut res = self.answer_search(job, remember).response;
+        res.search_id = Some(id.to_owned());
+        res
     }
 
     async fn resolve_via_torrent(
@@ -2675,6 +2621,26 @@ impl ExternalHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ranked (and cached) P2P candidate keeps its release name, so it still ranks by it
+    /// when read back (`releaseName` travels with the app's candidate object).
+    #[test]
+    fn a_ranked_p2p_candidate_keeps_its_release_name() {
+        let c = Candidate {
+            id: "p2p-1".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Garden Hour".to_owned(),
+            release_name: "Weeds.S01E01.720p.WEB-DL".to_owned(),
+            ..Candidate::default()
+        };
+        let ranked = release_parser::rank_candidates(
+            vec![c],
+            &release_parser::RankingConfig::default(),
+            None,
+        );
+        let back = ranked_to_candidate(ranked.into_iter().next().expect("ranked"));
+        assert_eq!(back.release_name, "Weeds.S01E01.720p.WEB-DL");
+    }
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;
@@ -3732,6 +3698,72 @@ mod tests {
             .expect("search ok");
             assert_eq!(asked(), [prewarm], "unified search");
         }
+    }
+
+    /// Owner case `Weeds S01E01`: a fast indexer's exact episode comes back at once and ranks
+    /// first, above a cached-quality near-match, while a stalled indexer is still pending.
+    #[tokio::test]
+    async fn release_search_answers_fast_sources_first_with_the_exact_title_on_top() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        if req.uri().path() == "/slow" {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        let xml = r#"<rss><channel>
+                            <item><title>Weed.Nation.S01E01.2160p.WEB-DL.DDP5.1.x265</title>
+                              <torznab:attr name="infohash" value="5555555555555555555555555555555555555555"/>
+                              <torznab:attr name="seeders" value="1100"/></item>
+                            <item><title>Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264</title>
+                              <torznab:attr name="infohash" value="4444444444444444444444444444444444444444"/>
+                              <torznab:attr name="seeders" value="12"/></item>
+                            </channel></rss>"#;
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                            xml,
+                        ))))
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let host = ExternalHost::open(ExternalOptions {
+            storage: dir.path().to_path_buf(),
+            node: Arc::new(|| None),
+            acquirer: Arc::new(|| None),
+            settings: Arc::new(DefaultExternalSettings),
+            native_torrent_resolver: None,
+            allow_private_urls: true,
+            onchange: None,
+        });
+        host.update_config(json!({ "indexers": [
+            { "type": "torznab", "name": "fast", "url": format!("http://127.0.0.1:{port}/fast") },
+            { "type": "torznab", "name": "slow", "url": format!("http://127.0.0.1:{port}/slow") }
+        ] }))
+        .await
+        .expect("config");
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            host.search_streams(json!({ "query": "Weeds S01E01", "partial": true })),
+        )
+        .await
+        .expect("search timeout")
+        .expect("search ok");
+        let took = started.elapsed();
+        assert!(
+            res.candidates
+                .first()
+                .is_some_and(|c| c.public.title.starts_with("Weeds.S01E01")),
+            "first was {:?}",
+            res.candidates.first().map(|c| &c.public.title)
+        );
+        assert!(took < Duration::from_secs(3), "fast source waited {took:?}");
     }
 
     #[tokio::test]
