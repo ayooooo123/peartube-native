@@ -987,13 +987,75 @@ pub fn score_candidate(candidate: &Candidate, ranking: &RankingConfig) -> ScoreR
 // their seeders or quality.
 
 const RELEASE_TAGS: &[&str] = &[
-    "2160p", "1440p", "1080p", "1080i", "720p", "576p", "480p", "360p", "4k", "uhd", "fhd", "sdr",
-    "hdr", "hdr10", "hdr10plus", "dovi", "hlg", "bluray", "bdrip", "brrip", "bdremux", "remux",
-    "webdl", "webrip", "hdtv", "pdtv", "sdtv", "dvdrip", "dvdscr", "hdrip", "tvrip", "x264",
-    "x265", "h264", "h265", "hevc", "av1", "xvid", "divx", "10bit", "8bit", "aac", "ac3", "eac3",
-    "ddp", "ddp5", "dts", "truehd", "atmos", "flac", "proper", "repack", "rerip", "complete",
-    "multi", "internal", "extended", "unrated", "remastered", "amzn", "dsnp", "hmax", "atvp",
-    "hdcam", "hdts", "telesync", "mkv", "mp4", "avi",
+    "2160p",
+    "1440p",
+    "1080p",
+    "1080i",
+    "720p",
+    "576p",
+    "480p",
+    "360p",
+    "4k",
+    "uhd",
+    "fhd",
+    "sdr",
+    "hdr",
+    "hdr10",
+    "hdr10plus",
+    "dovi",
+    "hlg",
+    "bluray",
+    "bdrip",
+    "brrip",
+    "bdremux",
+    "remux",
+    "webdl",
+    "webrip",
+    "hdtv",
+    "pdtv",
+    "sdtv",
+    "dvdrip",
+    "dvdscr",
+    "hdrip",
+    "tvrip",
+    "x264",
+    "x265",
+    "h264",
+    "h265",
+    "hevc",
+    "av1",
+    "xvid",
+    "divx",
+    "10bit",
+    "8bit",
+    "aac",
+    "ac3",
+    "eac3",
+    "ddp",
+    "ddp5",
+    "dts",
+    "truehd",
+    "atmos",
+    "flac",
+    "proper",
+    "repack",
+    "rerip",
+    "complete",
+    "multi",
+    "internal",
+    "extended",
+    "unrated",
+    "remastered",
+    "amzn",
+    "dsnp",
+    "hmax",
+    "atvp",
+    "hdcam",
+    "hdts",
+    "telesync",
+    "mkv",
+    "mp4",
+    "avi",
 ];
 
 /// `LEADING_GROUPS`: leading `[..]`, `(..)` or `【..】` groups.
@@ -1018,7 +1080,9 @@ pub fn release_words(text: &str) -> Vec<String> {
     use icu_normalizer::DecomposingNormalizerBorrowed;
     use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
     let mut cleaned = String::with_capacity(text.len());
-    for c in DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(strip_leading_groups(text).chars()) {
+    for c in
+        DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(strip_leading_groups(text).chars())
+    {
         if matches!(c, '\u{0300}'..='\u{036F}') {
             continue;
         }
@@ -1066,7 +1130,9 @@ fn is_se_token(w: &str) -> bool {
         }
         let mut r = &rest[n..];
         while !r.is_empty() {
-            let Some(after) = r.strip_prefix(b"e") else { return false };
+            let Some(after) = r.strip_prefix(b"e") else {
+                return false;
+            };
             let m = after.iter().take_while(|c| c.is_ascii_digit()).count();
             if !(1..=3).contains(&m) {
                 return false;
@@ -1086,7 +1152,9 @@ fn is_se_token(w: &str) -> bool {
 
 fn is_year_token(w: &str) -> bool {
     let b = w.as_bytes();
-    b.len() == 4 && (b.starts_with(b"19") || b.starts_with(b"20")) && b[2..].iter().all(u8::is_ascii_digit)
+    b.len() == 4
+        && (b.starts_with(b"19") || b.starts_with(b"20"))
+        && b[2..].iter().all(u8::is_ascii_digit)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1106,7 +1174,9 @@ pub fn split_release_title(text: &str) -> ReleaseTitle {
         if is_se_token(w)
             || RELEASE_TAGS.contains(&w)
             || (w == "season"
-                && words.get(i + 1).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())))
+                && words
+                    .get(i + 1)
+                    .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())))
         {
             cut = i;
             break;
@@ -1119,7 +1189,10 @@ pub fn split_release_title(text: &str) -> ReleaseTitle {
         return ReleaseTitle { title: words, year };
     }
     words.truncate(cut);
-    ReleaseTitle { title: words, year: None }
+    ReleaseTitle {
+        title: words,
+        year: None,
+    }
 }
 
 /// What a search asks for (`buildMatchSpec`).
@@ -1143,7 +1216,10 @@ pub fn build_match_spec(
     by_id: bool,
 ) -> MatchSpec {
     let split = if by_id {
-        ReleaseTitle { title: Vec::new(), year: None }
+        ReleaseTitle {
+            title: Vec::new(),
+            year: None,
+        }
     } else {
         split_release_title(query)
     };
@@ -1157,7 +1233,11 @@ pub fn build_match_spec(
         t
     });
     MatchSpec {
-        year: if by_id { None } else { year.filter(|&y| y > 0).or(split.year) },
+        year: if by_id {
+            None
+        } else {
+            year.filter(|&y| y > 0).or(split.year)
+        },
         title: split.title,
         title_with_year,
         season: s,
@@ -1200,7 +1280,11 @@ pub fn match_relevance(candidate: &Candidate, spec: Option<&MatchSpec>) -> u32 {
         &candidate.release_name
     };
     let first = primary.split('\n').next().unwrap_or("");
-    let name = if first.is_empty() { candidate.filename.as_str() } else { first };
+    let name = if first.is_empty() {
+        candidate.filename.as_str()
+    } else {
+        first
+    };
     let mut tier = 3;
     if !spec.title.is_empty() {
         // `Дурман / Косяки / Weeds / Сезон: 1 …` names one title in several languages.
@@ -1236,7 +1320,10 @@ fn split_aliases(name: &str) -> impl Iterator<Item = &str> {
     let mut rest = name;
     let mut from = 0;
     while let Some((at, _)) = rest.char_indices().skip(from).find(|&(_, c)| c == '/') {
-        let (left, right) = (rest.get(..at).unwrap_or(""), rest.get(at + 1..).unwrap_or(""));
+        let (left, right) = (
+            rest.get(..at).unwrap_or(""),
+            rest.get(at + 1..).unwrap_or(""),
+        );
         let ws_before = left.chars().next_back().is_some_and(char::is_whitespace);
         let ws_after = right.chars().next().is_some_and(char::is_whitespace);
         if ws_before && ws_after {
@@ -1369,7 +1456,11 @@ mod tests {
     fn weeds_exact_title_outranks_quality_and_seeders() {
         let pool = || {
             vec![
-                named("Weed.Nation.S03E03.2160p.WEB-DL.DDP5.1.x265-GRP", 1100, true),
+                named(
+                    "Weed.Nation.S03E03.2160p.WEB-DL.DDP5.1.x265-GRP",
+                    1100,
+                    true,
+                ),
                 named("Tumbleweeds.2016.2160p.BluRay.x265", 900, true),
                 named("Weed.Wars.S01E01.1080p.WEB.h264", 700, false),
                 named("Weeds.S01E02.720p.WEB-DL.AAC2.0.H.264", 20, false),
@@ -1387,7 +1478,11 @@ mod tests {
             let ranked = rank_candidates(pool(), &RankingConfig::default(), Some(&spec));
             let titles: Vec<&str> = ranked.iter().map(|c| c.title.as_str()).collect();
             assert!(titles[0].starts_with(first), "{query}: {titles:?}");
-            let weeds = titles.iter().take(4).filter(|t| t.starts_with("Weeds.")).count();
+            let weeds = titles
+                .iter()
+                .take(4)
+                .filter(|t| t.starts_with("Weeds."))
+                .count();
             assert_eq!(weeds, 4, "{query}: {titles:?}");
         }
     }
@@ -1398,10 +1493,19 @@ mod tests {
         assert_eq!(t.title, ["blade", "runner", "2049"]);
         assert_eq!(t.year, Some(2017));
         assert_eq!(split_release_title("[Grp] 1917.2019.1080p").title, ["1917"]);
-        assert_eq!(detect_season_episode(b"Weeds S01 E03 720p"), (Some(1), Some(3)));
-        assert_eq!(detect_season_episode(b"Weeds.S02E01E02.720p"), (Some(2), Some(1)));
+        assert_eq!(
+            detect_season_episode(b"Weeds S01 E03 720p"),
+            (Some(1), Some(3))
+        );
+        assert_eq!(
+            detect_season_episode(b"Weeds.S02E01E02.720p"),
+            (Some(2), Some(1))
+        );
         let spec = build_match_spec("Weeds S01E01", None, None, None, false);
-        assert_eq!((spec.title.clone(), spec.season, spec.episode), (vec!["weeds".to_owned()], Some(1), Some(1)));
+        assert_eq!(
+            (spec.title.clone(), spec.season, spec.episode),
+            (vec!["weeds".to_owned()], Some(1), Some(1))
+        );
     }
 
     #[test]

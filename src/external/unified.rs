@@ -152,9 +152,7 @@ pub fn prepare_search_request(req: &Value) -> (CanonicalId, SearchRequestMeta) {
         let season_given = obj
             .get("season")
             .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-        if !has_id
-            && let Some((Some(s), Some(e))) = find_sxxeyy(raw_query.as_bytes())
-        {
+        if !has_id && let Some((Some(s), Some(e))) = find_sxxeyy(raw_query.as_bytes()) {
             if !season_given {
                 obj.insert("season".to_owned(), Value::from(s));
                 obj.insert("episode".to_owned(), Value::from(e));
@@ -585,8 +583,8 @@ pub fn format_warnings(errors: &[IndexerError]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::release_parser::{build_match_spec, match_relevance};
+    use super::*;
 
     /// A P2P hit is ranked by its release name first (`releaseName || title`), so a hit whose
     /// display title names another show still counts as the exact episode asked for.

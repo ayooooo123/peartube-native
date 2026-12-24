@@ -16,7 +16,9 @@ use super::indexers::{
     IndexerError, IndexerSearchRequest, active_indexers, dedupe_candidates, indexer_match_spec,
     search_indexer,
 };
-use super::release_parser::{Candidate, MatchSpec, RankedCandidate, extract_info_hash, rank_candidates};
+use super::release_parser::{
+    Candidate, MatchSpec, RankedCandidate, extract_info_hash, rank_candidates,
+};
 use super::store::ExternalConfig;
 use super::unified::{
     CandidateExtra, SearchCounts, SearchRequestMeta, build_publish_records, format_peartube_hits,
@@ -47,7 +49,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn hash_key(info_hash: &str, magnet: &str) -> String {
     let h = extract_info_hash(info_hash);
-    let h = if h.is_empty() { extract_info_hash(magnet) } else { h };
+    let h = if h.is_empty() {
+        extract_info_hash(magnet)
+    } else {
+        h
+    };
     h.to_lowercase()
 }
 
@@ -274,7 +280,11 @@ impl UnifiedSearch {
                 let parsed = &job.shared.parsed;
                 // The requested title names a release only for an IMDb lookup; a free-text
                 // search's words would label every hit with them.
-                let req_title = if parsed.imdb_id.is_empty() { "" } else { job.shared.meta.title.as_str() };
+                let req_title = if parsed.imdb_id.is_empty() {
+                    ""
+                } else {
+                    job.shared.meta.title.as_str()
+                };
                 let records = build_publish_records(&ranked, &snap.extras, parsed, req_title);
                 // Shared with the P2P index in the background; the answer never waits for it.
                 if !records.is_empty() {
@@ -317,11 +327,11 @@ impl UnifiedSearch {
             fresh.push(r);
         }
         // A cache check gets only the time left in the search budget; none starts once it is spent.
-        let left = self
-            .shared
-            .timeouts
-            .cache
-            .min(self.shared.ends_at.saturating_duration_since(Instant::now()));
+        let left = self.shared.timeouts.cache.min(
+            self.shared
+                .ends_at
+                .saturating_duration_since(Instant::now()),
+        );
         if fresh.is_empty() || left.is_zero() {
             return;
         }
@@ -355,7 +365,11 @@ impl UnifiedSearch {
     /// The search's id and the title and year its candidates are remembered under.
     pub fn cache_meta(&self) -> (CanonicalId, (String, Option<u32>)) {
         let m = &self.shared.meta;
-        let title = if m.title.is_empty() { m.query.clone() } else { m.title.clone() };
+        let title = if m.title.is_empty() {
+            m.query.clone()
+        } else {
+            m.title.clone()
+        };
         (self.shared.parsed.clone(), (title, m.year))
     }
 
@@ -426,7 +440,8 @@ impl UnifiedSearch {
                 s.version,
             )
         };
-        if ext.is_empty() && !errors.is_empty() && !sh.parsed.id.is_empty() && !fallback.is_empty() {
+        if ext.is_empty() && !errors.is_empty() && !sh.parsed.id.is_empty() && !fallback.is_empty()
+        {
             ext = fallback;
         }
         let p2p_count = p2p.len();
@@ -440,7 +455,10 @@ impl UnifiedSearch {
             }
         }
         let ranked = rank_candidates(merged, &sh.cfg.ranking, Some(&sh.spec));
-        let pt = pt.unwrap_or(PearTubeSearchHits { library: Vec::new(), global: Vec::new() });
+        let pt = pt.unwrap_or(PearTubeSearchHits {
+            library: Vec::new(),
+            global: Vec::new(),
+        });
         let peartube_hits = format_peartube_hits(&pt.library, &pt.global);
         let response = SearchStreamsResponse {
             id: sh.parsed.id.clone(),
@@ -456,7 +474,10 @@ impl UnifiedSearch {
             },
             peartube: pt,
             peartube_hits,
-            candidates: ranked.iter().map(|r| to_unified_public(r, &extras)).collect(),
+            candidates: ranked
+                .iter()
+                .map(|r| to_unified_public(r, &extras))
+                .collect(),
             warnings: format_warnings(&errors),
             errors,
             home_relay_configured: sh.cfg.home_relay.enabled && !sh.cfg.home_relay.url.is_empty(),
@@ -465,7 +486,11 @@ impl UnifiedSearch {
             version,
             search_id: None,
         };
-        Snapshot { ranked, extras, response }
+        Snapshot {
+            ranked,
+            extras,
+            response,
+        }
     }
 }
 
@@ -504,9 +529,16 @@ pub struct JobAsk {
 
 pub fn take_job_ask(req: &mut Value) -> JobAsk {
     let Some(obj) = req.as_object_mut() else {
-        return JobAsk { partial: false, search_id: None, version: 0, wait: WAIT };
+        return JobAsk {
+            partial: false,
+            search_id: None,
+            version: 0,
+            wait: WAIT,
+        };
     };
-    let partial = obj.remove("partial").is_some_and(|v| crate::app_settings::js_truthy(&v));
+    let partial = obj
+        .remove("partial")
+        .is_some_and(|v| crate::app_settings::js_truthy(&v));
     let search_id = match obj.remove("searchId") {
         Some(Value::String(s)) => Some(s),
         _ => None,
@@ -516,12 +548,19 @@ pub fn take_job_ask(req: &mut Value) -> JobAsk {
         Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
     };
-    let version = num(obj.remove("version")).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0) as u64;
+    let version = num(obj.remove("version"))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0) as u64;
     let wait = num(obj.remove("waitMs"))
         .filter(|v| v.is_finite() && *v > 0.0)
         .map_or(WAIT, |ms| Duration::from_millis(ms as u64))
         .min(WAIT_MAX);
-    JobAsk { partial, search_id, version, wait }
+    JobAsk {
+        partial,
+        search_id,
+        version,
+        wait,
+    }
 }
 
 /// Searches a client follows with `searchId` (`createSearchJobs`): at most `MAX_JOBS`, each
@@ -551,7 +590,14 @@ impl SearchJobs {
         if jobs.len() >= MAX_JOBS {
             jobs.remove(0);
         }
-        jobs.push((id.clone(), JobEntry { job, at: Instant::now(), remembered: None }));
+        jobs.push((
+            id.clone(),
+            JobEntry {
+                job,
+                at: Instant::now(),
+                remembered: None,
+            },
+        ));
         id
     }
 
@@ -578,7 +624,9 @@ mod tests {
     /// `cache` timeout (`src/external/unified.js` `endsAt`).
     #[tokio::test]
     async fn a_cache_check_ends_with_the_search_budget() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let port = listener.local_addr().expect("addr").port();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -601,21 +649,24 @@ mod tests {
                 });
             }
         });
-        let mut cfg = ExternalConfig::default();
-        cfg.indexers = serde_json::from_value(serde_json::json!([{
-            "id": "ix", "type": "torznab", "preset": "", "name": "ix", "enabled": true,
-            "priority": 0, "url": format!("http://127.0.0.1:{port}/ix"), "apiKey": "",
-            "categories": ""
-        }]))
-        .expect("indexers");
-        cfg.debrid = serde_json::from_value(serde_json::json!([{
-            "id": "tb", "type": "torbox", "name": "tb", "enabled": true, "priority": 0,
-            "apiKey": "k", "baseUrl": format!("http://127.0.0.1:{port}/tb"),
-            "autoClearQueue": false
-        }]))
-        .expect("debrid");
-        let (parsed, meta) =
-            super::super::unified::prepare_search_request(&serde_json::json!({ "query": "Weeds S01E01" }));
+        let cfg = ExternalConfig {
+            indexers: serde_json::from_value(serde_json::json!([{
+                "id": "ix", "type": "torznab", "preset": "", "name": "ix", "enabled": true,
+                "priority": 0, "url": format!("http://127.0.0.1:{port}/ix"), "apiKey": "",
+                "categories": ""
+            }]))
+            .expect("indexers"),
+            debrid: serde_json::from_value(serde_json::json!([{
+                "id": "tb", "type": "torbox", "name": "tb", "enabled": true, "priority": 0,
+                "apiKey": "k", "baseUrl": format!("http://127.0.0.1:{port}/tb"),
+                "autoClearQueue": false
+            }]))
+            .expect("debrid"),
+            ..Default::default()
+        };
+        let (parsed, meta) = super::super::unified::prepare_search_request(
+            &serde_json::json!({ "query": "Weeds S01E01" }),
+        );
         let started = Instant::now();
         let job = UnifiedSearch::start(SearchInput {
             parsed,
@@ -633,8 +684,13 @@ mod tests {
                 cache: Duration::from_secs(5),
             },
         });
-        tokio::time::timeout(Duration::from_secs(8), job.done()).await.expect("done");
+        tokio::time::timeout(Duration::from_secs(8), job.done())
+            .await
+            .expect("done");
         let took = started.elapsed();
-        assert!(took < Duration::from_millis(1500), "search held open {took:?}");
+        assert!(
+            took < Duration::from_millis(1500),
+            "search held open {took:?}"
+        );
     }
 }

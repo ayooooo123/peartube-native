@@ -642,7 +642,11 @@ fn build_nab_url(indexer: &IndexerConfig, req: &IndexerSearchRequest) -> Result<
 /// when the query does not already say it. Indexers match every word, so a repeated `S01E01` or
 /// year finds nothing on many.
 fn text_query(req: &IndexerSearchRequest, with_year: bool) -> String {
-    let base = js_trim(if req.query.is_empty() { &req.title } else { &req.query });
+    let base = js_trim(if req.query.is_empty() {
+        &req.title
+    } else {
+        &req.query
+    });
     if req.media_type == "series"
         && let (Some(s), Some(e)) = (req.season, req.episode)
     {
@@ -1141,8 +1145,18 @@ pub fn active_indexers(indexers: &[IndexerConfig]) -> Vec<&IndexerConfig> {
 
 /// `indexerMatchSpec`.
 pub fn indexer_match_spec(req: &IndexerSearchRequest) -> MatchSpec {
-    let query = if req.query.is_empty() { &req.title } else { &req.query };
-    build_match_spec(query, req.year, req.season, req.episode, !req.imdb_id.is_empty())
+    let query = if req.query.is_empty() {
+        &req.title
+    } else {
+        &req.query
+    };
+    build_match_spec(
+        query,
+        req.year,
+        req.season,
+        req.episode,
+        !req.imdb_id.is_empty(),
+    )
 }
 
 /// `searchIndexer`: one indexer's MAX_PER_INDEXER rows most relevant to `req`, in answer order
@@ -1154,7 +1168,11 @@ pub async fn search_indexer(
     allow_private: bool,
     spec: &MatchSpec,
 ) -> Result<Vec<Candidate>, String> {
-    let timeout_ms = if timeout_ms == 0 { DEFAULT_TIMEOUT_MS } else { timeout_ms };
+    let timeout_ms = if timeout_ms == 0 {
+        DEFAULT_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
     let rows = match ix.indexer_type.as_str() {
         "stremio" => query_stremio(ix, req, timeout_ms, allow_private).await,
         "torznab" => query_torznab(ix, req, timeout_ms, allow_private).await,
@@ -1170,7 +1188,7 @@ pub async fn search_indexer(
         .into_iter()
         .map(|row| (match_relevance(&row, Some(spec)), row))
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
     Ok(ranked
         .into_iter()
         .take(MAX_PER_INDEXER)

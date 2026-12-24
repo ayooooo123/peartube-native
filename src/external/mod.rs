@@ -733,7 +733,10 @@ async fn search_peartube(
     background: bool,
 ) -> PearTubeSearchHits {
     let Some(node) = node else {
-        return PearTubeSearchHits { library: Vec::new(), global: Vec::new() };
+        return PearTubeSearchHits {
+            library: Vec::new(),
+            global: Vec::new(),
+        };
     };
     let library = if !parsed.id.is_empty() {
         node.search(Some(&parsed.id), SearchOptions::default())
@@ -1567,7 +1570,11 @@ impl ExternalHost {
     }
 
     /// The ranking of what `job` has, with every candidate kept playable.
-    fn answer_search(&self, job: &search_job::UnifiedSearch, remember: bool) -> search_job::Snapshot {
+    fn answer_search(
+        &self,
+        job: &search_job::UnifiedSearch,
+        remember: bool,
+    ) -> search_job::Snapshot {
         let parsed_id = job.parsed_id();
         let snap = job.snapshot(self.get_cached_candidates_for_id(&parsed_id));
         if remember {
@@ -1594,7 +1601,10 @@ impl ExternalHost {
     /// source has results, with `searchId`, `version` and the `pending` sources; asking again
     /// with that `searchId` and `version` waits for the next source and answers the merged
     /// ranking, until `complete`. Without either it answers once every source has.
-    pub async fn search_streams(&self, mut req: Value) -> Result<SearchStreamsResponse, ExternalError> {
+    pub async fn search_streams(
+        &self,
+        mut req: Value,
+    ) -> Result<SearchStreamsResponse, ExternalError> {
         let ask = search_job::take_job_ask(&mut req);
         if let Some(id) = ask.search_id.as_deref()
             && let Some(job) = self.search_jobs.get(id)
@@ -3692,7 +3702,9 @@ mod tests {
                               <torznab:attr name="infohash" value="4444444444444444444444444444444444444444"/>
                               <torznab:attr name="seeders" value="12"/></item>
                             </channel></rss>"#;
-                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(xml))))
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                            xml,
+                        ))))
                     });
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
@@ -3725,7 +3737,9 @@ mod tests {
         .expect("search ok");
         let took = started.elapsed();
         assert!(
-            res.candidates.first().is_some_and(|c| c.public.title.starts_with("Weeds.S01E01")),
+            res.candidates
+                .first()
+                .is_some_and(|c| c.public.title.starts_with("Weeds.S01E01")),
             "first was {:?}",
             res.candidates.first().map(|c| &c.public.title)
         );
