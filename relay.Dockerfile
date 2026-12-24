@@ -1,6 +1,6 @@
 # The Rust relay image (`peartube-relay`), a drop-in for the JS relay image: same env, ports
 # and /data store. Build context: this stack's crates under `stack/` (peartube-native and its
-# path dependencies) and the PearTube app's `src/ui.js` and `web/assets` under `peartube/`.
+# path dependencies) and the PearTube app's `src/ui.js`, `src/search-rank.js` and `web/assets` under `peartube/`.
 #
 #   podman build -f stack/peartube-native/relay.Dockerfile -t peartube-relay-rs <context>
 
@@ -8,6 +8,7 @@
 FROM docker.io/library/node:22-bookworm-slim AS web
 WORKDIR /app
 COPY peartube/src/ui.js src/ui.js
+COPY peartube/src/search-rank.js src/search-rank.js
 COPY peartube/web/assets web/assets
 RUN node -e "import('./src/ui.js').then(m => require('fs').writeFileSync('web/index.html', m.page))" \
   && mkdir /web && cp web/index.html web/assets/peartube_web*.wasm* web/assets/player-worker.js /web/
