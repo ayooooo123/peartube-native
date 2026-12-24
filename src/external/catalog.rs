@@ -2362,7 +2362,10 @@ mod tests {
         )
         .await
         .expect("a cached search must not wait for the library listing");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "a repeat search while the first listing is stuck returns at once"
+        );
         assert_eq!(cached.items[0].title, "The Waltons");
         assert_eq!(
             node.search_calls.load(Ordering::SeqCst),
