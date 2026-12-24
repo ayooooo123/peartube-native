@@ -3253,9 +3253,11 @@ mod tests {
                             Ok::<_, std::convert::Infallible>(resp)
                         }
                     });
-                    let _ = http1::Builder::new()
+                    // A client that hangs up early ends its connection; the test reads only the posts.
+                    http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                        .ok();
                 });
             }
         });
