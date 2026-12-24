@@ -628,7 +628,18 @@ impl PeerCommands {
             match host.search(params, Some(&mut emit)).await {
                 Ok(all) => {
                     if !tx.is_closed() {
-                        let frame = json!({ "event": "done", "data": all.summary }).to_string();
+                        // The summary carries every row too: the apps' bridges build their
+                        // answer from `done` alone.
+                        let s = &all.summary;
+                        let frame = json!({ "event": "done", "data": {
+                            "query": s.query,
+                            "sources": s.sources,
+                            "results": all.results,
+                            "bySource": s.by_source,
+                            "truncated": s.truncated,
+                            "errors": s.errors,
+                        } })
+                        .to_string();
                         let _ = tx.send(Ok(Bytes::from(frame)));
                     }
                 }

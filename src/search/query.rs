@@ -53,15 +53,141 @@ pub fn fold(s: &str) -> String {
     out
 }
 
-/// A query as words: folded, split at spaces and ASCII punctuation, at most 8 words of 2 or
-/// more characters (`words`).
+/// Spaces, ASCII punctuation, and the punctuation a phone keyboard types instead (’ “ ” – — …
+/// « » · ¿ and CJK marks), so "Schindler’s List" splits like "Schindler's List" (`SEP`).
+fn is_sep(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '\u{00A1}'..='\u{00BF}'
+                | '\u{2010}'..='\u{2027}'
+                | '\u{2030}'..='\u{205E}'
+                | '\u{3000}'..='\u{303F}'
+        )
+}
+
+fn split_words(folded: &str) -> impl Iterator<Item = &str> {
+    folded.split(is_sep).filter(|w| w.chars().count() >= 2)
+}
+
+/// A query as words: folded, split at `is_sep`, at most 8 words of 2 or more characters
+/// (`words`).
 pub fn words(q: &str) -> Vec<String> {
     let cut: String = fold(q).chars().take(MAX_QUERY).collect();
-    cut.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
-        .filter(|w| w.chars().count() >= 2)
+    split_words(&cut)
         .take(MAX_WORDS)
         .map(str::to_owned)
         .collect()
+}
+
+// Relevance (`rankTitle`): a hit matches when every word of the query is in its folded text, in
+// any order; a year (1900-2099) is optional unless the query is only years. Matches rank by how
+// the title's words compare with the query's: exact, prefix, phrase, whole words, part. Year
+// words stay out of that comparison; a query year in the title lifts it, only other years lower
+// it; fewer extra words come first; a leading "the" or "an" does not count.
+const EXACT: i64 = 5;
+const PREFIX: i64 = 4;
+const PHRASE: i64 = 3;
+const WHOLE: i64 = 2;
+const PART: i64 = 1;
+
+fn is_year(w: &str) -> bool {
+    let b = w.as_bytes();
+    b.len() == 4 && (b.starts_with(b"19") || b.starts_with(b"20")) && b[2..].iter().all(u8::is_ascii_digit)
+}
+
+fn required(ws: &[String]) -> Vec<&str> {
+    let core: Vec<&str> = ws.iter().map(String::as_str).filter(|w| !is_year(w)).collect();
+    if core.is_empty() {
+        ws.iter().map(String::as_str).collect()
+    } else {
+        core
+    }
+}
+
+fn bare<'a>(ws: &'a [&'a str]) -> &'a [&'a str] {
+    if ws.len() > 1 && matches!(ws[0], "the" | "an") {
+        &ws[1..]
+    } else {
+        ws
+    }
+}
+
+fn starts_at(t: &[&str], q: &[&str], at: usize) -> bool {
+    t.len() >= at + q.len() && t[at..at + q.len()] == *q
+}
+
+/// Whether folded `text` holds every required word of `ws` (`matches`).
+pub fn matches_words(text: &str, ws: &[String]) -> bool {
+    !ws.is_empty() && required(ws).iter().all(|w| text.contains(w))
+}
+
+/// How well `title` answers query words `ws` (`words`): higher first (`rankTitle`).
+pub fn rank_title(title: &str, ws: &[String]) -> i64 {
+    if ws.is_empty() {
+        return 0;
+    }
+    let folded = fold(title);
+    let all: Vec<&str> = split_words(&folded).collect();
+    let core = required(ws);
+    let only_years = ws.iter().all(|w| is_year(w));
+    let filtered: Vec<&str> = if only_years {
+        all.clone()
+    } else {
+        all.iter().copied().filter(|w| !is_year(w)).collect()
+    };
+    let t = bare(&filtered);
+    let q = bare(&core);
+    let level = if t.len() == q.len() && starts_at(t, q, 0) {
+        EXACT
+    } else if starts_at(t, q, 0) {
+        PREFIX
+    } else if (1..t.len()).any(|i| starts_at(t, q, i)) {
+        PHRASE
+    } else if q.iter().all(|w| t.contains(w)) {
+        WHOLE
+    } else {
+        PART
+    };
+    let mut year = 0;
+    if !only_years {
+        let asked: Vec<&str> = ws.iter().map(String::as_str).filter(|w| is_year(w)).collect();
+        if !asked.is_empty() {
+            let mut has = all.iter().filter(|w| is_year(w)).peekable();
+            if all.iter().any(|w| is_year(w) && asked.contains(w)) {
+                year = 1;
+            } else if has.peek().is_some() {
+                year = -1;
+            }
+        }
+    }
+    let extra = t.len().saturating_sub(q.len()).min(99) as i64;
+    level * 1000 + year * 100 - extra
+}
+
+#[cfg(test)]
+mod relevance_tests {
+    use super::*;
+
+    fn rank(title: &str, q: &str) -> i64 {
+        rank_title(title, &words(q))
+    }
+
+    /// The owner's `weeds` cases, levels as the JS rules (`rankTitle`) define them.
+    #[test]
+    fn weeds_levels_match_the_js_rules() {
+        assert_eq!(rank("Weeds", "weeds"), 5000);
+        assert_eq!(rank("Weeds S01E01", "weeds"), 3999);
+        assert_eq!(rank("In the Weeds", "weeds"), 2998);
+        assert_eq!(rank("Tumbleweeds", "weeds"), 1000);
+        assert_eq!(rank("Weeds (2005)", "weeds 2005"), 5100);
+        assert_eq!(rank("Weeds 2010", "weeds 2005"), 4900);
+        assert_eq!(rank("The Office", "office"), 5000);
+        assert_eq!(rank("Schindler’s List", "schindler's list"), 5000);
+        assert!(matches_words(&fold("Weeds S01E01 imdb:tt0439100"), &words("weeds 2005")));
+        assert!(!matches_words(&fold("Tumbleweeds"), &words("weeds s01e01")));
+    }
 }
 
 /// `validId`: a lowercased catalog id of at most 80 characters.
@@ -120,6 +246,8 @@ pub(super) struct Row {
     pub size: u64,
     pub relays: Vec<String>,
     pub exact: bool,
+    /// `rank_title` of the title for the run's words.
+    pub rank: i64,
 }
 
 impl Row {
