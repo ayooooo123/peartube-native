@@ -288,7 +288,7 @@ impl UnifiedSearch {
                 let records = build_publish_records(&ranked, &snap.extras, parsed, req_title);
                 // Shared with the P2P index in the background; the answer never waits for it.
                 if !records.is_empty() {
-                    let _ = node.publish_magnets(records, false).await;
+                    node.publish_magnets(records, false).await.ok();
                 }
             });
         }
@@ -394,7 +394,8 @@ impl UnifiedSearch {
     /// `waitFor`: the next change after `since`, or `wait`, or at once when nothing is pending.
     pub async fn wait_for(&self, since: u64, wait: Duration) {
         let mut rx = self.shared.version.subscribe();
-        let _ = tokio::time::timeout(wait, async {
+        // Elapsed is the normal end of the wait.
+        tokio::time::timeout(wait, async {
             loop {
                 {
                     let s = lock(&self.shared.state);
@@ -407,7 +408,8 @@ impl UnifiedSearch {
                 }
             }
         })
-        .await;
+        .await
+        .ok();
     }
 
     /// `firstResults`: once anything can be shown (a PearTube hit or a candidate) or every
@@ -645,7 +647,7 @@ mod tests {
                         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    stream.write_all(resp.as_bytes()).await.ok();
                 });
             }
         });
