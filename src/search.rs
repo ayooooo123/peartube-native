@@ -1509,6 +1509,61 @@ mod tests {
         run
     }
 
+    fn weeds_row(title: &str, n: u64, relays: usize) -> Row {
+        Row {
+            key: format!("search/{n}"),
+            entry: WatchEntry {
+                id: format!("imdb:tt{:07}", n),
+                title: title.to_owned(),
+                sha256: Some("a".repeat(64)),
+                blobs: format!("{:064x}", n),
+                blob: Some(BlobPointer {
+                    block_offset: 0,
+                    block_length: 10,
+                    byte_offset: 0,
+                    byte_length: 5000,
+                }),
+                synthetic: false,
+            },
+            size: 5000,
+            relays: (0..relays).map(|i| format!("relay{i}")).collect(),
+            exact: false,
+        }
+    }
+
+    /// Owner query `weeds`: the title that is exactly the query ranks first and survives the
+    /// limit, even when substring matches (Tumbleweeds, Seaweeds) have more relays.
+    #[test]
+    fn an_exact_title_ranks_first_and_is_never_cut_by_the_limit() {
+        let run = Run::renew("weeds".to_owned(), None, 0, None);
+        {
+            let mut r = lock(&run);
+            for i in 0..6u64 {
+                r.rows.push(weeds_row(&format!("Tumbleweeds Part {i}"), i + 1, 3));
+            }
+            r.rows.push(weeds_row("Seaweeds of the Pacific", 20, 4));
+            r.rows.push(weeds_row("Weeds", 30, 1));
+        }
+        let r = lock(&run);
+        let out = rows(&r, 5, false);
+        let titles: Vec<&str> = out.iter().filter_map(|v| v["title"].as_str()).collect();
+        assert_eq!(titles.first(), Some(&"Weeds"), "order was {titles:?}");
+    }
+
+    /// `Weeds S01E01` names one episode: that row outranks a bare title match with more relays.
+    #[test]
+    fn an_episode_query_ranks_the_matching_episode_first() {
+        let run = Run::renew("weeds s01e01".to_owned(), None, 0, None);
+        {
+            let mut r = lock(&run);
+            r.rows.push(weeds_row("Weeds S01E02", 1, 5));
+            r.rows.push(weeds_row("Weeds S01E01", 2, 1));
+        }
+        let r = lock(&run);
+        let out = rows(&r, 5, false);
+        assert_eq!(out[0]["title"], "Weeds S01E01");
+    }
+
     /// No ask in flight means no wait at all; a flat sleep would always spend the window.
     #[tokio::test]
     async fn a_fast_answer_ends_the_wait_before_the_window() {
