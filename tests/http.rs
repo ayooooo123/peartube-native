@@ -2193,10 +2193,16 @@ async fn wasm_gz_routes_serve_get_and_head_with_gzip_mime_and_versioned_cache_co
         ("vp9", &vp9_gz),
         ("av1", &av1_gz),
     ] {
-        std::fs::write(format!("{}/peartube_web_{pack}.wasm.gz", dir.path().display()), gz)
-            .expect("write pack gz");
-        std::fs::write(format!("{}/peartube_web_{pack}.wasm", dir.path().display()), &pack_raw)
-            .expect("write pack wasm");
+        std::fs::write(
+            format!("{}/peartube_web_{pack}.wasm.gz", dir.path().display()),
+            gz,
+        )
+        .expect("write pack gz");
+        std::fs::write(
+            format!("{}/peartube_web_{pack}.wasm", dir.path().display()),
+            &pack_raw,
+        )
+        .expect("write pack wasm");
     }
 
     let api = Api::<Fake>::new(Options {
