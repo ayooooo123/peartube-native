@@ -31,7 +31,7 @@ use crate::traffic::Connection as _;
 use crate::wire::peartube::{SearchHit, SearchHits, SearchQuery};
 
 use query::{MAX_URI, Row, check_hit, holders_in, valid_id, watch_entry};
-pub use query::{fold, words};
+pub use query::{fold, matches_words, rank_title, words};
 
 /// `SEARCH_TOPIC`: `hash('peartube/search/v2/0')`.
 pub static SEARCH_TOPIC: LazyLock<[u8; 32]> =
@@ -95,7 +95,8 @@ async fn wait_for_asks_inner(run: &Arc<Mutex<Run>>, inner: Option<&Inner>, wait_
             let notified = notify.clone().notified_owned();
             {
                 let r = lock(run);
-                if r.pending == 0 && r.answered > 0 && (!wait_for_hits || !r.rows.is_empty()) {
+                // The first hits return at once; a slow relay's answer arrives later as an update.
+                if !r.rows.is_empty() || (r.pending == 0 && r.answered > 0 && !wait_for_hits) {
                     return;
                 }
             }
@@ -785,6 +786,7 @@ fn rows(run: &Run, limit: usize, include_synthetic: bool) -> Vec<Value> {
     out.sort_by(|a, b| {
         b.exact
             .cmp(&a.exact)
+            .then(b.rank.cmp(&a.rank))
             .then(b.relays.len().cmp(&a.relays.len()))
             .then(a.entry.title.cmp(&b.entry.title))
     });
@@ -927,18 +929,25 @@ impl Inner {
         } else {
             (query.limit as usize).min(MAX_HITS)
         };
+        let offered = self.offered().await;
+        // Rank every match before the limit cuts, so it cuts noise, never the title asked for.
+        let mut found: Vec<(i64, &Offer)> = offered
+            .iter()
+            .filter(|offer| {
+                let id = &offer.entry.id;
+                if let Some(mid) = &mid
+                    && id != mid
+                    && !id.starts_with(&format!("{mid}:"))
+                {
+                    return false;
+                }
+                ws.is_empty() || matches_words(&offer.text, &ws)
+            })
+            .map(|offer| (rank_title(&offer.entry.title, &ws), offer))
+            .collect();
+        found.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut hits = Vec::new();
-        for offer in self.offered().await.iter() {
-            let id = &offer.entry.id;
-            if let Some(mid) = &mid
-                && id != mid
-                && !id.starts_with(&format!("{mid}:"))
-            {
-                continue;
-            }
-            if !ws.iter().all(|w| offer.text.contains(w.as_str())) {
-                continue;
-            }
+        for (_, offer) in found {
             let uri = format_watch_uri(&watch_entry(&offer.entry), "", "");
             if uri.len() <= MAX_URI {
                 self.host
@@ -1353,6 +1362,7 @@ impl Inner {
                     entry.blobs, b.block_offset, b.block_length, b.byte_offset, b.byte_length
                 );
                 let exact = r.mid.as_deref() == Some(entry.id.as_str());
+                let rank = rank_title(&entry.title, &words(&r.q));
                 let index = match r.rows.iter().position(|row| row.key == key) {
                     Some(index) => index,
                     None => {
@@ -1362,6 +1372,7 @@ impl Inner {
                             entry,
                             relays: Vec::new(),
                             exact,
+                            rank,
                         });
                         r.rows.len() - 1
                     }
@@ -1507,6 +1518,68 @@ mod tests {
             }
         }
         run
+    }
+
+    fn weeds_row(title: &str, n: u64, relays: usize) -> Row {
+        Row {
+            key: format!("search/{n}"),
+            entry: WatchEntry {
+                id: format!("imdb:tt{:07}", n),
+                title: title.to_owned(),
+                sha256: Some("a".repeat(64)),
+                blobs: format!("{:064x}", n),
+                blob: Some(BlobPointer {
+                    block_offset: 0,
+                    block_length: 10,
+                    byte_offset: 0,
+                    byte_length: 5000,
+                }),
+                synthetic: false,
+            },
+            size: 5000,
+            relays: (0..relays).map(|i| format!("relay{i}")).collect(),
+            exact: false,
+            rank: 0,
+        }
+    }
+
+    fn push_ranked(r: &mut Run, mut row: Row) {
+        row.rank = rank_title(&row.entry.title, &words(&r.q));
+        r.rows.push(row);
+    }
+
+    /// Owner query `weeds`: the title that is exactly the query ranks first and survives the
+    /// limit, even when substring matches (Tumbleweeds, Seaweeds) have more relays.
+    #[test]
+    fn an_exact_title_ranks_first_and_is_never_cut_by_the_limit() {
+        let run = Run::renew("weeds".to_owned(), None, 0, None);
+        {
+            let mut r = lock(&run);
+            for i in 0..6u64 {
+                let row = weeds_row(&format!("Tumbleweeds Part {i}"), i + 1, 3);
+                push_ranked(&mut r, row);
+            }
+            push_ranked(&mut r, weeds_row("Seaweeds of the Pacific", 20, 4));
+            push_ranked(&mut r, weeds_row("Weeds", 30, 1));
+        }
+        let r = lock(&run);
+        let out = rows(&r, 5, false);
+        let titles: Vec<&str> = out.iter().filter_map(|v| v["title"].as_str()).collect();
+        assert_eq!(titles.first(), Some(&"Weeds"), "order was {titles:?}");
+    }
+
+    /// `Weeds S01E01` names one episode: that row outranks a bare title match with more relays.
+    #[test]
+    fn an_episode_query_ranks_the_matching_episode_first() {
+        let run = Run::renew("weeds s01e01".to_owned(), None, 0, None);
+        {
+            let mut r = lock(&run);
+            push_ranked(&mut r, weeds_row("Weeds S01E02", 1, 5));
+            push_ranked(&mut r, weeds_row("Weeds S01E01", 2, 1));
+        }
+        let r = lock(&run);
+        let out = rows(&r, 5, false);
+        assert_eq!(out[0]["title"], "Weeds S01E01");
     }
 
     /// No ask in flight means no wait at all; a flat sleep would always spend the window.

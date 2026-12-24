@@ -1890,14 +1890,16 @@ mod tests {
             .await;
         assert_eq!(movies.source, "p2p");
         assert_eq!(movies.note, None);
-        assert_eq!(browse_ids(&movies), ["tt0234215", "tt0242653", "tt0133093"]);
-        let matrix = &movies.items[2];
+        // The exact title ranks first (app #1045), above higher-scored titles that only start
+        // with the word.
+        assert_eq!(browse_ids(&movies), ["tt0133093", "tt0234215", "tt0242653"]);
+        let matrix = &movies.items[0];
         assert_eq!(matrix.id, "imdb:tt0133093");
         assert_eq!(matrix.media_type, "movie");
         assert_eq!(matrix.title, "The Matrix");
         assert_eq!(matrix.year, Some(1999));
         assert_eq!(matrix.poster, format!("/v1/art/{}", "a".repeat(64)));
-        assert_eq!(movies.items[0].poster, "/v1/poster/tt0234215");
+        assert_eq!(movies.items[1].poster, "/v1/poster/tt0234215");
 
         // The movie or series filter picks the index bucket of that kind only.
         let series = svc
@@ -1910,7 +1912,7 @@ mod tests {
         let page = svc
             .browse(matrix_query("movie", 1), Some(&node), &settings)
             .await;
-        assert_eq!(browse_ids(&page), ["tt0242653", "tt0133093"]);
+        assert_eq!(browse_ids(&page), ["tt0234215", "tt0242653"]);
         let past_end = svc
             .browse(matrix_query("movie", 3), Some(&node), &settings)
             .await;
@@ -1983,7 +1985,7 @@ mod tests {
             p2p.source, "p2p",
             "P2P-only mode served the cached clearnet answer"
         );
-        assert_eq!(browse_ids(&p2p), ["tt0234215", "tt0242653", "tt0133093"]);
+        assert_eq!(browse_ids(&p2p), ["tt0133093", "tt0234215", "tt0242653"]);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         // Back on clearnet, the cached Cinemeta answer is still good.

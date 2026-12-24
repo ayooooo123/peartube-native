@@ -248,20 +248,110 @@ pub struct MetaRevokeResult {
     pub writer: String,
 }
 
-/// Scores a prefix-bucket hit against a folded query (`-1` if not all words match).
-pub fn match_bucket_hit(hit: &MetaIndexHit, q_fold: &str, q_words: &[&str]) -> i64 {
-    let hay = fold_text(&format!("{} {}", hit.title, hit.subtitle));
-    if !q_words.iter().all(|w| hay.contains(w)) {
-        return -1;
-    }
-    let title_fold = fold_text(&hit.title);
-    if title_fold == q_fold {
-        i64::from(hit.score) + 20_000
-    } else if title_fold.starts_with(q_fold) {
-        i64::from(hit.score) + 10_000
+const MAX_LOOKUP_BUCKETS: usize = 4;
+
+/// The index buckets (`idx/<kind>/<prefix>`) that can hold a title answering `query`
+/// (`bucketPrefixes`). The mirror files a title under its squashed 3-letter prefix and under the
+/// prefix of every title and subtitle word of 3 or more letters, keeping each bucket's 48
+/// best-scored titles, so a crowded prefix like "the" drops most of its titles. Each significant
+/// query word's own bucket is read instead (a leading the/a/an is skipped); a query with no such
+/// word reads its squashed prefix, which is where a short title like "Up" sits.
+pub fn bucket_prefixes(query: &str) -> Vec<String> {
+    let folded = fold_text(query);
+    let ws: Vec<&str> = folded.split(' ').filter(|w| !w.is_empty()).collect();
+    let sig = if ws.len() > 1 && matches!(ws[0], "the" | "a" | "an") {
+        &ws[1..]
     } else {
-        i64::from(hit.score)
+        &ws[..]
+    };
+    let mut out: Vec<String> = Vec::new();
+    for w in sig {
+        if w.chars().count() >= 3 {
+            let pfx = fold_prefix3(w);
+            if !out.contains(&pfx) {
+                out.push(pfx);
+            }
+        }
     }
+    if out.is_empty() {
+        let pfx = fold_prefix3(query);
+        if !pfx.is_empty() {
+            out.push(pfx);
+        }
+    }
+    out.truncate(MAX_LOOKUP_BUCKETS);
+    out
+}
+
+/// The query words a bucket hit must answer: search words, or every folded word when none
+/// qualifies (a one-letter title).
+pub fn meta_query_words(query: &str) -> Vec<String> {
+    let ws = crate::search::words(query);
+    if !ws.is_empty() {
+        return ws;
+    }
+    fold_text(query)
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a bucket hit answers every query word, over its title, subtitle and year.
+pub fn bucket_hit_matches(hit: &MetaIndexHit, ws: &[String]) -> bool {
+    let year = if hit.year > 0 {
+        hit.year.to_string()
+    } else {
+        String::new()
+    };
+    crate::search::matches_words(
+        &crate::search::fold(&format!("{} {} {}", hit.title, hit.subtitle, year)),
+        ws,
+    )
+}
+
+/// A bucket hit's rank (`rankTitle`, the title's year counted): exact title first.
+pub fn bucket_hit_rank(hit: &MetaIndexHit, ws: &[String]) -> i64 {
+    if hit.year > 0 {
+        crate::search::rank_title(&format!("{} {}", hit.title, hit.year), ws)
+    } else {
+        crate::search::rank_title(&hit.title, ws)
+    }
+}
+
+/// Runs every source's read at once, each for at most `timeout`. Once one answers with hits, the
+/// rest get `grace` more, so a slow or unreachable source never holds back what a fast one has.
+/// Answers arrive in completion order.
+pub async fn gather_sources<T, F>(reads: Vec<F>, timeout: Duration, grace: Duration) -> Vec<Vec<T>>
+where
+    F: std::future::Future<Output = Vec<T>>,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let mut pending: FuturesUnordered<_> = reads
+        .into_iter()
+        .map(|read| async move {
+            tokio::time::timeout(timeout, read)
+                .await
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match deadline {
+            Some(at) => match tokio::time::timeout_at(at, pending.next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+            None => pending.next().await,
+        };
+        let Some(hits) = next else { break };
+        if !hits.is_empty() && deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + grace);
+        }
+        out.push(hits);
+    }
+    out
 }
 
 // --- Snapshot list & index bucket generation (shared between MetaStore & MetaMirror) ---
@@ -1965,6 +2055,90 @@ mod tests {
     use std::sync::mpsc;
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn meta_hit(title: &str, score: u16, year: u16) -> MetaIndexHit {
+        MetaIndexHit {
+            id: title.to_owned(),
+            title: title.to_owned(),
+            subtitle: String::new(),
+            year,
+            score,
+            thumb_hash: Vec::new(),
+            poster_hash: String::new(),
+        }
+    }
+
+    /// Ranks hits the way `MetaStore::search` does: matching hits, rank, then score.
+    fn ranked(hits: &[MetaIndexHit], query: &str) -> Vec<String> {
+        let ws = meta_query_words(query);
+        let mut out: Vec<(i64, &MetaIndexHit)> = hits
+            .iter()
+            .filter(|h| bucket_hit_matches(h, &ws))
+            .map(|h| (bucket_hit_rank(h, &ws), h))
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.score.cmp(&a.1.score)));
+        out.into_iter().map(|(_, h)| h.title.clone()).collect()
+    }
+
+    /// `the office` reads the "off" bucket, not the crowded "the" one; `up` keeps its squashed
+    /// prefix; at most 4 buckets.
+    #[test]
+    fn meta_search_reads_each_significant_words_bucket() {
+        assert_eq!(bucket_prefixes("The Office"), ["off"]);
+        assert_eq!(bucket_prefixes("weeds 2005")[0], "wee");
+        assert_eq!(bucket_prefixes("Up"), [fold_prefix3("Up")]);
+        assert_eq!(bucket_prefixes("the"), ["the"]);
+        assert_eq!(bucket_prefixes("aaa bbb ccc ddd eee").len(), 4);
+    }
+
+    /// `weeds` and `weeds 2005` put Weeds first over higher-scored near matches.
+    #[test]
+    fn meta_search_ranks_the_exact_title_first() {
+        let bucket = [
+            meta_hit("Seaweeds Saga", 900, 2019),
+            meta_hit("Weeds of Wrath", 800, 1999),
+            meta_hit("Tumbleweeds", 700, 2010),
+            meta_hit("Weeds", 10, 2005),
+        ];
+        for q in ["weeds", "Weeds 2005"] {
+            let got = ranked(&bucket, q);
+            assert_eq!(
+                got.first().map(String::as_str),
+                Some("Weeds"),
+                "{q}: {got:?}"
+            );
+            assert_eq!(
+                got.get(1).map(String::as_str),
+                Some("Weeds of Wrath"),
+                "{q}"
+            );
+        }
+    }
+
+    /// A slow source does not hold back a fast one past the grace.
+    #[tokio::test]
+    async fn meta_search_does_not_wait_for_a_slow_source() {
+        let slow = Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            vec![1]
+        })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
+        let fast = Box::pin(async { vec![2] })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
+        let started = std::time::Instant::now();
+        let got = gather_sources(
+            vec![slow, fast],
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(got, [vec![2]]);
+    }
 
     fn minimal_png(tag: u8) -> Vec<u8> {
         let mut bytes = vec![
