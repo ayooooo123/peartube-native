@@ -24,8 +24,11 @@ use url::Url;
 use crate::node::meta_helpers::parse_hex32;
 use crate::node::network::HomeRelayEndpoint;
 
-use super::http_client::{FetchExtras, HttpFetchOptions, http_json_with, parse_http_url};
-use super::{ExternalError, NodeGetter, lock};
+use super::http_client::{
+    FetchExtras, HttpFetchOptions, RequestBody, http_json, http_json_with, parse_http_url,
+};
+use super::store::HomeRelayConfig;
+use super::{ExternalError, NodeGetter, SaveResponse, lock};
 
 const STATUS_TIMEOUT_MS: u64 = 5_000;
 const MAX_STATUS_BYTES: usize = 1024 * 1024;
@@ -288,6 +291,50 @@ pub(super) fn auth_headers(token: &str) -> Vec<(String, String)> {
         return Vec::new();
     }
     vec![("authorization".to_owned(), format!("Bearer {token}"))]
+}
+
+/// `homeRelayAcquire`: starts a save on the home relay, `POST /v1/acquire` with `body`.
+pub(super) async fn home_relay_acquire(
+    relay: &HomeRelayConfig,
+    body: Value,
+    allow_private: bool,
+) -> Result<SaveResponse, ExternalError> {
+    if !relay.enabled || relay.url.is_empty() {
+        return Err(ExternalError::bad_request(
+            "Home relay is not enabled or configured",
+        ));
+    }
+    let id = body["id"].as_str().unwrap_or_default().to_owned();
+    let title = body["title"].as_str().unwrap_or_default().to_owned();
+    let res = http_json(
+        &format!("{}/v1/acquire", relay.url.trim_end_matches('/')),
+        HttpFetchOptions {
+            method: hyper::Method::POST,
+            headers: auth_headers(&relay.api_token),
+            body: RequestBody::Json(body),
+            timeout_ms: 15_000,
+            allow_private,
+            allow_lan: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    if !(200..300).contains(&res.status) {
+        let msg = res
+            .data
+            .as_ref()
+            .and_then(|d| d.get("error"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Home relay refused acquire (HTTP {})", res.status));
+        return Err(ExternalError::bad_gateway(msg));
+    }
+    Ok(SaveResponse {
+        target: "relay".to_owned(),
+        job: res.data.unwrap_or(Value::Null),
+        id,
+        title,
+    })
 }
 
 #[cfg(test)]

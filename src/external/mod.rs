@@ -44,7 +44,7 @@ use crate::node::meta_helpers::{
     MetaSearchHit,
 };
 use crate::node::network::HomeRelayEndpoint;
-use crate::protocol::{hex_encode, js_trim};
+use crate::protocol::{hex_encode, is_id, js_trim};
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
 
@@ -52,8 +52,8 @@ use self::catalog::{
     CatalogBrowseQuery, CatalogBrowseResponse, CatalogService, TitleDetailResponse,
 };
 use self::debrid::{DebridSelection, check_debrid_cache, resolve_with_debrid};
-use self::home_relay::{HomeRelayConnection, HomeRelayLink, auth_headers};
-use self::http_client::{HttpFetchOptions, RequestBody, http_json};
+use self::home_relay::{HomeRelayConnection, HomeRelayLink, auth_headers, home_relay_acquire};
+use self::http_client::{HttpFetchOptions, http_json};
 use self::indexers::{IndexerError, IndexerSearchRequest, search_indexers, test_indexer};
 use self::proxy::{
     ResolvedStream, StreamProxyResponse, direct_play_url_for, parse_byte_range,
@@ -2251,6 +2251,27 @@ impl ExternalHost {
             let active = self.get_active_token(&resolved.token);
             (resolved.token, active)
         } else {
+            // A Discover video has no stream token: the home relay saves its page URL itself.
+            // The relay refuses a URL that is not http(s).
+            let page_url = req.get("url").and_then(Value::as_str).map(js_trim);
+            if let Some(page_url) = page_url.filter(|url| {
+                !url.is_empty() && req.get("target").and_then(Value::as_str) == Some("relay")
+            }) {
+                let title = if fallback_title.is_empty() {
+                    page_url
+                } else {
+                    &fallback_title
+                };
+                let mut body = json!({
+                    "title": title,
+                    "source": { "url": page_url, "page": true, "audio": false },
+                    "private": req.get("private").and_then(Value::as_bool).unwrap_or(false),
+                });
+                if let Some(id) = req.get("id").and_then(Value::as_str).filter(|id| is_id(id)) {
+                    body["id"] = json!(id);
+                }
+                return home_relay_acquire(&cfg.home_relay, body, self.allow_private_urls).await;
+            }
             (String::new(), None)
         };
         let Some(active) = active else {
@@ -2322,41 +2343,13 @@ impl ExternalHost {
         let is_private = req.get("private").and_then(Value::as_bool).unwrap_or(false);
 
         if target == "relay" {
-            let base = cfg.home_relay.url.trim_end_matches('/');
-            let res = http_json(
-                &format!("{base}/v1/acquire"),
-                HttpFetchOptions {
-                    method: Method::POST,
-                    headers: auth_headers(&cfg.home_relay.api_token),
-                    body: RequestBody::Json(json!({
-                        "id": media_id,
-                        "title": title,
-                        "source": { "url": upstream_url },
-                        "private": is_private,
-                    })),
-                    timeout_ms: 15_000,
-                    allow_private: self.allow_private_urls,
-                    allow_lan: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-            if !(200..300).contains(&res.status) {
-                let msg = res
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("error"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("Home relay refused acquire (HTTP {})", res.status));
-                return Err(ExternalError::bad_gateway(msg));
-            }
-            return Ok(SaveResponse {
-                target: "relay".to_owned(),
-                job: res.data.unwrap_or(Value::Null),
-                id: media_id,
-                title,
+            let body = json!({
+                "id": media_id,
+                "title": title,
+                "source": { "url": upstream_url },
+                "private": is_private,
             });
+            return home_relay_acquire(&cfg.home_relay, body, self.allow_private_urls).await;
         }
 
         let acquirer = (self.acquirer)()
