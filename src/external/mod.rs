@@ -2621,6 +2621,26 @@ impl ExternalHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ranked (and cached) P2P candidate keeps its release name, so it still ranks by it
+    /// when read back (`releaseName` travels with the app's candidate object).
+    #[test]
+    fn a_ranked_p2p_candidate_keeps_its_release_name() {
+        let c = Candidate {
+            id: "p2p-1".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Garden Hour".to_owned(),
+            release_name: "Weeds.S01E01.720p.WEB-DL".to_owned(),
+            ..Candidate::default()
+        };
+        let ranked = release_parser::rank_candidates(
+            vec![c],
+            &release_parser::RankingConfig::default(),
+            None,
+        );
+        let back = ranked_to_candidate(ranked.into_iter().next().expect("ranked"));
+        assert_eq!(back.release_name, "Weeds.S01E01.720p.WEB-DL");
+    }
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;

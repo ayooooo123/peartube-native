@@ -586,11 +586,8 @@ mod tests {
     use super::super::release_parser::{build_match_spec, match_relevance};
     use super::*;
 
-    /// A P2P hit is ranked by its release name first (`releaseName || title`), so a hit whose
-    /// display title names another show still counts as the exact episode asked for.
-    #[test]
-    fn p2p_release_name_ranks_before_the_title() {
-        let hit = MagnetHit {
+    fn weeds_hit() -> MagnetHit {
+        MagnetHit {
             id: "p2p-1".to_owned(),
             kind: "magnet".to_owned(),
             source_kind: "p2p-magnet".to_owned(),
@@ -618,9 +615,42 @@ mod tests {
             relays: 1,
             exact: false,
             indexers: Vec::new(),
-        };
-        let (candidate, _) = p2p_hit_to_candidate(hit);
+        }
+    }
+
+    /// A P2P hit is ranked by its release name first (`releaseName || title`), so a hit whose
+    /// display title names another show still counts as the exact episode asked for.
+    #[test]
+    fn p2p_release_name_ranks_before_the_title() {
+        let (candidate, _) = p2p_hit_to_candidate(weeds_hit());
         let spec = build_match_spec("Weeds S01E01", None, None, None, false);
         assert_eq!(match_relevance(&candidate, Some(&spec)), 15);
+    }
+
+    /// An indexer found the same torrent first: the merged candidate keeps the P2P release
+    /// name, as the app's merge (`...prev` over the P2P hit) does.
+    #[test]
+    fn a_p2p_release_name_survives_the_merge_into_an_indexer_duplicate() {
+        let hit = weeds_hit();
+        let ext = Candidate {
+            id: "ext-1".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Garden Hour".to_owned(),
+            info_hash: hit.info_hash.clone(),
+            ..Candidate::default()
+        };
+        let (merged, _) = merge_and_dedupe_sources(vec![hit], vec![ext]);
+        assert_eq!(merged.len(), 1, "one torrent");
+        assert_eq!(merged[0].release_name, "Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264");
+    }
+
+    /// The app clips `releaseName` to 300 bytes (`clipUtf8(releaseRaw || titleRaw, 300)`,
+    /// `src/external/unified.js:45`), on a character boundary.
+    #[test]
+    fn a_p2p_release_name_is_clipped_to_300_bytes() {
+        let mut hit = weeds_hit();
+        hit.release_name = "é".repeat(200);
+        let (candidate, _) = p2p_hit_to_candidate(hit);
+        assert_eq!(candidate.release_name, "é".repeat(150));
     }
 }
