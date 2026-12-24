@@ -467,13 +467,17 @@ async fn old_holders_of_a_waiting_renewal_go_when_the_lookup_ends() {
 
 /// A relay asked by the replaced run can answer after the renewal started: its row is on no
 /// screen, but a cast of the same file still shown finds that relay too, as long as the others.
+/// The first hits end a search at once (app #1043), so the renewal here waits only because the
+/// fast relay no longer answers.
 #[tokio::test(start_paused = true)]
 async fn a_late_answer_to_the_replaced_run_is_a_cast_holder_during_the_renewal() {
     let (host, gs) = setup().await;
-    let _fast = Relay::connect(&host, &gs, ms(0), true);
+    let fast_relay = Relay::connect(&host, &gs, ms(0), true);
     let _slow = Relay::connect(&host, &gs, ms(2500), true);
     assert_eq!(selected(&gs, Foreground).await, hit());
+    sleep(ms(2000)).await;
     age(&gs, ms(10_500));
+    fast_relay.silent.store(true, Ordering::Release);
     let renewal = start(&gs, Prewarm);
     sleep(ms(200)).await;
     let (fast, slow) = ("11".repeat(32), "12".repeat(32));
@@ -483,8 +487,10 @@ async fn a_late_answer_to_the_replaced_run_is_a_cast_holder_during_the_renewal()
     let mut held = gs.holders_of(&file());
     held.sort();
     assert_eq!(held, [fast.as_str(), &slow], "the late relay is a holder");
-    assert_eq!(renewal.await.expect("the call settles"), hit());
-    assert_eq!(gs.holders_of(&file()), [fast], "the renewal's own relay");
+    // The silent relay never answers the renewal and the slow one answers after the window.
+    assert!(renewal.await.expect("the call settles").is_empty());
+    sleep(ms(600)).await;
+    assert_eq!(gs.holders_of(&file()), [slow], "the renewal's own relay");
     gs.close();
 }
 
