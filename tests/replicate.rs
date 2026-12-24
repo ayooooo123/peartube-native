@@ -386,6 +386,36 @@ async fn many_films_replicate_across_more_than_twenty_four_cores() {
         "pass took {elapsed:?}: {report}"
     );
 
+    // What the relay shows: `/v1/status` cachedBytes and each listed film's cachedBytes count every
+    // copied film, also those whose core the pass evicted past the 24-core cap and opened again.
+    // A reopened core once kept the count of its first opening and lost the listener that counts
+    // downloads, so a replica's cache total stopped growing while it kept copying.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cached = follower.status().await.cached_bytes;
+        let listed = follower
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search");
+        let short: Vec<&str> = films
+            .iter()
+            .filter(|(published, bytes)| {
+                !listed.iter().any(|entry| {
+                    entry.id == published.announce.id && entry.cached_bytes == bytes.len() as u64
+                })
+            })
+            .map(|(published, _)| published.announce.id.as_str())
+            .collect();
+        if cached == expected_bytes && short.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "status counts {cached} cached bytes of {expected_bytes}; films short of their size: {short:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
     seeder.close().await.expect("publisher closes");
     for (published, expected) in &films {
         assert_eq!(
