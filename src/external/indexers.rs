@@ -14,11 +14,17 @@ use url::Url;
 use crate::protocol::{encode_uri_component, hex_encode, js_trim};
 
 use super::http_client::{HttpFetchOptions, http_fetch, http_json, sanitize_proxy_headers};
-use super::release_parser::{Candidate, build_magnet, extract_info_hash, parse_size_bytes};
+use super::release_parser::{
+    Candidate, MatchSpec, build_magnet, build_match_spec, extract_info_hash, find_sxxeyy,
+    match_relevance, parse_size_bytes,
+};
 use super::store::IndexerConfig;
 use super::{ExternalError, TestResult};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 8_000;
+// Rows read from one answer, then the MAX_PER_INDEXER most relevant to the search are kept: an
+// indexer lists by date or seeders, so a cut before relevance drops exact matches.
+const RAW_PER_INDEXER: usize = 500;
 const MAX_PER_INDEXER: usize = 60;
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000";
 
@@ -499,7 +505,7 @@ async fn query_stremio(
     }
 
     let mut out = Vec::new();
-    for s in streams.iter().take(MAX_PER_INDEXER) {
+    for s in streams.iter().take(RAW_PER_INDEXER) {
         let (release_title, filename, seeders, size_bytes, cached_hint) = parse_stremio_meta(s);
         let info_hash = clean_info_hash(&[
             s.get("infoHash").and_then(Value::as_str).unwrap_or(""),
@@ -623,28 +629,43 @@ fn build_nab_url(indexer: &IndexerConfig, req: &IndexerSearchRequest) -> Result<
         set_query_param(&mut u, "imdbid", &format!("tt{imdb_digits}"));
     } else {
         set_query_param(&mut u, "t", "search");
-        let base_q = if !req.query.is_empty() {
-            req.query.clone()
-        } else {
-            req.title.clone()
-        };
-        let mut q_parts = Vec::new();
-        if !base_q.is_empty() {
-            q_parts.push(base_q);
-        }
-        if req.media_type == "series"
-            && let (Some(s), Some(e)) = (req.season, req.episode)
-        {
-            q_parts.push(format!("S{s:02}E{e:02}"));
-        } else if let Some(y) = req.year {
-            q_parts.push(y.to_string());
-        }
-        set_query_param(&mut u, "q", js_trim(&q_parts.join(" ")));
+        set_query_param(&mut u, "q", &text_query(req, true));
     }
     if !indexer.categories.is_empty() {
         set_query_param(&mut u, "cat", &indexer.categories);
     }
     Ok(u.to_string())
+}
+
+/// `textQuery`: the query plus `SxxEyy` for an episode (or the year, when `with_year`), each only
+/// when the query does not already say it. Indexers match every word, so a repeated `S01E01` or
+/// year finds nothing on many.
+fn text_query(req: &IndexerSearchRequest, with_year: bool) -> String {
+    let base = js_trim(if req.query.is_empty() { &req.title } else { &req.query });
+    if req.media_type == "series"
+        && let (Some(s), Some(e)) = (req.season, req.episode)
+    {
+        if find_sxxeyy(base.as_bytes()).is_some() {
+            return base.to_owned();
+        }
+        return js_trim(&format!("{base} S{s:02}E{e:02}")).to_owned();
+    }
+    if with_year
+        && let Some(y) = req.year.filter(|&y| y > 0)
+        && !has_whole_number(base, &y.to_string())
+    {
+        return js_trim(&format!("{base} {y}")).to_owned();
+    }
+    base.to_owned()
+}
+
+/// `\b<digits>\b`.
+fn has_whole_number(text: &str, digits: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = text.as_bytes();
+    text.match_indices(digits).any(|(i, m)| {
+        (i == 0 || !word(bytes[i - 1])) && bytes.get(i + m.len()).is_none_or(|&b| !word(b))
+    })
 }
 
 fn is_http_url_ci(s: &str) -> bool {
@@ -681,7 +702,7 @@ async fn query_torznab(
     let mut out = Vec::new();
     for block in find_xml_blocks(&res.body, "item")
         .into_iter()
-        .take(MAX_PER_INDEXER)
+        .take(RAW_PER_INDEXER)
     {
         let title = xml_tag(block, "title");
         if title.is_empty() {
@@ -806,7 +827,7 @@ async fn query_newznab(
     let mut out = Vec::new();
     for block in find_xml_blocks(&res.body, "item")
         .into_iter()
-        .take(MAX_PER_INDEXER)
+        .take(RAW_PER_INDEXER)
     {
         let title = xml_tag(block, "title");
         if title.is_empty() {
@@ -921,7 +942,7 @@ async fn query_zilean(
     }
 
     let mut out = Vec::new();
-    for row in rows.iter().take(MAX_PER_INDEXER) {
+    for row in rows.iter().take(RAW_PER_INDEXER) {
         let info_hash = clean_info_hash(&[
             row.get("info_hash").and_then(Value::as_str).unwrap_or(""),
             row.get("infoHash").and_then(Value::as_str).unwrap_or(""),
@@ -972,21 +993,7 @@ async fn query_nyaa(
     timeout_ms: u64,
     allow_private: bool,
 ) -> Result<Vec<Candidate>, String> {
-    let mut q_parts = Vec::new();
-    let base_q = if !req.query.is_empty() {
-        &req.query
-    } else {
-        &req.title
-    };
-    if !base_q.is_empty() {
-        q_parts.push(base_q.clone());
-    }
-    if req.media_type == "series"
-        && let (Some(s), Some(e)) = (req.season, req.episode)
-    {
-        q_parts.push(format!("S{s:02}E{e:02}"));
-    }
-    let q = js_trim(&q_parts.join(" ")).to_owned();
+    let q = text_query(req, false);
     if q.is_empty() {
         return Ok(Vec::new());
     }
@@ -1014,7 +1021,7 @@ async fn query_nyaa(
     let mut out = Vec::new();
     for block in find_xml_blocks(&res.body, "item")
         .into_iter()
-        .take(MAX_PER_INDEXER)
+        .take(RAW_PER_INDEXER)
     {
         let title = xml_tag(block, "title");
         let info_hash = clean_info_hash(&[&xml_tag(block, "nyaa:infoHash")]);
@@ -1054,7 +1061,7 @@ async fn query_nyaa(
     Ok(out)
 }
 
-fn dedupe_candidates(list: Vec<Candidate>) -> Vec<Candidate> {
+pub fn dedupe_candidates(list: Vec<Candidate>) -> Vec<Candidate> {
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, Candidate> = HashMap::new();
 
@@ -1113,18 +1120,9 @@ fn dedupe_candidates(list: Vec<Candidate>) -> Vec<Candidate> {
     order.into_iter().filter_map(|k| map.remove(&k)).collect()
 }
 
-pub async fn search_indexers(
-    indexers: &[IndexerConfig],
-    req: &IndexerSearchRequest,
-    timeout_ms: u64,
-    allow_private: bool,
-) -> IndexerSearchResult {
-    let effective_timeout = if timeout_ms == 0 {
-        DEFAULT_TIMEOUT_MS
-    } else {
-        timeout_ms
-    };
-    let active: Vec<&IndexerConfig> = indexers
+/// `activeIndexers`.
+pub fn active_indexers(indexers: &[IndexerConfig]) -> Vec<&IndexerConfig> {
+    indexers
         .iter()
         .filter(|ix| {
             ix.enabled
@@ -1133,18 +1131,59 @@ pub async fn search_indexers(
                     "stremio" | "torznab" | "newznab" | "zilean" | "nyaa"
                 )
         })
-        .collect();
+        .collect()
+}
 
-    let futures = active.iter().map(|ix| async move {
-        match ix.indexer_type.as_str() {
-            "stremio" => query_stremio(ix, req, effective_timeout, allow_private).await,
-            "torznab" => query_torznab(ix, req, effective_timeout, allow_private).await,
-            "newznab" => query_newznab(ix, req, effective_timeout, allow_private).await,
-            "zilean" => query_zilean(ix, req, effective_timeout, allow_private).await,
-            "nyaa" => query_nyaa(ix, req, effective_timeout, allow_private).await,
-            _ => Err("Unsupported indexer type".to_owned()),
-        }
-    });
+/// `indexerMatchSpec`.
+pub fn indexer_match_spec(req: &IndexerSearchRequest) -> MatchSpec {
+    let query = if req.query.is_empty() { &req.title } else { &req.query };
+    build_match_spec(query, req.year, req.season, req.episode, !req.imdb_id.is_empty())
+}
+
+/// `searchIndexer`: one indexer's MAX_PER_INDEXER rows most relevant to `req`, in answer order
+/// among equals.
+pub async fn search_indexer(
+    ix: &IndexerConfig,
+    req: &IndexerSearchRequest,
+    timeout_ms: u64,
+    allow_private: bool,
+    spec: &MatchSpec,
+) -> Result<Vec<Candidate>, String> {
+    let timeout_ms = if timeout_ms == 0 { DEFAULT_TIMEOUT_MS } else { timeout_ms };
+    let rows = match ix.indexer_type.as_str() {
+        "stremio" => query_stremio(ix, req, timeout_ms, allow_private).await,
+        "torznab" => query_torznab(ix, req, timeout_ms, allow_private).await,
+        "newznab" => query_newznab(ix, req, timeout_ms, allow_private).await,
+        "zilean" => query_zilean(ix, req, timeout_ms, allow_private).await,
+        "nyaa" => query_nyaa(ix, req, timeout_ms, allow_private).await,
+        _ => Err("Unsupported indexer type".to_owned()),
+    }?;
+    if rows.len() <= MAX_PER_INDEXER {
+        return Ok(rows);
+    }
+    let mut ranked: Vec<(u32, Candidate)> = rows
+        .into_iter()
+        .map(|row| (match_relevance(&row, Some(spec)), row))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(ranked
+        .into_iter()
+        .take(MAX_PER_INDEXER)
+        .map(|(_, row)| row)
+        .collect())
+}
+
+pub async fn search_indexers(
+    indexers: &[IndexerConfig],
+    req: &IndexerSearchRequest,
+    timeout_ms: u64,
+    allow_private: bool,
+) -> IndexerSearchResult {
+    let active = active_indexers(indexers);
+    let spec = indexer_match_spec(req);
+    let futures = active
+        .iter()
+        .map(|ix| search_indexer(ix, req, timeout_ms, allow_private, &spec));
 
     let settled = join_all(futures).await;
     let mut raw = Vec::new();
@@ -1347,6 +1386,26 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    /// `Weeds S01E01` is sent once: a query that already names the episode gets no second tag.
+    #[test]
+    fn text_query_never_repeats_the_episode_or_year() {
+        let ep = IndexerSearchRequest {
+            media_type: "series".to_owned(),
+            query: "Weeds S01E01".to_owned(),
+            season: Some(1),
+            episode: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(text_query(&ep, true), "Weeds S01E01");
+        let year = IndexerSearchRequest {
+            media_type: "movie".to_owned(),
+            query: "Weeds 2005".to_owned(),
+            year: Some(2005),
+            ..Default::default()
+        };
+        assert_eq!(text_query(&year, true), "Weeds 2005");
     }
 
     #[test]

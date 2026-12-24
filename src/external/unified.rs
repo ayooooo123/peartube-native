@@ -14,7 +14,8 @@ use super::CanonicalId;
 use super::indexers::IndexerError;
 use super::parse_canonical_id;
 use super::release_parser::{
-    Candidate, PublicCandidate, RankedCandidate, build_magnet, extract_info_hash, parse_release,
+    Candidate, PublicCandidate, RankedCandidate, build_magnet, extract_info_hash, find_sxxeyy,
+    parse_release,
 };
 
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000";
@@ -109,7 +110,7 @@ pub fn prepare_search_request(req: &Value) -> (CanonicalId, SearchRequestMeta) {
             .unwrap_or(""),
     )
     .to_ascii_lowercase();
-    let explicit_type = match raw_type.as_str() {
+    let mut explicit_type = match raw_type.as_str() {
         "series" | "show" | "tv" => "series".to_owned(),
         "movie" => "movie".to_owned(),
         _ => String::new(),
@@ -141,6 +142,29 @@ pub fn prepare_search_request(req: &Value) -> (CanonicalId, SearchRequestMeta) {
             .is_some_and(|s| !js_trim(s).is_empty());
         if !has_id && looks_like_imdb_id(&raw_query) {
             obj.insert("id".to_owned(), Value::String(raw_query.clone()));
+        }
+        // A free-text `Show S01E02` asks for that episode of a series (clients may send only
+        // `query`).
+        let has_id = obj
+            .get("id")
+            .or_else(|| obj.get("imdbId"))
+            .is_some_and(|v| v.as_str().is_none_or(|s| !s.is_empty()) && !v.is_null());
+        let season_given = obj
+            .get("season")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+        if !has_id
+            && let Some((Some(s), Some(e))) = find_sxxeyy(raw_query.as_bytes())
+        {
+            if !season_given {
+                obj.insert("season".to_owned(), Value::from(s));
+                obj.insert("episode".to_owned(), Value::from(e));
+                if explicit_type.is_empty() {
+                    obj.insert("type".to_owned(), Value::String("series".to_owned()));
+                }
+            }
+            if explicit_type.is_empty() {
+                explicit_type = "series".to_owned();
+            }
         }
     }
 
