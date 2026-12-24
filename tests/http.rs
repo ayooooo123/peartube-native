@@ -2180,8 +2180,30 @@ async fn wasm_gz_routes_serve_get_and_head_with_gzip_mime_and_versioned_cache_co
     let dir = tempfile::tempdir().expect("tempdir");
     let full_gz = b"\x1f\x8b\x08\x00full-wasm-gz-payload".to_vec();
     let lite_gz = b"\x1f\x8b\x08\x00lite-wasm-gz".to_vec();
+    let h264_gz = b"\x1f\x8b\x08\x00h264-wasm-gz".to_vec();
+    let h265_gz = b"\x1f\x8b\x08\x00h265-wasm-gz".to_vec();
+    let vp9_gz = b"\x1f\x8b\x08\x00vp9-wasm-gz".to_vec();
+    let av1_gz = b"\x1f\x8b\x08\x00av1-wasm-gz".to_vec();
+    let pack_raw = b"\0asm\x01\0\0\0pack-raw".to_vec();
     std::fs::write(dir.path().join("peartube_web.wasm.gz"), &full_gz).expect("write full gz");
     std::fs::write(dir.path().join("peartube_web_lite.wasm.gz"), &lite_gz).expect("write lite gz");
+    for (pack, gz) in [
+        ("h264", &h264_gz),
+        ("h265", &h265_gz),
+        ("vp9", &vp9_gz),
+        ("av1", &av1_gz),
+    ] {
+        std::fs::write(
+            format!("{}/peartube_web_{pack}.wasm.gz", dir.path().display()),
+            gz,
+        )
+        .expect("write pack gz");
+        std::fs::write(
+            format!("{}/peartube_web_{pack}.wasm", dir.path().display()),
+            &pack_raw,
+        )
+        .expect("write pack wasm");
+    }
 
     let api = Api::<Fake>::new(Options {
         web_dir: Some(dir.path().to_path_buf()),
@@ -2199,6 +2221,10 @@ async fn wasm_gz_routes_serve_get_and_head_with_gzip_mime_and_versioned_cache_co
     for (path, expected) in [
         ("/web/peartube_web.wasm.gz", &full_gz),
         ("/web/peartube_web_lite.wasm.gz", &lite_gz),
+        ("/web/peartube_web_h264.wasm.gz", &h264_gz),
+        ("/web/peartube_web_h265.wasm.gz", &h265_gz),
+        ("/web/peartube_web_vp9.wasm.gz", &vp9_gz),
+        ("/web/peartube_web_av1.wasm.gz", &av1_gz),
     ] {
         // Unversioned GET: application/gzip, no Content-Encoding, Cache-Control: no-cache.
         let (status, headers, body) = tokio::time::timeout(
@@ -2304,6 +2330,22 @@ async fn wasm_gz_routes_serve_get_and_head_with_gzip_mime_and_versioned_cache_co
             Some("no-cache")
         );
         assert!(body.is_empty());
+    }
+
+    for pack in ["h264", "h265", "vp9", "av1"] {
+        let path = format!("/web/peartube_web_{pack}.wasm");
+        let (status, headers, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            get_bytes(addr, &path, &[("host", HOST)]),
+        )
+        .await
+        .expect("raw pack GET timeout");
+        assert_eq!(status, 200, "raw {path} must be served");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/wasm")
+        );
+        assert_eq!(body, pack_raw);
     }
 
     tokio::time::timeout(Duration::from_secs(5), server.close())

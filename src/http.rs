@@ -1008,6 +1008,14 @@ impl<N: Node> Api<N> {
                 || path == "/web/peartube_web.wasm.gz"
                 || path == "/web/peartube_web_lite.wasm"
                 || path == "/web/peartube_web_lite.wasm.gz"
+                || path == "/web/peartube_web_h264.wasm"
+                || path == "/web/peartube_web_h264.wasm.gz"
+                || path == "/web/peartube_web_h265.wasm"
+                || path == "/web/peartube_web_h265.wasm.gz"
+                || path == "/web/peartube_web_vp9.wasm"
+                || path == "/web/peartube_web_vp9.wasm.gz"
+                || path == "/web/peartube_web_av1.wasm"
+                || path == "/web/peartube_web_av1.wasm.gz"
                 || path == "/web/player-worker.js")
         {
             let versioned = query(&url, "v").is_some_and(|v| !v.is_empty());
@@ -2986,7 +2994,7 @@ impl<N: Node> Api<N> {
         response
     }
 
-    /// `/web/peartube_web{,_lite}.wasm{,.gz}` and `/web/player-worker.js`, with Brotli > gzip > raw
+    /// `/web/peartube_web{,_lite,_h264,_h265,_vp9,_av1}.wasm{,.gz}` and `/web/player-worker.js`, with Brotli > gzip > raw
     /// for `.wasm`, direct `application/gzip` serving for `.wasm.gz`, ETag, and immutable caching
     /// when versioned via `?v=`.
     fn web_route(
