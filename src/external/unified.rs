@@ -293,6 +293,7 @@ fn p2p_hit_to_candidate(hit: MagnetHit) -> (Candidate, CandidateExtra) {
         kind: "magnet".to_owned(),
         title,
         filename: hit.filename,
+        release_name: hit.release_name,
         info_hash: hit.info_hash,
         magnet,
         direct_url: String::new(),

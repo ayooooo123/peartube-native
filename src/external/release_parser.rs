@@ -89,6 +89,9 @@ pub struct Candidate {
     pub kind: String,
     pub title: String,
     pub filename: String,
+    /// The P2P hit's release name (`releaseName`); ranking reads it before the title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_name: String,
     pub info_hash: String,
     #[serde(default)]
     pub magnet: String,
@@ -1185,12 +1188,18 @@ fn title_tier(rel: &ReleaseTitle, spec: &MatchSpec) -> u32 {
     }
 }
 
-/// `matchRelevance`, 0..15: title tier (exact 3, every word 2, some word 1, none 0; one lower
+/// `matchRelevance`, 0..15, read from the release name, else the title, else the filename:
+/// title tier (exact 3, every word 2, some word 1, none 0; one lower
 /// when its year contradicts the search) × 4 + episode fit (same episode 3, pack of that season
 /// 2, unknown 1, other season or episode 0; 1 when no episode was asked).
 pub fn match_relevance(candidate: &Candidate, spec: Option<&MatchSpec>) -> u32 {
     let Some(spec) = spec else { return 0 };
-    let first = candidate.title.split('\n').next().unwrap_or("");
+    let primary = if candidate.release_name.is_empty() {
+        &candidate.title
+    } else {
+        &candidate.release_name
+    };
+    let first = primary.split('\n').next().unwrap_or("");
     let name = if first.is_empty() { candidate.filename.as_str() } else { first };
     let mut tier = 3;
     if !spec.title.is_empty() {
