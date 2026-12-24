@@ -1391,6 +1391,10 @@ pub struct Network {
     down_bps: Mutex<f64>,
     up_bps: Mutex<f64>,
     inflight: Mutex<Option<(u32, u32)>>,
+    /// How many nodes the DHT was told to bootstrap from.
+    bootstrap_nodes: usize,
+    /// What the heartbeat before read from the swarm. A leaf lock.
+    health: Mutex<super::swarm_health::HealthTracker>,
     closing: Arc<AtomicBool>,
     /// Directory where `<storage>/dht-nodes.json` is persisted (`None` under private routing or custom bootstrap).
     dht_cache_dir: Option<PathBuf>,
@@ -1512,6 +1516,7 @@ impl Network {
         if !announce_cache && !bootstrap.is_empty() && !is_loopback(&bootstrap) {
             rpc.ephemeral = Some(true);
         }
+        let bootstrap_nodes = bootstrap.len();
         rpc.bootstrap = bootstrap;
         rpc.port = port;
         rpc.host = host;
@@ -1579,6 +1584,8 @@ impl Network {
             down_bps: Mutex::new(0.0),
             up_bps: Mutex::new(0.0),
             inflight: Mutex::new(None),
+            bootstrap_nodes,
+            health: Mutex::default(),
             closing,
             dht_cache_dir,
             search: std::sync::OnceLock::new(),
@@ -3453,6 +3460,55 @@ impl Network {
                 .unwrap_or(0),
             retransmits,
         }
+    }
+
+    /// One heartbeat's reading of the public swarm, the `dht` object the relay logs
+    /// ([`super::swarm_health`]). Each call ends an interval of its connection counts.
+    pub async fn swarm_health(&self) -> Value {
+        use super::swarm_health::{Observation, Topic};
+        let ms = |at: Option<std::time::SystemTime>| {
+            let elapsed = at?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(elapsed.as_millis() as u64)
+        };
+        let rpc = self.dht.dht();
+        // A DHT that no longer answers must not stop the heartbeat: its three values print `null`.
+        let (reachable, firewall, routing_table_size) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                (
+                    rpc.reachable().await.ok(),
+                    rpc.firewalled().await.ok(),
+                    self.dht.table_size().await.ok(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+        let swarm = self.swarm.health();
+        let seen = Observation {
+            at: now_ms(),
+            public_peers: self
+                .connections()
+                .iter()
+                .filter(|connection| !connection.is_lan() && !connection.is_private())
+                .count() as u64,
+            topics: swarm
+                .announces
+                .iter()
+                .map(|announce| Topic {
+                    key: announce.topic,
+                    last_ok: ms(announce.last_ok),
+                    last_failed: ms(announce.last_failed),
+                })
+                .collect(),
+            dials_attempted: swarm.dials_attempted,
+            dials_succeeded: swarm.dials_succeeded,
+            inbound_connections: swarm.inbound_connections,
+            reachable,
+            firewall,
+            routing_table_size,
+            relay_nodes: self.dht.current_relay_addresses().len(),
+            bootstrap_nodes: self.bootstrap_nodes,
+        };
+        lock(&self.health).observe(seen)
     }
 
     /// Persists up to 64 active DHT routing-table nodes to `<storage>/dht-nodes.json`
