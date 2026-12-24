@@ -1983,7 +1983,7 @@ mod bounded_stream_tests {
         end: u64,
         part_size: u64,
     ) -> Vec<Result<Bytes, ExternalError>> {
-        let mut stream = Box::pin(nntp_range_stream(
+        let mut stream = std::pin::pin!(nntp_range_stream(
             server,
             file,
             start,
