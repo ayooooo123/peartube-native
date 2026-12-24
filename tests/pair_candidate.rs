@@ -2743,6 +2743,128 @@ async fn reclaim_rescans_old_markers_and_keeps_incomplete_blobs_and_their_source
     owner.close().await.expect("close owner");
 }
 
+/// A store an older build left behind: one film of the [`PHRASE_PHONE`] account, then `files`
+/// beside it. Returns the folder and the film's announce.
+async fn old_folder(id: &str, files: &[(&str, &[u8])]) -> (tempfile::TempDir, Value) {
+    let dir = tempfile::tempdir().expect("old folder");
+    let old = guest(dir.path(), &json!([OFFLINE])).await;
+    let meta = PutMeta {
+        id: id.to_owned(),
+        title: "Old Film".to_owned(),
+        private_entry: None,
+        epoch: None,
+        store: None,
+        expected_size: None,
+        extra: serde_json::Map::new(),
+    };
+    let film = old
+        .put(meta, NodeSource::bytes(b"old film bytes"))
+        .await
+        .expect("put");
+    let film = serde_json::to_value(&film).expect("announce");
+    old.channel().append(film.clone()).await.expect("announce");
+    old.close().await.expect("close old");
+    let identity = json!({ "mnemonic": PHRASE_PHONE }).to_string();
+    std::fs::write(dir.path().join("identity.json"), identity).expect("legacy identity");
+    for (name, body) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, body).expect("saved file");
+    }
+    (dir, film)
+}
+
+/// Reclaim copies only the user's own titles, so a folder that holds other saved files must stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_keeps_an_old_folder_that_still_holds_saved_files() {
+    let kept = json!(["ab".repeat(32)]).to_string();
+    let pins = json!([{ "key": "kept-from-another-channel" }]).to_string();
+    let cases: [(&str, &[u8]); 4] = [
+        ("pins.json", pins.as_bytes()),
+        ("kept-copies.json", kept.as_bytes()),
+        ("staging/Artist - Album (2020)/01 - Song.flac", b"flac"),
+        ("pins.json", b"[{\"key\":"),
+    ];
+    for (name, body) in cases {
+        let (old, _) = old_folder("imdb:tt9400001", &[(name, body)]).await;
+        let owner_dir = tempfile::tempdir().expect("owner");
+        let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+        // The second call reads the marker that the first one wrote.
+        for migrated in [1, 0] {
+            let res = owner
+                .reclaim_legacy_storage(vec![storage(old.path())], vec![], None)
+                .await
+                .expect("reclaim");
+            assert_eq!(
+                (res.migrated, res.removed, res.kept),
+                (migrated, 0, 1),
+                "{name}: {res:?}"
+            );
+            assert!(old.path().join(name).exists(), "{name} is still there");
+        }
+        owner.close().await.expect("close owner");
+    }
+}
+
+/// The library can list a title whose bytes only the old folder holds. An older build certified
+/// such a folder with a complete version-2 marker, which must not authorize the delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_keeps_the_only_copy_of_a_title_the_library_lists_without_its_bytes() {
+    let (old, film) = old_folder("imdb:tt9400002", &[]).await;
+    let owner_dir = tempfile::tempdir().expect("owner");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    owner.channel().append(film).await.expect("list the film");
+    let primary = owner.status().await.channel;
+    let marker = json!({
+        "version": 2, "to": primary, "at": 1, "copied": 0, "locked": 0, "holdsActive": false,
+        "unmigrated": 0
+    });
+    std::fs::write(
+        old.path().join(format!(
+            ".migrated-to-{}",
+            primary.get(..16).expect("prefix")
+        )),
+        marker.to_string(),
+    )
+    .expect("old marker");
+    for _ in 0..2 {
+        let res = owner
+            .reclaim_legacy_storage(vec![storage(old.path())], vec![], None)
+            .await
+            .expect("reclaim");
+        assert_eq!((res.removed, res.kept), (0, 1), "{res:?}");
+    }
+    assert!(old.path().join("corestore").exists());
+    owner.close().await.expect("close owner");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_still_deletes_an_old_folder_with_nothing_left_to_save() {
+    let files: [(&str, &[u8]); 3] = [
+        ("pins.json", b"[]"),
+        ("kept-copies.json", b"[]"),
+        (
+            "staging/Artist - Album (2020)/.peartube-mirrored.json",
+            b"{}",
+        ),
+    ];
+    let (old, _) = old_folder("imdb:tt9400003", &files).await;
+    let owner_dir = tempfile::tempdir().expect("owner");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    let res = owner
+        .reclaim_legacy_storage(vec![storage(old.path())], vec![], None)
+        .await
+        .expect("reclaim");
+    assert_eq!((res.migrated, res.removed), (1, 1), "{res:?}");
+    assert!(!old.path().exists());
+    let rows = owner
+        .search(Some("imdb:tt9400003"), SearchOptions::default())
+        .await
+        .expect("search");
+    assert!(rows.first().is_some_and(|film| film.local), "{rows:?}");
+    owner.close().await.expect("close owner");
+}
+
 /// Builds before `unmigrated` was recorded wrote a well-typed version-2 marker even after skipping a
 /// blob the folder did not hold whole. Reclaim must rescan such a folder of the active account and
 /// keep it, instead of deleting the only copy of the entry on the marker's word.
