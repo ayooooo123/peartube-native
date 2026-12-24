@@ -456,6 +456,7 @@ struct CachedLibraryIndex {
 /// A listing of one node's library that runs on its own task; `done` gets its index.
 struct LibraryListing {
     node_id: usize,
+    started: Instant,
     done: watch::Receiver<Option<LibraryIndex>>,
 }
 
@@ -823,20 +824,26 @@ impl CatalogService {
     /// Starts the listing of the node that the getter returns now on its own task, or joins the
     /// one that runs. One listing at a time per node; it outlives the request that started it,
     /// so a slow followed channel delays the badges of later searches, never their results.
-    /// `None` without a getter, or when the getter's node is not `node_id`.
-    fn library_listing(&self, node_id: usize) -> Option<watch::Receiver<Option<LibraryIndex>>> {
+    /// Returns the listing's index channel and when it started. `None` without a getter, or
+    /// when the getter's node is not `node_id`.
+    fn library_listing(
+        &self,
+        node_id: usize,
+    ) -> Option<(watch::Receiver<Option<LibraryIndex>>, Instant)> {
         let getter = self.current_node.as_ref()?;
         let mut listing = lock(&self.library_index.listing);
         if let Some(running) = listing
             .as_ref()
             .filter(|l| l.node_id == node_id && l.done.has_changed().is_ok())
         {
-            return Some(running.done.clone());
+            return Some((running.done.clone(), running.started));
         }
         let node = getter().filter(|n| node_identity(n.as_ref()) == node_id)?;
         let (tx, done) = watch::channel(None);
+        let started = Instant::now();
         *listing = Some(LibraryListing {
             node_id,
+            started,
             done: done.clone(),
         });
         let state = Arc::clone(&self.library_index);
@@ -860,7 +867,7 @@ impl CatalogService {
             }
             tx.send_replace(Some(index));
         });
-        Some(done)
+        Some((done, started))
     }
 
     /// The node's library index, listed now unless the last listing is fresh. Waits for the
@@ -873,7 +880,7 @@ impl CatalogService {
         if let Some(hit) = self.fresh_library_index(node_id) {
             return hit;
         }
-        if let Some(done) = self.library_listing(node_id) {
+        if let Some((done, _)) = self.library_listing(node_id) {
             return listed(done).await;
         }
         let _refresh_guard = self.library_index_lock.lock().await;
@@ -894,8 +901,9 @@ impl CatalogService {
     }
 
     /// The index for result badges, which never hold results up: the last index answers at
-    /// once (a stale one starts a background listing), and without one the results wait at most
-    /// `LIBRARY_INDEX_GRACE` for the first listing.
+    /// once (a stale one starts a background listing), and without one the results wait for the
+    /// first listing until `LIBRARY_INDEX_GRACE` after it started. A listing stuck past that
+    /// answers every later search at once, without badges.
     async fn current_library_index(&self, node: Option<&dyn ExternalNode>) -> LibraryIndex {
         let Some(n) = node else {
             return LibraryIndex::default();
@@ -910,7 +918,16 @@ impl CatalogService {
         {
             return index;
         }
-        tokio::time::timeout(LIBRARY_INDEX_GRACE, self.get_library_index(node))
+        let Some((done, started)) = self.library_listing(node_id) else {
+            return tokio::time::timeout(LIBRARY_INDEX_GRACE, self.get_library_index(node))
+                .await
+                .unwrap_or_default();
+        };
+        let left = LIBRARY_INDEX_GRACE.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return LibraryIndex::default();
+        }
+        tokio::time::timeout(left, listed(done))
             .await
             .unwrap_or_default()
     }
