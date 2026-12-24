@@ -776,6 +776,16 @@ impl HeldTv {
         .await
     }
 
+    /// Whether the TV answered the phone's open: the TV opens its side on a task of its own, so
+    /// its open may still be on the way after the phone's channel waits.
+    async fn tv_answered(&self) -> bool {
+        eventually(|| {
+            self.tv_mux
+                .is_opened(PAIR_CANDIDATE_SPEC.protocol.name, None)
+        })
+        .await
+    }
+
     /// The types of the events the TV emitted so far.
     fn tv_saw(&mut self) -> &[String] {
         while let Ok(event) = self.tv_events.try_recv() {
@@ -861,9 +871,14 @@ async fn a_cancel_after_the_offer_sends_the_tv_no_reveal() {
     let mut held = HeldTv::open().await;
     let first = held.scan();
     assert!(held.opening().await, "the phone opens the pairing channel");
-    // The TV answers the open; its answer to the offer waits until the phone cancelled.
+    // The TV answers the open; its answer to the offer waits until the phone cancelled. The
+    // uncork sends only what the TV wrote before it, so its open must be written first.
+    assert!(held.tv_answered().await, "the TV answers the open");
+    // The phone's offer waits until the TV's hold is back, so the TV's answer to it is held.
+    held.phone_mux.cork();
     held.tv_mux.uncork();
     held.tv_mux.cork();
+    held.phone_mux.uncork();
     let offered = eventually(|| held.tv_saw().iter().any(|seen| seen == "phoneConnected")).await;
     assert!(offered, "the TV takes the offer");
     held.phone.pairing().cancel("cancelled");
