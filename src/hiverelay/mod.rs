@@ -16,6 +16,9 @@ pub const MAX_SEED_CORES: usize = 64;
 pub const PAGE_SIZE: usize = 16;
 // Keep the JS interval so repeated broadcasts do not overwhelm relays.
 pub const PAGE_INTERVAL_MS: u64 = 750;
+/// How long a relay that denied a core is not offered it again (`DENY_RETRY_MS`). An accept from
+/// it clears the denial sooner.
+pub const DENY_RETRY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const DISCOVERY_EPOCH_MS: u64 = 3_600_000;
 // Refresh twice per epoch to retain the current and next discovery topics.
 pub const EPOCH_REFRESH_MS: u64 = 1_800_000;
