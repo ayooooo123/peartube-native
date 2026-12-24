@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::art::{CINEMETA_URL, is_imdb_id};
 use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem, MetaExternalId, MetaIndexHit};
@@ -23,7 +23,11 @@ use super::{ExternalError, ExternalMeta, ExternalNode, ExternalSettings, NodeGet
 
 const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
 const DETAIL_TTL: Duration = Duration::from_secs(15 * 60);
+/// Library badges come from the last listing of the node's library, refreshed in the background
+/// once it is this old. A listing walks every followed channel, and an unreachable one holds it up.
 const LIBRARY_INDEX_TTL: Duration = Duration::from_secs(5);
+/// With no listing yet, results wait this long for the first one, then go out without badges.
+const LIBRARY_INDEX_GRACE: Duration = Duration::from_millis(250);
 const MAX_CATALOG_CACHE: usize = 128;
 const MAX_DETAIL_CACHE: usize = 256;
 const MAX_BROWSE_ITEMS: usize = 60;
@@ -441,10 +445,32 @@ fn library_index(entries: &[Entry]) -> HashMap<String, LibraryBucket> {
     by_imdb
 }
 
+type LibraryIndex = Arc<HashMap<String, LibraryBucket>>;
+
 struct CachedLibraryIndex {
     node_id: usize,
     at: Instant,
-    index: Arc<HashMap<String, LibraryBucket>>,
+    index: LibraryIndex,
+}
+
+/// A listing of one node's library that runs on its own task; `done` gets its index.
+struct LibraryListing {
+    node_id: usize,
+    done: watch::Receiver<Option<LibraryIndex>>,
+}
+
+#[derive(Default)]
+struct LibraryIndexState {
+    cache: Mutex<Option<CachedLibraryIndex>>,
+    listing: Mutex<Option<LibraryListing>>,
+}
+
+async fn listed(mut done: watch::Receiver<Option<LibraryIndex>>) -> LibraryIndex {
+    done.wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|index| index.clone())
+        .unwrap_or_default()
 }
 
 type BrowseInflightResult = Result<(Vec<CatalogItem>, String), String>;
@@ -719,7 +745,8 @@ pub struct CatalogService {
     catalog_cache: Mutex<HashMap<String, CachedBrowse>>,
     browse_inflight: Mutex<HashMap<String, broadcast::Sender<BrowseInflightResult>>>,
     detail_cache: Mutex<HashMap<String, CachedDetail>>,
-    library_index_cache: Mutex<Option<CachedLibraryIndex>>,
+    library_index: Arc<LibraryIndexState>,
+    /// Serializes listings that run inside the request (a service without a node getter).
     library_index_lock: tokio::sync::Mutex<()>,
     /// `<imdb id>:<slot>` of each picture that a write-through already asked for.
     art_writeback_seen: Mutex<HashSet<String>>,
@@ -736,7 +763,7 @@ impl CatalogService {
             catalog_cache: Mutex::new(HashMap::new()),
             browse_inflight: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
-            library_index_cache: Mutex::new(None),
+            library_index: Arc::default(),
             library_index_lock: tokio::sync::Mutex::new(()),
             art_writeback_seen: Mutex::new(HashSet::new()),
             current_node: None,
@@ -786,27 +813,71 @@ impl CatalogService {
         }
     }
 
-    async fn get_library_index(
-        &self,
-        node: Option<&dyn ExternalNode>,
-    ) -> Arc<HashMap<String, LibraryBucket>> {
+    fn fresh_library_index(&self, node_id: usize) -> Option<LibraryIndex> {
+        lock(&self.library_index.cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
+            .map(|c| Arc::clone(&c.index))
+    }
+
+    /// Starts the listing of the node that the getter returns now on its own task, or joins the
+    /// one that runs. One listing at a time per node; it outlives the request that started it,
+    /// so a slow followed channel delays the badges of later searches, never their results.
+    /// `None` without a getter, or when the getter's node is not `node_id`.
+    fn library_listing(&self, node_id: usize) -> Option<watch::Receiver<Option<LibraryIndex>>> {
+        let getter = self.current_node.as_ref()?;
+        let mut listing = lock(&self.library_index.listing);
+        if let Some(running) = listing
+            .as_ref()
+            .filter(|l| l.node_id == node_id && l.done.has_changed().is_ok())
+        {
+            return Some(running.done.clone());
+        }
+        let node = getter().filter(|n| node_identity(n.as_ref()) == node_id)?;
+        let (tx, done) = watch::channel(None);
+        *listing = Some(LibraryListing {
+            node_id,
+            done: done.clone(),
+        });
+        let state = Arc::clone(&self.library_index);
+        let ours = done.clone();
+        tokio::spawn(async move {
+            let entries = node
+                .search(None, SearchOptions::default())
+                .await
+                .unwrap_or_default();
+            let index = Arc::new(library_index(&entries));
+            *lock(&state.cache) = Some(CachedLibraryIndex {
+                node_id,
+                at: Instant::now(),
+                index: Arc::clone(&index),
+            });
+            {
+                let mut listing = lock(&state.listing);
+                if listing.as_ref().is_some_and(|l| l.done.same_channel(&ours)) {
+                    *listing = None;
+                }
+            }
+            tx.send_replace(Some(index));
+        });
+        Some(done)
+    }
+
+    /// The node's library index, listed now unless the last listing is fresh. Waits for the
+    /// whole listing: title detail marks each episode from it.
+    async fn get_library_index(&self, node: Option<&dyn ExternalNode>) -> LibraryIndex {
         let Some(n) = node else {
-            return Arc::new(HashMap::new());
+            return LibraryIndex::default();
         };
         let node_id = node_identity(n);
-        if let Some(hit) = lock(&self.library_index_cache)
-            .as_ref()
-            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
-            .map(|c| Arc::clone(&c.index))
-        {
+        if let Some(hit) = self.fresh_library_index(node_id) {
             return hit;
         }
+        if let Some(done) = self.library_listing(node_id) {
+            return listed(done).await;
+        }
         let _refresh_guard = self.library_index_lock.lock().await;
-        if let Some(hit) = lock(&self.library_index_cache)
-            .as_ref()
-            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
-            .map(|c| Arc::clone(&c.index))
-        {
+        if let Some(hit) = self.fresh_library_index(node_id) {
             return hit;
         }
         let entries = n
@@ -814,7 +885,7 @@ impl CatalogService {
             .await
             .unwrap_or_default();
         let idx = Arc::new(library_index(&entries));
-        *lock(&self.library_index_cache) = Some(CachedLibraryIndex {
+        *lock(&self.library_index.cache) = Some(CachedLibraryIndex {
             node_id,
             at: Instant::now(),
             index: Arc::clone(&idx),
@@ -822,12 +893,34 @@ impl CatalogService {
         idx
     }
 
+    /// The index for result badges, which never hold results up: the last index answers at
+    /// once (a stale one starts a background listing), and without one the results wait at most
+    /// `LIBRARY_INDEX_GRACE` for the first listing.
+    async fn current_library_index(&self, node: Option<&dyn ExternalNode>) -> LibraryIndex {
+        let Some(n) = node else {
+            return LibraryIndex::default();
+        };
+        let node_id = node_identity(n);
+        let last = lock(&self.library_index.cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id)
+            .map(|c| (Arc::clone(&c.index), c.at.elapsed() >= LIBRARY_INDEX_TTL));
+        if let Some((index, stale)) = last
+            && (!stale || self.library_listing(node_id).is_some())
+        {
+            return index;
+        }
+        tokio::time::timeout(LIBRARY_INDEX_GRACE, self.get_library_index(node))
+            .await
+            .unwrap_or_default()
+    }
+
     pub(super) async fn annotate(
         &self,
         items: Vec<CatalogItem>,
         node: Option<&dyn ExternalNode>,
     ) -> Vec<CatalogItem> {
-        let idx = self.get_library_index(node).await;
+        let idx = self.current_library_index(node).await;
         items
             .into_iter()
             .map(|mut item| {
