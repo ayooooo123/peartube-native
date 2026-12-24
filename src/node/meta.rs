@@ -36,7 +36,7 @@ use crate::meta_wire::{
     MetaSearchSnapshot, MetaShardEntry, art_hash_hex, art_mime_from_code, canonical_meta_id,
     decode_art_ptr, decode_card, decode_detail, decode_index_bucket, decode_list,
     decode_search_snapshot, decode_shard_entry, encode_card, encode_detail, encode_index_bucket,
-    encode_list, encode_meta_op, fold_prefix3, fold_text, meta_discovery_topic,
+    encode_list, encode_meta_op, meta_discovery_topic,
     shard_index_for_hash_hex,
 };
 use crate::node::key_order::KeyOrder;
@@ -45,7 +45,8 @@ use crate::node::meta_helpers::{
     MetaBatchHook, MetaCardWithSource, MetaDetailWithSource, MetaGrantResult, MetaListWithCards,
     MetaRevokeResult, MetaSearchHit, MetaSourceInfo, MetaSourceSpec, ResolvedArt, StoredArt,
     as_mime_code, build_lists_and_buckets, cache_local_meta, is_removable_key,
-    manifest_key_for_key_pair, match_bucket_hit, now_unix_ms, pad5, parse_hex32, parse_meta_spec,
+    bucket_hit_matches, bucket_hit_rank, bucket_prefixes, gather_sources, manifest_key_for_key_pair,
+    meta_query_words, now_unix_ms, pad5, parse_hex32, parse_meta_spec,
 };
 use crate::node::meta_tombstones::{MetaCacheLimits, MetaCacheOptions, MetaCaches};
 use crate::node::network::{ConnectionHandle, Network};
@@ -54,6 +55,8 @@ use crate::protocol::{ROLES, clean_text, format_meta_uri, hex_encode, is_hex64};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const APPLIED_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a metadata search waits for slower sources once one has answered with hits.
+const SEARCH_GRACE: Duration = Duration::from_millis(100);
 const BOOTSTRAP_GRACE: Duration = Duration::from_secs(10);
 
 fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1980,12 +1983,11 @@ impl MetaStore {
         kind: Option<&str>,
         limit: usize,
     ) -> Vec<MetaSearchHit> {
-        let pfx = fold_prefix3(query);
-        if pfx.is_empty() {
+        let prefixes = bucket_prefixes(query);
+        if prefixes.is_empty() {
             return Vec::new();
         }
-        let q_fold = fold_text(query);
-        let q_words: Vec<&str> = q_fold.split(' ').filter(|w| !w.is_empty()).collect();
+        let ws = meta_query_words(query);
         let lim = if limit == 0 { 20 } else { limit.clamp(1, 200) };
         let kind_norm = kind
             .map(|k| k.trim().to_ascii_lowercase())
@@ -1995,43 +1997,57 @@ impl MetaStore {
             None => META_KINDS.to_vec(),
         };
 
-        let mut by_id: HashMap<String, (i64, MetaSearchHit)> = HashMap::new();
-        for src in self.ordered_sources() {
-            let Some(snap_bee) = self.open_snapshot_bee(&src).await else {
-                continue;
-            };
-            for &cur_kind in &kinds {
-                let Ok(Some(node)) = snap_bee
-                    .get_with_options(format!("idx/{cur_kind}/{pfx}").as_bytes(), read_opts())
-                    .await
-                else {
-                    continue;
-                };
-                let Ok(bucket) = decode_index_bucket(&node.value) else {
-                    continue;
-                };
-                for hit in bucket.hits {
-                    let rank = match_bucket_hit(&hit, &q_fold, &q_words);
-                    if rank < 0 {
-                        continue;
-                    }
-                    let replace = by_id
-                        .get(&hit.id)
-                        .is_none_or(|(prev_rank, _)| rank > *prev_rank);
-                    if replace {
-                        by_id.insert(
-                            hit.id.clone(),
-                            (
-                                rank,
-                                MetaSearchHit {
+        // Sources are read at once, each for at most `READ_TIMEOUT`, with `SEARCH_GRACE` for the
+        // rest once one has hits; every bucket of a source is read at once too.
+        let reads: Vec<_> = self
+            .ordered_sources()
+            .into_iter()
+            .map(|src| {
+                let (kinds, prefixes, ws) = (&kinds, &prefixes, &ws);
+                async move {
+                    let Some(snap_bee) = self.open_snapshot_bee(&src).await else {
+                        return Vec::new();
+                    };
+                    let gets = kinds.iter().flat_map(|&cur_kind| {
+                        let snap_bee = &snap_bee;
+                        prefixes.iter().map(move |pfx| async move {
+                            let node = snap_bee
+                                .get_with_options(
+                                    format!("idx/{cur_kind}/{pfx}").as_bytes(),
+                                    read_opts(),
+                                )
+                                .await
+                                .ok()
+                                .flatten()?;
+                            decode_index_bucket(&node.value).ok().map(|b| (cur_kind, b))
+                        })
+                    });
+                    let mut out = Vec::new();
+                    for (cur_kind, bucket) in
+                        futures_util::future::join_all(gets).await.into_iter().flatten()
+                    {
+                        for hit in bucket.hits {
+                            if bucket_hit_matches(&hit, ws) {
+                                out.push(MetaSearchHit {
                                     hit,
                                     kind: cur_kind.to_owned(),
                                     source: src.key.clone(),
-                                },
-                            ),
-                        );
+                                });
+                            }
+                        }
                     }
+                    out
                 }
+            })
+            .collect();
+        let mut by_id: HashMap<String, (i64, MetaSearchHit)> = HashMap::new();
+        for hits in gather_sources(reads, READ_TIMEOUT, SEARCH_GRACE).await {
+            for hit in hits {
+                if by_id.contains_key(&hit.hit.id) {
+                    continue;
+                }
+                let rank = bucket_hit_rank(&hit.hit, &ws);
+                by_id.insert(hit.hit.id.clone(), (rank, hit));
             }
         }
 

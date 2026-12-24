@@ -248,47 +248,100 @@ pub struct MetaRevokeResult {
     pub writer: String,
 }
 
-/// Scores a prefix-bucket hit against a folded query (`-1` if not all words match).
-pub fn match_bucket_hit(hit: &MetaIndexHit, q_fold: &str, q_words: &[&str]) -> i64 {
-    let hay = fold_text(&format!("{} {}", hit.title, hit.subtitle));
-    if !q_words.iter().all(|w| hay.contains(w)) {
-        return -1;
-    }
-    let title_fold = fold_text(&hit.title);
-    if title_fold == q_fold {
-        i64::from(hit.score) + 20_000
-    } else if title_fold.starts_with(q_fold) {
-        i64::from(hit.score) + 10_000
-    } else {
-        i64::from(hit.score)
-    }
-}
+const MAX_LOOKUP_BUCKETS: usize = 4;
 
-// Stubs so the tests compile and fail by assertion; the next commit implements them.
-
+/// The index buckets (`idx/<kind>/<prefix>`) that can hold a title answering `query`
+/// (`bucketPrefixes`). The mirror files a title under its squashed 3-letter prefix and under the
+/// prefix of every title and subtitle word of 3 or more letters, keeping each bucket's 48
+/// best-scored titles, so a crowded prefix like "the" drops most of its titles. Each significant
+/// query word's own bucket is read instead (a leading the/a/an is skipped); a query with no such
+/// word reads its squashed prefix, which is where a short title like "Up" sits.
 pub fn bucket_prefixes(query: &str) -> Vec<String> {
-    vec![fold_prefix3(query)]
+    let folded = fold_text(query);
+    let ws: Vec<&str> = folded.split(' ').filter(|w| !w.is_empty()).collect();
+    let sig = if ws.len() > 1 && matches!(ws[0], "the" | "a" | "an") {
+        &ws[1..]
+    } else {
+        &ws[..]
+    };
+    let mut out: Vec<String> = Vec::new();
+    for w in sig {
+        if w.chars().count() >= 3 {
+            let pfx = fold_prefix3(w);
+            if !out.contains(&pfx) {
+                out.push(pfx);
+            }
+        }
+    }
+    if out.is_empty() {
+        let pfx = fold_prefix3(query);
+        if !pfx.is_empty() {
+            out.push(pfx);
+        }
+    }
+    out.truncate(MAX_LOOKUP_BUCKETS);
+    out
 }
 
+/// The query words a bucket hit must answer: search words, or every folded word when none
+/// qualifies (a one-letter title).
 pub fn meta_query_words(query: &str) -> Vec<String> {
-    vec![fold_text(query)]
+    let ws = crate::search::words(query);
+    if !ws.is_empty() {
+        return ws;
+    }
+    fold_text(query)
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
-pub fn bucket_hit_matches(_hit: &MetaIndexHit, _ws: &[String]) -> bool {
-    true
+/// Whether a bucket hit answers every query word, over its title, subtitle and year.
+pub fn bucket_hit_matches(hit: &MetaIndexHit, ws: &[String]) -> bool {
+    let year = if hit.year > 0 { hit.year.to_string() } else { String::new() };
+    crate::search::matches_words(
+        &crate::search::fold(&format!("{} {} {}", hit.title, hit.subtitle, year)),
+        ws,
+    )
 }
 
-pub fn bucket_hit_rank(_hit: &MetaIndexHit, _ws: &[String]) -> i64 {
-    0
+/// A bucket hit's rank (`rankTitle`, the title's year counted): exact title first.
+pub fn bucket_hit_rank(hit: &MetaIndexHit, ws: &[String]) -> i64 {
+    if hit.year > 0 {
+        crate::search::rank_title(&format!("{} {}", hit.title, hit.year), ws)
+    } else {
+        crate::search::rank_title(&hit.title, ws)
+    }
 }
 
-pub async fn gather_sources<T, F>(reads: Vec<F>, _timeout: Duration, _grace: Duration) -> Vec<Vec<T>>
+/// Runs every source's read at once, each for at most `timeout`. Once one answers with hits, the
+/// rest get `grace` more, so a slow or unreachable source never holds back what a fast one has.
+/// Answers arrive in completion order.
+pub async fn gather_sources<T, F>(reads: Vec<F>, timeout: Duration, grace: Duration) -> Vec<Vec<T>>
 where
     F: std::future::Future<Output = Vec<T>>,
 {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let mut pending: FuturesUnordered<_> = reads
+        .into_iter()
+        .map(|read| async move { tokio::time::timeout(timeout, read).await.unwrap_or_default() })
+        .collect();
     let mut out = Vec::new();
-    for read in reads {
-        out.push(read.await);
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match deadline {
+            Some(at) => match tokio::time::timeout_at(at, pending.next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+            None => pending.next().await,
+        };
+        let Some(hits) = next else { break };
+        if !hits.is_empty() && deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + grace);
+        }
+        out.push(hits);
     }
     out
 }
