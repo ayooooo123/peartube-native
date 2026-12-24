@@ -644,7 +644,10 @@ mod tests {
         };
         let (merged, _) = merge_and_dedupe_sources(vec![hit], vec![ext]);
         assert_eq!(merged.len(), 1, "one torrent");
-        assert_eq!(merged[0].release_name, "Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264");
+        assert_eq!(
+            merged[0].release_name,
+            "Weeds.S01E01.720p.WEB-DL.AAC2.0.H.264"
+        );
     }
 
     /// The app clips `releaseName` to 300 bytes (`clipUtf8(releaseRaw || titleRaw, 300)`,
