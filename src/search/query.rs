@@ -1,5 +1,5 @@
-//! `src/search-query.js`: what global search reads from a query and a hit, and the relays that
-//! answered each file.
+//! `src/search-query.js` and `src/search-rank.js` (`fold`, `words`, `matches`, `rankTitle`):
+//! what global search reads from a query and a hit, and the relays that answered each file.
 
 use std::collections::HashSet;
 
