@@ -264,6 +264,35 @@ pub fn match_bucket_hit(hit: &MetaIndexHit, q_fold: &str, q_words: &[&str]) -> i
     }
 }
 
+// Stubs so the tests compile and fail by assertion; the next commit implements them.
+
+pub fn bucket_prefixes(query: &str) -> Vec<String> {
+    vec![fold_prefix3(query)]
+}
+
+pub fn meta_query_words(query: &str) -> Vec<String> {
+    vec![fold_text(query)]
+}
+
+pub fn bucket_hit_matches(_hit: &MetaIndexHit, _ws: &[String]) -> bool {
+    true
+}
+
+pub fn bucket_hit_rank(_hit: &MetaIndexHit, _ws: &[String]) -> i64 {
+    0
+}
+
+pub async fn gather_sources<T, F>(reads: Vec<F>, _timeout: Duration, _grace: Duration) -> Vec<Vec<T>>
+where
+    F: std::future::Future<Output = Vec<T>>,
+{
+    let mut out = Vec::new();
+    for read in reads {
+        out.push(read.await);
+    }
+    out
+}
+
 // --- Snapshot list & index bucket generation (shared between MetaStore & MetaMirror) ---
 
 fn shelf_spec(kind: &str) -> Option<(&'static str, &'static str)> {
@@ -1965,6 +1994,76 @@ mod tests {
     use std::sync::mpsc;
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn meta_hit(title: &str, score: u16, year: u16) -> MetaIndexHit {
+        MetaIndexHit {
+            id: title.to_owned(),
+            title: title.to_owned(),
+            subtitle: String::new(),
+            year,
+            score,
+            thumb_hash: Vec::new(),
+            poster_hash: String::new(),
+        }
+    }
+
+    /// Ranks hits the way `MetaStore::search` does: matching hits, rank, then score.
+    fn ranked(hits: &[MetaIndexHit], query: &str) -> Vec<String> {
+        let ws = meta_query_words(query);
+        let mut out: Vec<(i64, &MetaIndexHit)> = hits
+            .iter()
+            .filter(|h| bucket_hit_matches(h, &ws))
+            .map(|h| (bucket_hit_rank(h, &ws), h))
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.score.cmp(&a.1.score)));
+        out.into_iter().map(|(_, h)| h.title.clone()).collect()
+    }
+
+    /// `the office` reads the "off" bucket, not the crowded "the" one; `up` keeps its squashed
+    /// prefix; at most 4 buckets.
+    #[test]
+    fn meta_search_reads_each_significant_words_bucket() {
+        assert_eq!(bucket_prefixes("The Office"), ["off"]);
+        assert_eq!(bucket_prefixes("weeds 2005")[0], "wee");
+        assert_eq!(bucket_prefixes("Up"), [fold_prefix3("Up")]);
+        assert_eq!(bucket_prefixes("the"), ["the"]);
+        assert_eq!(bucket_prefixes("aaa bbb ccc ddd eee").len(), 4);
+    }
+
+    /// `weeds` and `weeds 2005` put Weeds first over higher-scored near matches.
+    #[test]
+    fn meta_search_ranks_the_exact_title_first() {
+        let bucket = [
+            meta_hit("Seaweeds Saga", 900, 2019),
+            meta_hit("Weeds of Wrath", 800, 1999),
+            meta_hit("Tumbleweeds", 700, 2010),
+            meta_hit("Weeds", 10, 2005),
+        ];
+        for q in ["weeds", "Weeds 2005"] {
+            let got = ranked(&bucket, q);
+            assert_eq!(got.first().map(String::as_str), Some("Weeds"), "{q}: {got:?}");
+            assert_eq!(got.get(1).map(String::as_str), Some("Weeds of Wrath"), "{q}");
+        }
+    }
+
+    /// A slow source does not hold back a fast one past the grace.
+    #[tokio::test]
+    async fn meta_search_does_not_wait_for_a_slow_source() {
+        let slow = Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            vec![1]
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
+        let fast = Box::pin(async { vec![2] }) as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i32>> + Send>>;
+        let started = std::time::Instant::now();
+        let got = gather_sources(
+            vec![slow, fast],
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        assert_eq!(got, [vec![2]]);
+    }
 
     fn minimal_png(tag: u8) -> Vec<u8> {
         let mut bytes = vec![

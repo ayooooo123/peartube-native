@@ -1836,6 +1836,10 @@ impl MetaStore {
     }
 
     async fn open_snapshot_bee(&self, src: &MetaSource) -> Option<Bee> {
+        #[cfg(test)]
+        if lock(&tests::SLOW_SOURCES).contains(&src.key) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
         applied(&src.bee).await;
         let node = src
             .bee
@@ -2075,6 +2079,9 @@ mod tests {
     use crate::node::core::create_node;
     use serde_json::json;
 
+    /// Channel keys whose snapshot reads take 5 s, standing in for a source no peer serves fast.
+    pub(super) static SLOW_SOURCES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     /// A follower caches its snapshot bee at the first search, then replicates more of the
     /// snapshot core. Reads through the cached bee must see the entries that arrived later.
     #[tokio::test]
@@ -2179,6 +2186,60 @@ mod tests {
         assert!(
             meta.require_source(&key).is_err() && !scoped(&meta),
             "the channel removed last is still subscribed"
+        );
+        node.close().await.expect("close node");
+    }
+
+    /// `MetaStore::search` reads its sources at once: a channel whose snapshot read takes 5 s
+    /// must not hold back another channel's hit past the grace.
+    #[tokio::test]
+    async fn meta_search_answers_before_a_slow_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": false
+        }))
+        .await
+        .expect("node");
+        let meta = node.meta();
+        // The slow source comes first.
+        let slow = meta.create_channel(None).await.expect("slow channel");
+        lock(&SLOW_SOURCES).push(slow.key.clone());
+        let channel = meta.create_channel(None).await.expect("meta channel");
+        let bucket = crate::meta_wire::MetaIndexBucket {
+            kind: "movie".to_owned(),
+            prefix: "wee".to_owned(),
+            hits: vec![crate::meta_wire::MetaIndexHit {
+                id: "imdb:tt0439100".to_owned(),
+                title: "Weeds".to_owned(),
+                subtitle: String::new(),
+                year: 2005,
+                score: 10,
+                thumb_hash: Vec::new(),
+                poster_hash: String::new(),
+            }],
+            updated_at: 0,
+        };
+        meta.publish_search_snapshot(&channel.key, Vec::new(), vec![bucket], 1)
+            .await
+            .expect("publish snapshot");
+
+        let started = std::time::Instant::now();
+        let hits = tokio::time::timeout(
+            Duration::from_secs(30),
+            meta.search("weeds", Some("movie"), 20),
+        )
+        .await
+        .expect("search did not finish in 30 s");
+        let took = started.elapsed();
+        assert_eq!(
+            hits.first().map(|h| h.hit.title.as_str()),
+            Some("Weeds"),
+            "{} hits",
+            hits.len()
+        );
+        assert!(
+            took < Duration::from_millis(900),
+            "the local hit waited {took:?} for the slow source"
         );
         node.close().await.expect("close node");
     }
