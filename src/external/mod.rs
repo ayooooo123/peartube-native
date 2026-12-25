@@ -3110,7 +3110,8 @@ mod tests {
         .expect("local save");
         assert_eq!(local_res.target, "local");
         assert_eq!(local_res.id, "imdb:tt0133093");
-        assert_eq!(local_res.title, "The Matrix 1999");
+        // Nobody gave a title, and the title of a private save is public.
+        assert_eq!(local_res.title, "Private video");
         assert_eq!(lock(&acquirer.calls).len(), 1);
         assert_eq!(
             lock(&acquirer.calls)[0]["source"]["url"],
@@ -3263,6 +3264,59 @@ mod tests {
 
     const DISCOVER_PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
     const DISCOVER_CLIP: &str = "clip:0123456789abcdef";
+
+    #[tokio::test]
+    async fn a_save_never_takes_its_link_or_an_unseen_private_file_name_as_title() {
+        let page = "https://video.example.com/watch/tok3nZq81?sig=tok3nZq81";
+        let link = "https://cdn.example.com/dl/tok3nZq81/movie.mkv?sig=tok3nZq81";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, posts, handle) = fake_home_relay().await;
+        let (host, acquirer) = host_with_relay(dir.path(), port, true).await;
+        for (title, private) in [("", false), (page, false), (page, true)] {
+            host.save_to_peartube(json!({
+                "url": page, "id": DISCOVER_CLIP, "title": title, "target": "relay", "private": private,
+            }))
+            .await
+            .expect("relay save");
+        }
+        let token = host.register_stream_token(
+            ResolvedStream::Http {
+                url: link.to_owned(),
+                headers: Vec::new(),
+                filename: "Holiday.mkv".to_owned(),
+                size_bytes: 100,
+                provider: "direct".to_owned(),
+            },
+            CachedMeta {
+                id: String::new(),
+                imdb_id: String::new(),
+                media_type: "movie".to_owned(),
+                season: None,
+                episode: None,
+                title: String::new(),
+                year: None,
+            },
+        );
+        for (title, private) in [("", false), (link, false), ("", true), ("Seen", true)] {
+            host.save_to_peartube(json!({
+                "token": token, "title": title, "target": "local", "private": private,
+            }))
+            .await
+            .expect("local save");
+        }
+        handle.abort();
+        let title_of = |body: &Value| body["title"].as_str().unwrap_or_default().to_owned();
+        let relay: Vec<String> = lock(&posts).iter().map(|(_, body)| title_of(body)).collect();
+        let local: Vec<String> = lock(&acquirer.calls).iter().map(title_of).collect();
+        for title in &relay[..2] {
+            assert!(title.starts_with("video.example.com 20"), "{title}");
+        }
+        assert_eq!(relay[2], "Private video");
+        assert_eq!(
+            local,
+            ["Holiday.mkv", "Holiday.mkv", "Private video", "Seen"]
+        );
+    }
 
     #[tokio::test]
     async fn relay_save_of_a_page_url_with_no_token_posts_the_page_to_the_home_relay() {

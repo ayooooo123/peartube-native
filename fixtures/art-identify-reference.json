@@ -3145,6 +3145,175 @@
       }
     },
     {
+      "name": "the last part of a path without a file name is no title",
+      "url": "{BASE}/dl/tok3nZq81",
+      "routes": [
+        {
+          "path": "/dl/tok3nZq81",
+          "status": 200,
+          "headers": {
+            "content-type": "video/mp4"
+          }
+        }
+      ],
+      "plan": null,
+      "stableId": false,
+      "requests": [
+        {
+          "method": "HEAD",
+          "path": "/dl/tok3nZq81",
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      ],
+      "out": {
+        "link": {
+          "kind": "file",
+          "name": "tok3nZq81",
+          "site": "127.0.0.1",
+          "audioOnly": false,
+          "size": null,
+          "contentType": "video/mp4"
+        },
+        "parsed": {
+          "title": "",
+          "year": null,
+          "season": null,
+          "episode": null,
+          "resolution": "",
+          "codec": "",
+          "audio": "",
+          "ext": ""
+        },
+        "candidates": [],
+        "match": null,
+        "plain": {
+          "id": "clip:39def306de40da4c",
+          "title": "Untitled"
+        },
+        "site": "127.0.0.1",
+        "audioOnly": false,
+        "suggestedAudio": false
+      }
+    },
+    {
+      "name": "a page named by the id in its path has no title",
+      "url": "{BASE}/watch",
+      "routes": [
+        {
+          "path": "/watch",
+          "status": 200,
+          "headers": {
+            "content-type": "text/html"
+          }
+        }
+      ],
+      "plan": {
+        "stdout": [
+          "{\"title\":\"tok3nZq81\",\"webpageURL\":\"https://vid.example/v/tok3nZq81\"}"
+        ],
+        "exit": 0
+      },
+      "stableId": true,
+      "requests": [
+        {
+          "method": "HEAD",
+          "path": "/watch",
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      ],
+      "out": {
+        "link": {
+          "kind": "page",
+          "name": "tok3nZq81",
+          "site": "vid.example",
+          "audioOnly": false,
+          "uploader": "",
+          "duration": null,
+          "thumbnail": null,
+          "size": null,
+          "resolution": ""
+        },
+        "parsed": {
+          "title": "",
+          "year": null,
+          "season": null,
+          "episode": null,
+          "resolution": "",
+          "codec": "",
+          "audio": "",
+          "ext": ""
+        },
+        "candidates": [],
+        "match": null,
+        "plain": {
+          "id": "clip:32139d1c39c723d2",
+          "title": "Untitled"
+        },
+        "site": "vid.example",
+        "audioOnly": false,
+        "suggestedAudio": false
+      }
+    },
+    {
+      "name": "a link inside a page title is cut",
+      "url": "{BASE}/watch",
+      "routes": [
+        {
+          "path": "/watch",
+          "status": 200,
+          "headers": {
+            "content-type": "text/html"
+          }
+        }
+      ],
+      "plan": {
+        "stdout": [
+          "{\"title\":\"Trip https://vid.example/v?sig=tok3nZq81\",\"webpageURL\":\"https://vid.example/watch?v=4\"}"
+        ],
+        "exit": 0
+      },
+      "stableId": true,
+      "requests": [
+        {
+          "method": "HEAD",
+          "path": "/watch",
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      ],
+      "out": {
+        "link": {
+          "kind": "page",
+          "name": "Trip",
+          "site": "vid.example",
+          "audioOnly": false,
+          "uploader": "",
+          "duration": null,
+          "thumbnail": null,
+          "size": null,
+          "resolution": ""
+        },
+        "parsed": {
+          "title": "Trip",
+          "year": null,
+          "season": null,
+          "episode": null,
+          "resolution": "",
+          "codec": "",
+          "audio": "",
+          "ext": ""
+        },
+        "candidates": [],
+        "match": null,
+        "plain": {
+          "id": "clip:8b64dae00370f641",
+          "title": "Trip"
+        },
+        "site": "vid.example",
+        "audioOnly": false,
+        "suggestedAudio": false
+      }
+    },
+    {
       "name": "a direct file is parsed and searched, hashing the link",
       "url": "{BASE}/dld/The.Matrix.1999.1080p.mkv",
       "routes": [
@@ -3211,7 +3380,7 @@
         ],
         "match": "imdb:tt0133093",
         "plain": {
-          "id": "clip:73fa6125e5a7d01d",
+          "id": "clip:fb375929a60ba85a",
           "title": "The Matrix"
         },
         "site": "127.0.0.1",

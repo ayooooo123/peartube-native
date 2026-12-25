@@ -635,6 +635,27 @@ const identifyCases = [
     stableId: true
   },
   {
+    name: 'the last part of a path without a file name is no title',
+    url: '{BASE}/dl/tok3nZq81',
+    routes: [{ path: '/dl/tok3nZq81', status: 200, headers: { 'content-type': 'video/mp4' } }],
+    plan: null,
+    stableId: false
+  },
+  {
+    name: 'a page named by the id in its path has no title',
+    url: '{BASE}/watch',
+    routes: [{ path: '/watch', status: 200, headers: { 'content-type': 'text/html' } }],
+    plan: { stdout: [JSON.stringify({ title: 'tok3nZq81', webpageURL: 'https://vid.example/v/tok3nZq81' })], exit: 0 },
+    stableId: true
+  },
+  {
+    name: 'a link inside a page title is cut',
+    url: '{BASE}/watch',
+    routes: [{ path: '/watch', status: 200, headers: { 'content-type': 'text/html' } }],
+    plan: { stdout: [JSON.stringify({ title: 'Trip https://vid.example/v?sig=tok3nZq81', webpageURL: 'https://vid.example/watch?v=4' })], exit: 0 },
+    stableId: true
+  },
+  {
     name: 'a direct file is parsed and searched, hashing the link',
     url: '{BASE}/dld/The.Matrix.1999.1080p.mkv',
     routes: [

@@ -68,7 +68,8 @@ const acquireRewrites = {
   "'node:fs'": stub('acquire-mirror-stubs.mjs'),
   "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
   "'b4a'": stub('acquire-mirror-b4a.mjs'),
-  "'./protocol.js'": app_url('src/protocol.js'),
+  "'./save-title.js'": app_url('src/save-title.js'),
+  "'./diagnostics.js'": app_url('src/diagnostics.js'),
   "'./ssrf.js'": stub('acquire-mirror-plants.mjs'),
   "'./identify.js'": stub('acquire-mirror-identify.mjs'),
   "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
@@ -83,6 +84,7 @@ const mirrorRewrites = {
   "'b4a'": stub('acquire-mirror-b4a.mjs'),
   "'task-backoff'": app_pkg('task-backoff'),
   "'./protocol.js'": app_url('src/protocol.js'),
+  "'./save-title.js'": app_url('src/save-title.js'),
   "'./tags.js'": app_url('src/tags.js'),
   "'./providers/soulseek.js'": app_url('src/providers/soulseek.js'),
   "'./providers/staging.js'": app_url('src/providers/staging.js'),
@@ -284,7 +286,7 @@ const traces = {}
   fsStub.setFile('/data/import/Show.S01E02.mkv', 'episode')
   fsStub.setFile('/data/import/Movie.tt1234567.S01E02.1080p.mkv', 'movie')
   fsStub.setFile('/data/import/Clip.mkv', 'clip')
-  fsStub.setFile('/data/import/Clip.mkv.json', JSON.stringify({ id: 'imdb:tt7654321', title: 'Sidecar Title' }))
+  fsStub.setFile('/data/import/Clip.mkv.json', JSON.stringify({ id: 'imdb:tt7654321', title: 'Sidecar https://cdn.example.com/dl/tok3nZq81 Title' }))
   fsStub.setFile('/data/import/notes.txt', 'ignore me')
   fsStub.setFile('/data/import/empty.mp4', '')
   const first = await ctx.host.run('watch-dir', { dir: '/data/import' })

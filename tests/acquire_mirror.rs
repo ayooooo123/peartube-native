@@ -1629,6 +1629,52 @@ async fn acquirer_matches_the_app() {
     }
 
     {
+        const LINK: &str =
+            "https://user:tok3nZq81@cdn.example.com/dl/tok3nZq81/movie.mp4?sig=tok3nZq81";
+        let mut announcing = json!({
+            "jobId": "eeeeeeee-0000-4000-8000-000000000004",
+            "id": "imdb:tt6666666",
+            "title": LINK,
+            "plugin": "http-acquire",
+            "channel": false,
+            "private": false,
+            "status": "announcing",
+            "created": NOW,
+            "store": "video:link",
+            "source": null,
+            "total": 4,
+            "bytes": 4,
+            "error": format!("The link {LINK} answered 403"),
+            "hashState": null,
+            "hashBytes": 0
+        });
+        let mut failed = announcing.clone();
+        failed["jobId"] = json!("eeeeeeee-0000-4000-8000-000000000005");
+        failed["id"] = json!("imdb:tt6666667");
+        failed["status"] = json!("failed");
+        failed["store"] = json!("video:gone");
+        announcing["announce"] = json!({"type": "announce", "id": "imdb:tt6666666", "title": LINK, "size": 4, "sha256": "c".repeat(64), "blobs": "DDDD", "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4}});
+        let harness =
+            Harness::with_jobs(AcquirePath::Acquirer, Some(json!([announcing, failed])));
+        harness.http.plan(
+            (0..4)
+                .map(|_| reply(200, &[("content-length", "3")], &["xyz"]))
+                .collect(),
+        );
+        let titles = [LINK, &format!("Trip {LINK} 2020"), "", &LINK[8..]];
+        for (i, title) in titles.into_iter().enumerate() {
+            settle(&harness).await;
+            add_film(&harness, &format!("imdb:tt888888{i}"), title, LINK, &[]);
+        }
+        settle(&harness).await;
+        let trace = harness.trace();
+        for part in ["list", "calls"] {
+            assert!(!trace[part].to_string().contains("tok3nZq81"), "{part}");
+        }
+        traces.insert("links".into(), trace);
+    }
+
+    {
         let harness = Harness::with_jobs(
             AcquirePath::Acquirer,
             Some(json!([{
@@ -2954,7 +3000,7 @@ async fn mirror_host_matches_the_app() {
         harness.files.set("/data/import/Clip.mkv", "clip");
         harness.files.set(
             "/data/import/Clip.mkv.json",
-            &json!({"id": "imdb:tt7654321", "title": "Sidecar Title"}).to_string(),
+            &json!({"id": "imdb:tt7654321", "title": "Sidecar https://cdn.example.com/dl/tok3nZq81 Title"}).to_string(),
         );
         harness.files.set("/data/import/notes.txt", "ignore me");
         harness.files.set("/data/import/empty.mp4", "");
