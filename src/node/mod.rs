@@ -347,6 +347,12 @@ pub trait Node: Send + Sync + 'static {
     fn account_state(&self) -> impl Future<Output = Result<AccountState, String>> + Send {
         async { Err("Account sync is not available".to_owned()) }
     }
+    fn account_get(
+        &self,
+        _key: &Value,
+    ) -> impl Future<Output = Result<Option<account::AccountRecord>, String>> + Send {
+        async { Err("Account sync is not available".to_owned()) }
+    }
     fn account_put(
         &self,
         _key: &str,

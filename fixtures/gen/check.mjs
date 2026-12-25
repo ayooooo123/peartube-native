@@ -27,6 +27,7 @@ const PROVENANCE = {
 // One entry per committed reference: the generator script, its directory (which JS dependency set it runs
 // with), and whether the generator prints its reference to stdout instead of writing a file.
 const sources = [
+  { file: 'account-sync-reference.json', script: 'fixtures/gen/account-sync.mjs' },
   { file: 'apply-reference.json', script: 'fixtures/gen/apply.mjs' },
   { file: 'art-identify-reference.json', script: 'fixtures/gen/art-identify.mjs' },
   { file: 'blobs-reference.json', script: 'tests/js/blobs-fixtures.mjs', stdout: true },

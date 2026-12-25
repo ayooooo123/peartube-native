@@ -1044,7 +1044,7 @@ fn is_host(text: &str) -> bool {
 }
 
 /// `isBootstrapNode` from the app: a host with no whitespace, `:`, `[` or `]`, then `:port` in 1..=65535.
-fn is_bootstrap_node(text: &str) -> bool {
+pub(crate) fn is_bootstrap_node(text: &str) -> bool {
     let Some((host, port)) = text.rsplit_once(':') else {
         return false;
     };
