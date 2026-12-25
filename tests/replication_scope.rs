@@ -801,10 +801,11 @@ async fn acl_indexer_revoke_epoch_and_diff_sync_purge_deletions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn paired_owner_renames_and_revokes_founder_with_indexer_handoff() {
+async fn paired_owner_renames_and_cannot_revoke_founder() {
     let testnet = LocalTestnet::start().await;
     let dir_a = tempfile::tempdir().expect("tempdir a");
     let dir_b = tempfile::tempdir().expect("tempdir b");
+    let dir_c = tempfile::tempdir().expect("tempdir c");
 
     let a: Arc<CoreNode> = create_node(json!({
         "storage": dir_a.path(), "bootstrap": testnet.bootstrap,
@@ -849,37 +850,59 @@ async fn paired_owner_renames_and_revokes_founder_with_indexer_handoff() {
         Some("Living Room Mac")
     );
 
-    // B revokes founding device A and continues publishing as sole owner.
-    let rev = b
-        .revoke_writer(&channel_key, false)
+    // C may post but is not an owner. The channel has a second owner, B, so the last-owner guard passes.
+    let c: Arc<CoreNode> = create_node(json!({
+        "storage": dir_c.path(), "bootstrap": testnet.bootstrap, "tracker": channel_key,
+    }))
+    .await
+    .expect("node c");
+    let c_writer = c.status_value().await.writer;
+    a.grant_writer_with_options(&c_writer, "writer", "Tablet", false)
         .await
-        .expect("b revokes founder a");
-    assert!(rev.revoked);
-    let id_after = b.identity(false).await.expect("id b after");
-    assert!(
-        !id_after.writers.iter().any(|w| w.key == channel_key),
-        "revoked founder must be absent from writers"
-    );
-    assert!(
-        id_after
-            .writers
-            .iter()
-            .any(|w| w.key == b_writer && w.indexer == Some(true))
-    );
+        .expect("grant c writer");
+    until(Duration::from_secs(30), "c lists every writer", || async {
+        let id = c.identity(false).await.ok()?;
+        (id.writers.len() == 3 && c.status_value().await.writable).then_some(())
+    })
+    .await;
 
-    // B can still publish after removing A.
-    let pub_after = b
-        .publish(
-            put_meta("imdb:tt0000901", "After Founder Removal"),
-            NodeSource::bytes(vec![9u8; 512]),
-        )
-        .await
-        .expect("publish after founder removal");
-    assert_eq!(pub_after.announce.id, "imdb:tt0000901");
+    // Neither B nor C removes founding device A.
+    for (name, node) in [("b", &b), ("c", &c)] {
+        let refused = node.revoke_writer(&channel_key, false).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "This device made the channel and cannot be removed yet.",
+            "{name}"
+        );
+        let id_after = node.identity(false).await.expect("id after");
+        assert!(
+            id_after.writers.iter().any(|w| w.key == channel_key),
+            "the founder stays in the list of {name}"
+        );
+    }
 
-    // Self-removal / last-owner guard blocks removing B.
+    // Both owners still publish.
+    for (node, id) in [(&a, "imdb:tt0000901"), (&b, "imdb:tt0000902")] {
+        let published = node
+            .publish(
+                put_meta(id, "After The Refusal"),
+                NodeSource::bytes(vec![9u8; 512]),
+            )
+            .await
+            .expect("publish after the refusal");
+        assert_eq!(published.announce.id, id);
+    }
+
+    // B cannot remove itself. It can remove C.
     assert!(b.revoke_writer(&b_writer, false).await.is_err());
+    assert!(
+        b.revoke_writer(&c_writer, false)
+            .await
+            .expect("b removes c")
+            .revoked
+    );
 
+    c.close().await.expect("close c");
     b.close().await.expect("close b");
     a.close().await.expect("close a");
 }

@@ -1427,6 +1427,12 @@ impl Channel {
                 "Cannot remove the last remaining owner device".into(),
             ));
         }
+        // A local check only: apply still accepts the removal of a creator that an older version wrote.
+        if writer_key == self.primary_key() {
+            return Err(ChannelError(
+                "This device made the channel and cannot be removed yet.".into(),
+            ));
+        }
         self.append(serde_json::json!({
             "type": "revoke",
             "writer": writer_key,
@@ -1892,7 +1898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linked_device_with_vault_authority_revokes_sole_owner_and_promotes_via_claim() {
+    async fn linked_device_cannot_revoke_the_creator_and_an_old_removal_promotes_via_claim() {
         let vault =
             crate::mnemonic::derive_identity_from_seed_hex(&"55".repeat(32)).expect("derive vault");
         let primary_hex = vault.channel_key.clone();
@@ -1978,16 +1984,29 @@ mod tests {
             "unexpected error: {err_without_auth}"
         );
 
-        // With vault authority, B can revoke the sole founding owner even before B is listed in
-        // list_writers(): append() attaches the signed claim, and apply.rs promotes B to owner +
-        // indexer before revoking the primary.
+        // Vault authority passes the last-owner guard. The creator is still refused, with nothing written.
         ch_b.set_authority(Arc::new(TestVaultAuthority(vault.clone())));
         let b_key_hex = ch_b.local_key();
-        let rev = ch_b
-            .revoke_writer(&primary_hex, false)
+        let length = ch_b.local_length();
+        let refused = ch_b
+            .revoke_writer(&primary_hex.to_uppercase(), false)
             .await
-            .expect("linked device with vault authority can revoke sole owner");
-        assert_eq!(rev.get("revoked").and_then(Value::as_bool), Some(true));
+            .expect_err("a linked device must not remove the creator");
+        assert_eq!(
+            refused.to_string(),
+            "This device made the channel and cannot be removed yet."
+        );
+        assert_eq!(ch_b.local_length(), length, "a refusal writes nothing");
+
+        // A removal that an older version wrote still applies, even before B is listed in
+        // list_writers(): append() attaches the signed claim, and apply.rs promotes B to owner +
+        // indexer before revoking the primary.
+        Channel::append(
+            &ch_b,
+            serde_json::json!({ "type": "revoke", "writer": primary_hex, "purgeEntries": false }),
+        )
+        .await
+        .expect("append the removal of the creator");
 
         let _ = ch_a
             .auto()
@@ -2044,6 +2063,12 @@ mod tests {
                 .contains("Cannot remove the last remaining owner device"),
             "unexpected error: {revoked_err}"
         );
+
+        // B, now the only owner, still writes.
+        Channel::append(&ch_b, serde_json::json!({ "type": "epoch", "epoch": 2 }))
+            .await
+            .expect("append after the removal");
+        assert_eq!(ch_b.current_epoch().await, 2);
 
         ch_b.close().await;
         ch_a.close().await;
