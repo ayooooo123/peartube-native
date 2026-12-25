@@ -136,6 +136,7 @@ pub struct BreakdownContext<'a> {
     pub active_catalog_blobs: HashSet<[u8; 32]>,
     pub scopes_for_discovery: ScopeLookup<'a>,
     pub orphan_adoption: Option<OrphanScanStats>,
+    pub older_files_bytes: u64,
 }
 
 #[derive(Default)]
@@ -611,7 +612,9 @@ pub fn inspect_storage_breakdown(
         "db": db,
         "rocksdb": Value::Null,
         "summary": {
+            "totalBytes": corestore_disk_bytes.saturating_add(ctx.older_files_bytes),
             "corestoreDiskBytes": corestore_disk_bytes,
+            "olderFilesBytes": ctx.older_files_bytes,
             "blobFileBytes": blob_file_bytes,
             "rocksdbLiveBytes": Value::Null,
             "rocksdbDeadEstimateBytes": Value::Null,
