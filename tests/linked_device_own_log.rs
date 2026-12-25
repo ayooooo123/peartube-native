@@ -608,6 +608,36 @@ async fn a_saved_creator_key_pair_without_a_record_is_not_used() {
     assert_saved_key_pair_is_not_used(None).await;
 }
 
+/// The app's fault, at the real open: the mark was saved, and a start then opened the creator log
+/// with the creator's key pair and left no block and no record. A later start with the words and no
+/// mark must not take that log: the store says it does not sign genesis, and that decision drives
+/// the open. Mirrors "a mark a killed create left does not found the creator log on a later start" in
+/// the app's `test/linked-device-own-log.test.js`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mark_a_killed_create_left_does_not_found_the_creator_log() {
+    let dir = empty_store();
+    // What a start killed between the mark and the store open leaves: the words and the mark, no
+    // founder record, and no store.
+    let identity = json!({ "mnemonic": PHRASE, "newChannel": channel_key() });
+    fs::write(dir.path().join("identity.json"), identity.to_string()).expect("write identity");
+    // A faulty start then opened the creator log with the creator's key pair: writable, no block.
+    faulty_channel_start(dir.path(), &format!("channel:{}", channel_key())).await;
+    assert_eq!(creator_log_length(dir.path()).await, 0, "no block yet");
+
+    let node = open(dir.path(), json!({ "mnemonic": PHRASE })).await;
+    let status = node.status_value().await;
+    assert_eq!(
+        status.channel,
+        channel_key(),
+        "the words on disk are the ones this start sent"
+    );
+    assert_ne!(status.writer, channel_key(), "never writes in the log of the creator");
+    assert!(!node.channel().writable(), "and waits until the channel admits it");
+    close(node).await;
+    assert_eq!(founded(dir.path()), "", "and founds nothing");
+    assert_eq!(creator_log_length(dir.path()).await, 0, "and writes no block");
+}
+
 /// The device opens the channel with a log of its own, and waits until the channel admits it.
 async fn assert_waits_with_its_own_log(storage: &Path, options: Value) {
     let node = open(storage, options).await;

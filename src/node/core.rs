@@ -1815,7 +1815,7 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
                     .filter(|vault| vault.channel_key == target_hex)
             {
                 if !created_here && identity.seed_is_new() {
-                    created_here = !founder::holds_blocks(store, &target_hex).await?;
+                    created_here = founder::can_found_here(store, &target_hex).await?;
                 }
                 founder_key_pair = created_here.then(|| vault.genesis_key_pair.clone());
             }

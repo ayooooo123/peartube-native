@@ -206,6 +206,29 @@ pub(super) async fn holds_blocks(store: &Corestore, key_hex: &str) -> Result<boo
     Ok(length > 0)
 }
 
+/// `holdsWritableBootstrap`: a core of the base that this store can sign but never recorded itself as
+/// the writer of. A start opened the base with the creator's key pair and left no record of it (a kill
+/// between the open and the record), so founding it again would give the creator's log a second history
+/// here. Only the store can see this: every device of the account can derive that key pair.
+async fn holds_writable_bootstrap(store: &Corestore, key_hex: &str) -> Result<bool, String> {
+    let Some(log) = open_stored(store, parse_key(key_hex)?).await? else {
+        return Ok(false);
+    };
+    let writable = log.writable();
+    log.close();
+    Ok(writable)
+}
+
+/// `canFoundHere`: this start may found the base here. The caller adds that the words are new to this
+/// folder. A store that already took the base once, with the creator's key pair and no record, keeps it
+/// read-only instead: the store decides, never the words or the mark.
+pub(super) async fn can_found_here(store: &Corestore, key_hex: &str) -> Result<bool, String> {
+    if holds_blocks(store, key_hex).await? {
+        return Ok(false);
+    }
+    Ok(!holds_writable_bootstrap(store, key_hex).await?)
+}
+
 /// `recordCreator`: this store founded the base, because the seed was made on this device or the
 /// person chose "Create channel".
 pub(super) async fn record_creator(bee: &Autobee) -> Result<(), String> {
