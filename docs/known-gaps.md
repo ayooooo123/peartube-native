@@ -2,7 +2,6 @@
 
 Where the Rust backend differs from the JavaScript app. [PARITY.md](../PARITY.md) has the status of the app's modules.
 
-- A damaged `pins.json` reads as an empty list, so cache cleanup can delete the user's downloads and the next pin replaces the file. The app sets a damaged file aside. The list of saved files (`kept-copies.json`) does not have this gap.
 - Soulseek downloads crossing volumes publish by hard link, or on volumes without links (exFAT) by renaming the synced temp copy onto a free name. If the temp folder and the album folder are on different volumes, the download stays pending rather than exposing a partial track in the library.
 - Test publishers can set `fixture: true` with a test `bootstrap` array in the node or FFI configuration.
   An empty array uses loopback only. Fixture writers mark media synthetic, and normal catalogs hide it, as in the app.

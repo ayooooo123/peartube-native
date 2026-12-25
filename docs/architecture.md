@@ -71,6 +71,25 @@ and the live transport address (null if unavailable). A public-DHT connection
 can use a private address; its discovery route remains public. Cast counts
 each connection once, and per-route rates retain independent sampling state.
 
+The relay samples its public swarm once for each heartbeat (every 60 s) and prints the
+result as `dht` in the heartbeat line; `/v1/status` shows the last sample. A relay once
+kept announcing for 6.8 days with no public peer, and neither place showed it.
+
+- `reachable`, `firewall`: whether other DHT nodes reach this node's socket, and the NAT
+  class (`open`, `consistent`, `random`, `unknown`). `routingTableSize`: DHT nodes known.
+  The three are `null` when the DHT does not answer within 2 s.
+- `relayNodes`: DHT nodes that forward handshakes to this relay; with 0 no peer can dial
+  it. `bootstrapNodes`: nodes the DHT was started from.
+- `announcedTopics`, `topicsNeverAnnounced`, `lastAnnounceAt`, `stalestAnnounceAt`,
+  `lastAnnounceFailedAt`: the topics joined as a server and their announce times (ms).
+  The heartbeat line also has `topics`, the 16 that announced longest ago; `/v1/status`
+  names none, because it answers anyone who reaches the API.
+- `connections`: `dialed`, `connected` (dials that completed) and `inbound`, each counted
+  since the sample before. `publicPeers`: public connections open now.
+- `publicDeafSince`: set after 3 samples in a row with at least one announced topic and
+  no public peer, to the time of the first of them; `null` again at the first sample
+  with a public peer. A relay nobody follows yet also shows it. Nothing acts on it.
+
 ## Catalog snapshots and caches
 
 Catalog snapshots keep one JSON copy of each followed entry: restored snapshots

@@ -1565,6 +1565,156 @@ async fn cleanup_leaves(damage: impl Fn(&Media), expected: [u64; 5]) {
     }
 }
 
+const PINS: &str = "pins.json";
+const PINS_BACKUP: &str = "pins.json.bak";
+/// Blocks left when only the download and the device's own file stay.
+const DOWNLOAD: [u64; 5] = [0, ALL, 0, 0, ALL];
+
+/// A stopped device whose only saved file is a download (`copied`). Returns its entry key and the
+/// key of the streamed film.
+async fn with_download() -> (Media, String, String) {
+    let media = Media::new().await;
+    media.write(LIST, "[]");
+    let node = media.boot(None).await;
+    let writer = node.status().await.writer;
+    node.append(entry("imdb:tt0000009", &media.streamed))
+        .await
+        .expect("announce");
+    let key = |id: &str, blobs| format!("{id}/{writer}/{}:0", hex_encode(blobs));
+    let download = key("imdb:tt0000001", &media.copied);
+    let streamed = key("imdb:tt0000009", &media.streamed);
+    assert!(node.pin(&download, true).await.expect("pin").pinned);
+    node.close().await.expect("close node");
+    (media, download, streamed)
+}
+
+#[tokio::test]
+async fn a_lost_list_of_downloads_comes_back_from_its_second_copy() {
+    let mut wrong = Vec::new();
+    for how in BOTH {
+        for damage in [None, Some(""), Some("[{\"key\":\"imdb:tt00")] {
+            let (media, download, _) = with_download().await;
+            match damage {
+                Some(text) => media.write(PINS, text),
+                None => std::fs::remove_file(media.dir.path().join(PINS)).expect("remove list"),
+            }
+            let node = media.boot(None).await;
+            let pins = node.pins().await;
+            let listed = pins.len() == 1 && pins[0].key == download;
+            let error = clean(&node, how).await;
+            let left = media.left(&node).await;
+            if !listed || error.is_some() || left != DOWNLOAD {
+                wrong.push(format!(
+                    "{how:?} {damage:?}: listed {listed}, {error:?}, {left:?}"
+                ));
+            }
+            node.close().await.expect("close node");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn without_a_readable_list_of_downloads_nothing_goes_by_itself_also_after_a_restart() {
+    let (media, download, streamed) = with_download().await;
+    media.write(PINS, "[");
+    media.write(PINS_BACKUP, "[");
+    for start in 0..2 {
+        let node = media.boot(None).await;
+        let refused = clean(&node, Cleanup::ClearCache).await.expect("an error");
+        assert!(
+            refused.contains("cannot read its list of downloads"),
+            "{refused}"
+        );
+        assert_eq!(clean(&node, Cleanup::Automatic).await, None);
+        // Playback drains what is behind the player.
+        let size = FILE_BLOCKS * FILE_BLOCK as u64;
+        let blob = serde_json::from_value(entry("a", &media.streamed)["blob"].clone());
+        node.evict_behind(
+            &hex_encode(&media.streamed),
+            blob.expect("blob"),
+            json!({ "playheadByte": size, "keepBehindBytes": 0 }),
+        )
+        .await
+        .expect("drain");
+        assert_eq!(media.left(&node).await, [ALL; 5], "start {start}");
+        if start == 0 {
+            // A download that is asked for now must not make the list read as complete.
+            node.pin(&download, true).await.expect("pin");
+        } else {
+            assert_eq!(node.pins().await.len(), 1, "the new download is listed");
+        }
+        node.close().await.expect("close node");
+    }
+    let node = media.boot(None).await;
+    node.clear_cache(Some(&streamed), None)
+        .await
+        .expect("a person can remove one title");
+    assert_eq!(media.left(&node).await, [0, ALL, ALL, ALL, ALL]);
+    node.close().await.expect("close node");
+}
+
+#[tokio::test]
+async fn a_store_from_an_older_build_gets_its_second_copy_of_the_downloads_at_the_first_start() {
+    let (media, _, _) = with_download().await;
+    let backup = media.dir.path().join(PINS_BACKUP);
+    if backup.exists() {
+        std::fs::remove_file(backup).expect("remove second copy");
+    }
+    media.boot(None).await.close().await.expect("close node");
+    std::fs::remove_file(media.dir.path().join(PINS)).expect("remove list");
+    let node = media.boot(None).await;
+    assert_eq!(clean(&node, Cleanup::ClearCache).await, None);
+    assert_eq!(media.left(&node).await, DOWNLOAD);
+    node.close().await.expect("close node");
+}
+
+#[tokio::test]
+async fn a_store_that_never_had_a_download_is_not_a_lost_one() {
+    let (media, _, _) = with_download().await;
+    for name in [PINS, PINS_BACKUP] {
+        let path = media.dir.path().join(name);
+        if path.exists() {
+            std::fs::remove_file(path).expect("remove list");
+        }
+    }
+    let node = media.boot(None).await;
+    assert_eq!(clean(&node, Cleanup::ClearCache).await, None);
+    assert_eq!(media.left(&node).await, [0, 0, 0, 0, ALL]);
+    for name in [PINS, PINS_BACKUP] {
+        assert!(media.dir.path().join(name).exists(), "{name} is written");
+    }
+    node.close().await.expect("close node");
+}
+
+/// The app may write fields this engine does not know. A bad entry makes its copy damaged: the
+/// complete second copy is used, else the good entries stay and the list is lost.
+#[tokio::test]
+async fn a_bad_entry_in_the_list_of_downloads_never_costs_a_download() {
+    let (media, download, _) = with_download().await;
+    let good = json!({
+        "key": download, "blobs": hex_encode(&media.copied), "size": 1.5, "later": true,
+        "blob": { "blockOffset": 0, "blockLength": FILE_BLOCKS }
+    });
+    let damaged = json!([{ "key": "bad" }, null, good]).to_string();
+    media.write(PINS, &damaged);
+    media.write(PINS_BACKUP, &json!([good]).to_string());
+    let node = media.boot(None).await;
+    assert_eq!(node.pins().await.len(), 1);
+    assert_eq!(clean(&node, Cleanup::ClearCache).await, None);
+    assert_eq!(media.left(&node).await, DOWNLOAD);
+    node.close().await.expect("close node");
+
+    media.write(PINS, &damaged);
+    media.write(PINS_BACKUP, &damaged);
+    let node = media.boot(None).await;
+    assert_eq!(node.pins().await.len(), 1);
+    let refused = clean(&node, Cleanup::ClearCache).await;
+    assert!(refused.is_some(), "the list is lost");
+    assert_eq!(media.left(&node).await, DOWNLOAD);
+    node.close().await.expect("close node");
+}
+
 /// What stays when this device's own log and its saves are the only evidence.
 const EVIDENCE: [u64; 5] = [0, ALL, ALL, 0, ALL];
 
