@@ -720,6 +720,137 @@ mod tests {
         assert_eq!(read(dir.path(), MARKER), None);
     }
 
+    /// Starts twice on `dir`. A first update without a list finds `found`. The store must not
+    /// have a lost list, a marker or a file set aside. Returns the names after the second start.
+    fn starts_as_an_ordinary_store(dir: &Path, found: &[Key], what: &str) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for start in ["first start", "second start"] {
+            let second_copy_alone = dir.join(BACKUP).exists() && !dir.join(LIST).exists();
+            assert!(!second_copy_alone, "{what}, {start}: a second copy alone");
+            let mut kept = KeptCopies::load(dir, false);
+            if kept.needs_rebuild() {
+                kept.settle(found.iter().copied());
+            }
+            assert!(!kept.is_lost(), "{what}, {start}: lost");
+            assert_eq!(read(dir, MARKER), None, "{what}, {start}: marker");
+            assert!(set_aside(dir).is_empty(), "{what}, {start}: set aside");
+            keys = kept.iter().copied().collect();
+            keys.sort_unstable();
+        }
+        keys
+    }
+
+    #[test]
+    fn an_empty_list_with_or_without_a_line_feed_is_a_whole_list() {
+        for text in ["[]", "[]\n"] {
+            let dir = tempfile::tempdir().expect("test step");
+            std::fs::write(dir.path().join(LIST), text).expect("test step");
+            for start in ["first start", "second start"] {
+                let kept = KeptCopies::load(dir.path(), false);
+                assert!(!kept.is_lost(), "{text:?}, {start}: lost");
+                assert!(!kept.needs_rebuild(), "{text:?}, {start}: rebuild");
+                assert_eq!(kept.iter().count(), 0, "{text:?}, {start}");
+                assert_eq!(read(dir.path(), MARKER), None, "{text:?}, {start}");
+                assert!(set_aside(dir.path()).is_empty(), "{text:?}, {start}");
+                assert_eq!(read(dir.path(), LIST).as_deref(), Some(text), "{start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_copy_alone_keeps_the_names_that_it_has() {
+        let dir = tempfile::tempdir().expect("test step");
+        std::fs::write(dir.path().join(BACKUP), list(&[A])).expect("test step");
+        let kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.is_lost() && kept.contains(&A));
+    }
+
+    /// The temp file of `kept-copies.json`, and that of `kept-copies.json.bak`.
+    const LIST_TEMP: &str = "kept-copies.tmp";
+    const BACKUP_TEMP: &str = "kept-copies.json.tmp";
+
+    /// Puts a folder at `temp`, so that the write through it fails, runs `change`, and leaves a
+    /// cut temp file there, as a kill during that write does.
+    fn killed_at(dir: &Path, temp: &str, change: impl FnOnce()) {
+        std::fs::create_dir(dir.join(temp)).expect("test step");
+        change();
+        std::fs::remove_dir(dir.join(temp)).expect("test step");
+        std::fs::write(dir.join(temp), "[\"aa").expect("test step");
+    }
+
+    #[test]
+    fn a_kill_at_each_step_of_a_save_or_a_removal_leaves_a_whole_list() {
+        let changes: [(&str, Key, bool, &[Key]); 2] =
+            [("save", B, true, &[A, B]), ("removal", A, false, &[])];
+        for (what, key, on, after) in changes {
+            let start = || {
+                let dir = tempfile::tempdir().expect("test step");
+                for name in [LIST, BACKUP] {
+                    std::fs::write(dir.path().join(name), list(&[A])).expect("test step");
+                }
+                dir
+            };
+
+            // The list is not written.
+            let dir = start();
+            let mut kept = KeptCopies::load(dir.path(), false);
+            killed_at(dir.path(), LIST_TEMP, || {
+                assert!(kept.set(key, on).is_err(), "{what}");
+            });
+            for name in [LIST, BACKUP] {
+                assert_eq!(read(dir.path(), name), Some(list(&[A])), "{what} {name}");
+            }
+            let keys = starts_as_an_ordinary_store(dir.path(), &[], what);
+            assert_eq!(keys, [A], "{what}: the list is not written");
+
+            // The list is written, and the second copy is not.
+            let dir = start();
+            let mut kept = KeptCopies::load(dir.path(), false);
+            killed_at(dir.path(), BACKUP_TEMP, || {
+                kept.set(key, on).expect("test step");
+            });
+            assert_eq!(read(dir.path(), LIST), Some(list(after)), "{what}");
+            assert_eq!(read(dir.path(), BACKUP), Some(list(&[A])), "{what}");
+            let keys = starts_as_an_ordinary_store(dir.path(), &[], what);
+            assert_eq!(keys, after, "{what}: the second copy is not written");
+
+            // Both are written.
+            let dir = start();
+            let mut kept = KeptCopies::load(dir.path(), false);
+            kept.set(key, on).expect("test step");
+            let keys = starts_as_an_ordinary_store(dir.path(), &[], what);
+            assert_eq!(keys, after, "{what}: both are written");
+        }
+    }
+
+    #[test]
+    fn a_kill_at_each_step_of_a_first_update_without_a_list_leaves_no_lost_list() {
+        // Nothing is written: the next start is a first update again.
+        let dir = tempfile::tempdir().expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        killed_at(dir.path(), LIST_TEMP, || kept.settle([A]));
+        assert!(!kept.is_lost());
+        assert_eq!(read(dir.path(), LIST), None);
+        assert_eq!(read(dir.path(), BACKUP), None);
+        let keys = starts_as_an_ordinary_store(dir.path(), &[A], "nothing is written");
+        assert_eq!(keys, [A]);
+
+        // The list is written, and the second copy is not.
+        let dir = tempfile::tempdir().expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        killed_at(dir.path(), BACKUP_TEMP, || kept.settle([A]));
+        assert_eq!(read(dir.path(), LIST), Some(list(&[A])));
+        assert_eq!(read(dir.path(), BACKUP), None);
+        let keys = starts_as_an_ordinary_store(dir.path(), &[], "no second copy");
+        assert_eq!(keys, [A]);
+
+        // Both are written.
+        let dir = tempfile::tempdir().expect("test step");
+        KeptCopies::load(dir.path(), false).settle([A]);
+        let keys = starts_as_an_ordinary_store(dir.path(), &[], "both are written");
+        assert_eq!(keys, [A]);
+    }
+
     #[test]
     fn json_that_is_not_a_list_of_keys_is_lost() {
         for text in ["", "null", "{}", "[1]", "[\"ab\"]", "[null]"] {

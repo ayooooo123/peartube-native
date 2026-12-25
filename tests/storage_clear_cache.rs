@@ -1682,7 +1682,6 @@ async fn a_save_and_a_removal_while_the_list_is_lost_survive_a_restart() {
         .expect("give the copy back");
     node.keep_copy(&hex_encode(&media.streamed), true)
         .expect("save the copy");
-    // This engine looks for the other names after the change, not before it.
     until("the names of the lost list", || {
         marker(&media).as_deref() == Some("true\n")
     })
@@ -1911,6 +1910,95 @@ async fn saved_files_are_known_after_an_account_move_was_cut_off() {
         let node = media.boot(Some(ANOTHER_CHANNEL)).await;
         assert_eq!(clean(&node, how).await, None, "{how:?}");
         assert_eq!(media.left(&node).await, EVIDENCE, "{how:?}");
+        node.close().await.expect("close node");
+    }
+}
+
+/// Three ways in which the list cannot be written, and what happens to a save made then.
+#[tokio::test]
+async fn a_list_that_cannot_be_written_does_not_stop_cleanup_or_lose_a_save() {
+    // 1. A whole list. `kept-copies.json` cannot be written: a folder is in the place of its temp
+    // file `kept-copies.tmp`. The save is refused, so the caller knows that it is not saved.
+    // Cleanup goes on with the list as it is, also after a restart.
+    for how in BOTH {
+        let media = Media::new().await;
+        media.write(LIST, &list_of(&[&media.copied]));
+        std::fs::create_dir(media.dir.path().join("kept-copies.tmp")).expect("block the temp file");
+        for start in ["first start", "second start"] {
+            let node = media.boot(None).await;
+            assert!(
+                node.keep_copy(&hex_encode(&media.streamed), true).is_err(),
+                "{how:?}, {start}: the save is refused"
+            );
+            assert_eq!(clean(&node, how).await, None, "{how:?}, {start}");
+            assert_eq!(
+                media.left(&node).await,
+                [0, ALL, 0, 0, ALL],
+                "{how:?}, {start}: the copy on the list stays"
+            );
+            node.close().await.expect("close node");
+            assert_eq!(media.listed(), [hex_encode(&media.copied)], "{start}");
+        }
+    }
+
+    // 2. No list, a first update. `kept-copies.json` cannot be written in the same way. The save
+    // is refused: nothing on disk would name it. Cleanup is not stopped.
+    for how in BOTH {
+        let media = Media::new().await;
+        std::fs::create_dir(media.dir.path().join("kept-copies.tmp")).expect("block the temp file");
+        let node = media.boot(None).await;
+        assert!(
+            node.keep_copy(&hex_encode(&media.streamed), true).is_err(),
+            "{how:?}: a save that no file names is refused"
+        );
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(media.left(&node).await, EVIDENCE, "{how:?}");
+        node.close().await.expect("close node");
+    }
+
+    // The same first update with a list that can be written: the save is on disk when the call
+    // returns, and the file stays after a restart.
+    for how in BOTH {
+        let media = Media::new().await;
+        let node = media.boot(None).await;
+        node.keep_copy(&hex_encode(&media.streamed), true)
+            .expect("save the copy");
+        let list = std::fs::read_to_string(media.dir.path().join(LIST)).unwrap_or_default();
+        assert!(
+            list.contains(&hex_encode(&media.streamed)),
+            "{how:?}: the list names the save when the call returns: {list:?}"
+        );
+        node.close().await.expect("close node");
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(
+            media.left(&node).await,
+            [ALL, ALL, ALL, 0, ALL],
+            "{how:?}: the save stays after a restart"
+        );
+        node.close().await.expect("close node");
+    }
+
+    // 3. A folder is in the place of `kept-copies.json` itself: it cannot be read or written.
+    // That is a trace of a list, so cleanup stops. The save goes to `kept-copies.json.bak`, and
+    // it is there after a restart.
+    let media = Media::new().await;
+    std::fs::create_dir(media.dir.path().join(LIST)).expect("a folder in place of the list");
+    let node = media.boot(None).await;
+    node.keep_copy(&hex_encode(&media.streamed), true)
+        .expect("save the copy");
+    until("the names of the lost list", || {
+        marker(&media).as_deref() == Some("true\n")
+    })
+    .await;
+    node.close().await.expect("close node");
+    for start in ["second start", "third start"] {
+        let node = media.boot(None).await;
+        assert!(
+            backup_list(&media).contains(&hex_encode(&media.streamed)),
+            "{start}: the second copy names the save"
+        );
+        refuses_cleanup(&media, &node, start).await;
         node.close().await.expect("close node");
     }
 }
