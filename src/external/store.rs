@@ -2373,6 +2373,75 @@ mod tests {
         assert!(peer_a_reopened.get().indexers_cleared);
     }
 
+    /// The app's test/fixtures/external-sync-record.json; `fixtures/gen/check.mjs` compares the two.
+    fn sync_fixture() -> Value {
+        serde_json::from_str(include_str!("../../fixtures/external-sync-record.json"))
+            .expect("sync fixture")
+    }
+
+    fn exported(store: &ExternalStore) -> Value {
+        serde_json::to_value(store.export_for_sync()).expect("export")
+    }
+
+    #[test]
+    fn sync_keeps_settings_that_the_other_device_never_had() {
+        let fixture = sync_fixture();
+        for case in fixture["cases"].as_array().expect("cases") {
+            let name = case["name"].as_str().expect("name");
+            let record = &fixture["records"][case["record"].as_str().expect("record")];
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = ExternalStore::open(dir.path());
+            store.update(&fixture["local"]).expect("local settings");
+            assert!(store.import_from_sync(record), "{name}");
+            let saved = exported(&ExternalStore::open(dir.path()));
+            for (pointer, want) in case["expect"].as_object().expect("expect") {
+                assert_eq!(saved.pointer(pointer), Some(want), "{name}: {pointer}");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_empties_a_setting_that_a_person_emptied_elsewhere() {
+        let fixture = sync_fixture();
+        let dir_a = tempfile::tempdir().expect("device a");
+        let dir_b = tempfile::tempdir().expect("device b");
+        let a = ExternalStore::open(dir_a.path());
+        let b = ExternalStore::open(dir_b.path());
+        a.update(&fixture["local"]).expect("local settings");
+        assert!(b.import_from_sync(&exported(&a)));
+        b.update(&fixture["clear"]).expect("clear settings");
+        // The mark survives a restart and an unrelated save.
+        let reopened = ExternalStore::open(dir_b.path());
+        reopened
+            .update(&json!({ "shareMagnetIndex": false, "updatedAt": 2100 }))
+            .expect("unrelated save");
+        let record = exported(&reopened);
+        assert_eq!(record.get("clearedFields"), Some(&fixture["clearedFields"]));
+
+        assert!(a.import_from_sync(&record));
+        let got = exported(&a);
+        assert_eq!(got.get("clearedFields"), Some(&fixture["clearedFields"]));
+        for field in fixture["clearedFields"].as_array().expect("fields") {
+            let field = field.as_str().expect("field name");
+            let value = got.pointer(&format!("/{}", field.replace('.', "/")));
+            assert!(
+                value == Some(&json!("")) || value == Some(&json!([])),
+                "{field}"
+            );
+        }
+
+        // Filling a setting again removes its mark.
+        a.update(&json!({ "tmdbApiKey": "tmdb-again", "updatedAt": 3000 }))
+            .expect("fill again");
+        let marks = exported(&a)["clearedFields"].clone();
+        assert!(
+            !marks
+                .as_array()
+                .expect("marks")
+                .contains(&json!("tmdbApiKey"))
+        );
+    }
+
     #[test]
     fn late_legacy_discovery_empty_precedence_and_write_failure_handling() {
         let stable_dir = tempfile::tempdir().expect("stable dir");
