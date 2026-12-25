@@ -183,6 +183,8 @@ pub(super) struct KeptCopies {
     released: HashSet<Key>,
     /// A trace of an earlier list was found: the list stays lost.
     damaged: bool,
+    /// The marker says that a save came before the first rebuild: the list is not lost for good.
+    first_update: bool,
     lost: bool,
     /// Memory has every name that can be found.
     rebuilt: bool,
@@ -227,10 +229,13 @@ impl KeptCopies {
             warn("saved files marker not removed", &error);
         }
         let marker = read_marker(&marker_path);
-        let damaged = marker.is_some() || (!main.complete && !no_copy);
-        let rebuilt = marker == Some(true) && second.complete && !had_file;
+        let first_update = marker == Some(Marker::FirstUpdate) && !main.damaged && !second.damaged;
+        let damaged = !first_update && (marker.is_some() || (!main.complete && !no_copy));
+        let rebuilt = marker == Some(Marker::Complete) && second.complete && !had_file;
         let mut keys = main.list;
-        if damaged {
+        if first_update {
+            keys = union(&keys, second.list);
+        } else if damaged {
             let more = if rebuilt {
                 second.list
             } else {
@@ -245,7 +250,8 @@ impl KeptCopies {
             keys,
             released: HashSet::new(),
             damaged,
-            lost: damaged || !main.complete,
+            first_update,
+            lost: first_update || damaged || !main.complete,
             rebuilt,
             stored: rebuilt,
             main_complete: main.complete,
@@ -307,6 +313,10 @@ impl KeptCopies {
             if self.damaged && !self.stored {
                 self.store_lost()?;
             }
+            if !self.damaged && !self.first_update {
+                self.mark(Marker::FirstUpdate)?;
+                self.first_update = true;
+            }
             self.backup.write(&next)?;
         } else {
             self.write(&next)?;
@@ -342,11 +352,11 @@ impl KeptCopies {
     /// or another trace, and the next start looks for the names again.
     fn store_lost(&mut self) -> io::Result<()> {
         if !self.rebuilt {
-            self.mark(false)?;
+            self.mark(Marker::Incomplete)?;
         }
         self.backup.write(&self.keys)?;
         if self.rebuilt {
-            self.mark(true)?;
+            self.mark(Marker::Complete)?;
         }
         if self.main_complete {
             match std::fs::remove_file(&self.file.path) {
@@ -364,14 +374,27 @@ impl KeptCopies {
         }
     }
 
-    fn mark(&self, complete: bool) -> io::Result<()> {
-        let text: &[u8] = if complete { b"true\n" } else { b"false\n" };
+    fn mark(&self, marker: Marker) -> io::Result<()> {
+        let text: &[u8] = match marker {
+            Marker::Complete => b"true\n",
+            Marker::Incomplete => b"false\n",
+            Marker::FirstUpdate => b"\"first-update\"\n",
+        };
         write_synced(&self.marker, text)
     }
 
     fn write(&mut self, keys: &[Key]) -> io::Result<()> {
         self.file.write(keys)?;
         self.write_backup(keys);
+        // The marker goes last: until then the next start looks for the names again.
+        if self.first_update {
+            match std::fs::remove_file(&self.marker) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    warn("saved files marker not removed", &error);
+                }
+                _ => self.first_update = false,
+            }
+        }
         Ok(())
     }
 
@@ -459,14 +482,30 @@ fn parse(bytes: &[u8]) -> Option<Vec<Key>> {
     Some(union(&[], keys?))
 }
 
+/// What `kept-copies.lost` says.
+#[derive(Clone, Copy, PartialEq)]
+enum Marker {
+    /// The second copy has every name that can be found.
+    Complete,
+    /// Names may be missing.
+    Incomplete,
+    /// A first update whose rebuild has not finished: the second copy has the saves made since. With
+    /// both files whole or missing, the next start is still a first update.
+    FirstUpdate,
+}
+
 /// `None` without a marker. A marker that cannot be read says that names may be missing.
-fn read_marker(path: &Path) -> Option<bool> {
+fn read_marker(path: &Path) -> Option<Marker> {
     match std::fs::read(path) {
-        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| value == true)),
+        Ok(bytes) => Some(match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) if value == true => Marker::Complete,
+            Ok(value) if value == "first-update" => Marker::FirstUpdate,
+            _ => Marker::Incomplete,
+        }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             warn("saved files marker unreadable", &error);
-            Some(false)
+            Some(Marker::Incomplete)
         }
     }
 }
@@ -868,6 +907,96 @@ mod tests {
             kept.set(key, on).expect("test step");
             let keys = starts_as_an_ordinary_store(dir.path(), &[], what);
             assert_eq!(keys, after, "{what}: both are written");
+        }
+    }
+
+    /// The first look for the names failed, and a save came after it.
+    fn saved_before_the_rebuild() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        kept.set(A, true).expect("test step");
+        dir
+    }
+
+    #[test]
+    fn a_save_before_the_first_rebuild_leaves_a_list_that_a_later_rebuild_completes() {
+        let dir = saved_before_the_rebuild();
+        assert_eq!(
+            read(dir.path(), MARKER).as_deref(),
+            Some("\"first-update\"\n")
+        );
+        for start in ["first start", "second start"] {
+            let kept = KeptCopies::load(dir.path(), false);
+            assert!(kept.is_lost() && kept.needs_rebuild(), "{start}");
+            assert!(kept.contains(&A), "{start}");
+        }
+        KeptCopies::load(dir.path(), false).settle([B]);
+        assert_eq!(read(dir.path(), LIST), Some(list(&[A, B])));
+        assert_eq!(read(dir.path(), BACKUP), Some(list(&[A, B])));
+        assert_eq!(read(dir.path(), MARKER), None);
+        assert!(!KeptCopies::load(dir.path(), false).is_lost());
+
+        std::fs::remove_file(dir.path().join(LIST)).expect("test step");
+        KeptCopies::load(dir.path(), false).settle([]);
+        let kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.is_lost(), "a second copy without the marker");
+    }
+
+    #[test]
+    fn a_list_damaged_after_the_first_update_finished_is_lost() {
+        let dir = saved_before_the_rebuild();
+        KeptCopies::load(dir.path(), false).settle([B]);
+        let cut = format!("[\"{}\",\"bb", hex_encode(&A));
+        std::fs::write(dir.path().join(LIST), cut).expect("test step");
+        for start in ["first start", "second start"] {
+            let mut kept = KeptCopies::load(dir.path(), false);
+            kept.settle([]);
+            assert!(kept.is_lost(), "{start}");
+            assert!(kept.contains(&A) && kept.contains(&B), "{start}");
+        }
+    }
+
+    #[test]
+    fn a_kill_around_a_save_before_the_first_rebuild_leaves_no_lost_list() {
+        // The marker is written, and the save is not.
+        let dir = tempfile::tempdir().expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        killed_at(dir.path(), BACKUP_TEMP, || {
+            assert!(kept.set(A, true).is_err());
+        });
+        assert!(read(dir.path(), MARKER).is_some());
+        let keys = starts_as_an_ordinary_store(dir.path(), &[B], "the marker alone");
+        assert_eq!(keys, [B]);
+
+        // The rebuild finds the names, and the list is not written.
+        let dir = saved_before_the_rebuild();
+        let mut kept = KeptCopies::load(dir.path(), false);
+        killed_at(dir.path(), LIST_TEMP, || kept.settle([B]));
+        assert!(read(dir.path(), MARKER).is_some());
+        let kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.needs_rebuild() && kept.contains(&A));
+
+        // Both are written, and the marker is still there.
+        let dir = saved_before_the_rebuild();
+        for name in [LIST, BACKUP] {
+            std::fs::write(dir.path().join(name), list(&[A, B])).expect("test step");
+        }
+        let keys = starts_as_an_ordinary_store(dir.path(), &[B], "both are written");
+        assert_eq!(keys, [A, B]);
+    }
+
+    #[test]
+    fn a_file_damaged_before_the_first_rebuild_leaves_a_lost_list() {
+        for name in [LIST, BACKUP, MARKER] {
+            let dir = saved_before_the_rebuild();
+            let text = format!("[\"{}\",\"bb", hex_encode(&A));
+            std::fs::write(dir.path().join(name), text).expect("test step");
+            for start in ["first start", "second start"] {
+                let mut kept = KeptCopies::load(dir.path(), false);
+                kept.settle([B]);
+                assert!(kept.is_lost(), "{name}, {start}");
+                assert!(kept.contains(&A) && kept.contains(&B), "{name}, {start}");
+            }
         }
     }
 

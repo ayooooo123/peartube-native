@@ -2022,8 +2022,70 @@ async fn an_own_log_that_cannot_be_read_stops_every_cleanup() {
         backup_list(&media).contains(&hex_encode(&media.streamed)),
         "the second copy names the save"
     );
-    refuses_cleanup(&media, &node, "after the save").await;
+    // The log may be readable on the next try, so the message still says to try again.
+    let error = clean(&node, Cleanup::ClearCache).await;
+    assert!(
+        error.is_some_and(|text| text.contains("Try again in a minute")),
+        "after the save: Clear Cache is refused"
+    );
+    assert_eq!(media.left(&node).await, [ALL; 5], "after the save");
     node.close().await.expect("close node");
+}
+
+/// This device's own log cannot be read for a moment, and a save comes in that moment. Cleanup
+/// works again as soon as the log can be read.
+#[tokio::test]
+async fn one_failed_read_of_the_log_does_not_keep_cleanup_off_after_a_save() {
+    for restart in [false, true] {
+        let media = Media::new().await;
+        let node = media.boot(None).await;
+        let log = node
+            .store()
+            .get(StoreGetOptions::name("damaged-log"))
+            .await
+            .expect("log core");
+        log.append(&[vec![200u8]]).await.expect("append garbage");
+        log.set_user_data("referrer", Some(&ANOTHER_CHANNEL))
+            .await
+            .expect("name the channel");
+        log.close();
+        node.close().await.expect("close node");
+        media.lose_list();
+
+        let mut node = media.boot(None).await;
+        node.keep_copy(&hex_encode(&media.streamed), true)
+            .expect("save the copy");
+        if restart {
+            node.close().await.expect("close node");
+            node = media.boot(None).await;
+        }
+        let error = clean(&node, Cleanup::ClearCache).await;
+        assert!(
+            error.is_some_and(|text| text.contains("Try again in a minute")),
+            "restart {restart}: refused while the log is unread"
+        );
+        assert_eq!(media.left(&node).await, [ALL; 5], "restart {restart}");
+
+        // Without the name of a channel it is no log of this device.
+        let log = node
+            .store()
+            .get(StoreGetOptions::name("damaged-log"))
+            .await
+            .expect("log core");
+        log.set_user_data("referrer", None)
+            .await
+            .expect("take the name away");
+        log.close();
+        let error = clean(&node, Cleanup::ClearCache).await;
+        assert_eq!(error, None, "restart {restart}: the log can be read");
+        assert_eq!(
+            media.left(&node).await,
+            [ALL, ALL, ALL, 0, ALL],
+            "restart {restart}: the save stays and streamed media goes"
+        );
+        assert_eq!(marker(&media), None);
+        node.close().await.expect("close node");
+    }
 }
 
 /// A first update without a list, in its first moments: the save is on disk when the call
