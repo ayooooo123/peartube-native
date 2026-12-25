@@ -849,16 +849,20 @@ impl CatalogService {
         let state = Arc::clone(&self.library_index);
         let ours = done.clone();
         tokio::spawn(async move {
-            let entries = node
-                .search(None, SearchOptions::default())
-                .await
-                .unwrap_or_default();
-            let index = Arc::new(library_index(&entries));
-            *lock(&state.cache) = Some(CachedLibraryIndex {
-                node_id,
-                at: Instant::now(),
-                index: Arc::clone(&index),
-            });
+            let index = match node.search(None, SearchOptions::default()).await {
+                Ok(entries) => {
+                    let index = Arc::new(library_index(&entries));
+                    *lock(&state.cache) = Some(CachedLibraryIndex {
+                        node_id,
+                        at: Instant::now(),
+                        index: Arc::clone(&index),
+                    });
+                    index
+                }
+                // A failed listing must not erase the last good index: leave the cache alone, and
+                // clear the listing slot below so a later search lists again.
+                Err(_) => LibraryIndex::default(),
+            };
             {
                 let mut listing = lock(&state.listing);
                 if listing.as_ref().is_some_and(|l| l.done.same_channel(&ours)) {
@@ -887,10 +891,11 @@ impl CatalogService {
         if let Some(hit) = self.fresh_library_index(node_id) {
             return hit;
         }
-        let entries = n
-            .search(None, SearchOptions::default())
-            .await
-            .unwrap_or_default();
+        let entries = match n.search(None, SearchOptions::default()).await {
+            Ok(entries) => entries,
+            // A failed listing must not erase the last good index: leave the cache alone and answer empty.
+            Err(_) => return LibraryIndex::default(),
+        };
         let idx = Arc::new(library_index(&entries));
         *lock(&self.library_index.cache) = Some(CachedLibraryIndex {
             node_id,
