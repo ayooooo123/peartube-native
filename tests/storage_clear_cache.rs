@@ -1452,7 +1452,10 @@ impl Media {
 
     fn lose_list(&self) {
         for name in [LIST, LIST_BACKUP] {
-            let _ = std::fs::remove_file(self.dir.path().join(name));
+            let path = self.dir.path().join(name);
+            if path.exists() {
+                std::fs::remove_file(path).expect("remove list");
+            }
         }
     }
 
@@ -1652,11 +1655,8 @@ async fn saved_files_are_known_after_an_account_move_was_cut_off() {
         let media = Media::new().await;
         let node = media.boot(Some(ANOTHER_CHANNEL)).await;
         // Dropped in the middle: the channel to move into never answers.
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            node.migrate_local_library(Default::default()),
-        )
-        .await;
+        let move_library = node.migrate_local_library(Default::default());
+        drop(tokio::time::timeout(Duration::from_millis(500), move_library).await);
         node.close().await.expect("close node");
         media.lose_list();
         let node = media.boot(Some(ANOTHER_CHANNEL)).await;

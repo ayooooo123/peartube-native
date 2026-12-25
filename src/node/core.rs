@@ -3565,8 +3565,9 @@ impl Node for CoreNode {
         self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
             let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
-            // After a failed write the copy only stays longer.
-            let _ = self.blobs().keep_copy(&previous.blobs, false);
+            if let Err(error) = self.blobs().keep_copy(&previous.blobs, false) {
+                super::blobs::warn("removed file stays on the list of saved files", &error);
+            }
         }
         channel.changed();
         Ok(())

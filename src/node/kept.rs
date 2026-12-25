@@ -330,8 +330,10 @@ fn copy_aside(path: &Path) -> io::Result<()> {
         match options.open(&name) {
             Ok(mut copy) => {
                 let copied = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
-                if copied.is_err() {
-                    let _ = std::fs::remove_file(&name);
+                if copied.is_err()
+                    && let Err(error) = std::fs::remove_file(&name)
+                {
+                    warn("partial copy of the damaged list not removed", &error);
                 }
                 return copied;
             }
@@ -350,7 +352,7 @@ mod tests {
 
     fn list(keys: &[Key]) -> String {
         let keys: Vec<String> = keys.iter().map(|key| hex_encode(key)).collect();
-        serde_json::to_string(&keys).unwrap()
+        serde_json::to_string(&keys).expect("test step")
     }
 
     fn read(dir: &Path, name: &str) -> Option<String> {
@@ -359,28 +361,28 @@ mod tests {
 
     fn set_aside(dir: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
+            .expect("test step")
+            .map(|entry| entry.expect("test step").path())
             .filter(|path| path.to_string_lossy().contains(".damaged-"))
             .collect()
     }
 
     #[test]
     fn a_failed_write_is_an_error_and_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("kept-copies.json"), list(&[A])).unwrap();
+        let dir = tempfile::tempdir().expect("test step");
+        std::fs::write(dir.path().join("kept-copies.json"), list(&[A])).expect("test step");
         let mut kept = KeptCopies::load(dir.path());
         // The temp file cannot be made, as on a full disk.
         let blocked = dir.path().join("kept-copies.tmp");
-        std::fs::create_dir(&blocked).unwrap();
+        std::fs::create_dir(&blocked).expect("test step");
         assert!(kept.set(B, true).is_err());
         assert!(!kept.contains(&B));
         assert!(kept.set(A, false).is_err());
         assert!(kept.contains(&A));
         assert_eq!(read(dir.path(), "kept-copies.json"), Some(list(&[A])));
 
-        std::fs::remove_dir(&blocked).unwrap();
-        kept.set(B, true).unwrap();
+        std::fs::remove_dir(&blocked).expect("test step");
+        kept.set(B, true).expect("test step");
         for name in ["kept-copies.json", "kept-copies.json.bak"] {
             assert_eq!(read(dir.path(), name), Some(list(&[A, B])), "{name}");
         }
@@ -388,23 +390,23 @@ mod tests {
 
     #[test]
     fn a_failed_backup_write_does_not_fail_the_save() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("kept-copies.json"), "[]").unwrap();
-        std::fs::create_dir(dir.path().join("kept-copies.json.bak")).unwrap();
+        let dir = tempfile::tempdir().expect("test step");
+        std::fs::write(dir.path().join("kept-copies.json"), "[]").expect("test step");
+        std::fs::create_dir(dir.path().join("kept-copies.json.bak")).expect("test step");
         let mut kept = KeptCopies::load(dir.path());
-        kept.set(A, true).unwrap();
+        kept.set(A, true).expect("test step");
         assert_eq!(read(dir.path(), "kept-copies.json"), Some(list(&[A])));
     }
 
     #[test]
     fn a_lost_list_writes_only_the_backup_and_sets_the_damaged_file_aside_when_it_settles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("test step");
         let cut = &list(&[A, B])[..80];
-        std::fs::write(dir.path().join("kept-copies.json"), cut).unwrap();
+        std::fs::write(dir.path().join("kept-copies.json"), cut).expect("test step");
         let mut kept = KeptCopies::load(dir.path());
         assert!(kept.is_lost() && kept.contains(&A) && !kept.contains(&B));
 
-        kept.set(B, true).unwrap();
+        kept.set(B, true).expect("test step");
         assert_eq!(read(dir.path(), "kept-copies.json").as_deref(), Some(cut));
         assert_eq!(
             read(dir.path(), "kept-copies.json.bak"),
@@ -417,14 +419,14 @@ mod tests {
         assert_eq!(read(dir.path(), "kept-copies.json"), Some(list(&[A, B])));
         let aside = set_aside(dir.path());
         assert_eq!(aside.len(), 1);
-        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), cut);
+        assert_eq!(std::fs::read_to_string(&aside[0]).expect("test step"), cut);
     }
 
     #[test]
     fn json_that_is_not_a_list_of_keys_is_lost() {
         for text in ["", "null", "{}", "[1]", "[\"ab\"]", "[null]"] {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("kept-copies.json"), text).unwrap();
+            let dir = tempfile::tempdir().expect("test step");
+            std::fs::write(dir.path().join("kept-copies.json"), text).expect("test step");
             assert!(KeptCopies::load(dir.path()).is_lost(), "{text:?}");
         }
     }

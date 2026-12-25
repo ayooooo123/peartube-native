@@ -1908,6 +1908,18 @@ where
         })
     }
 
+    /// Gives a copy back to the cache. After a failed write it only stays longer.
+    fn release_copy(&self, blobs: &str) {
+        if let Err(error) = self.node.keep_copy(blobs, false) {
+            diagnostics::event(
+                Level::Warn,
+                "acquire",
+                "copy not released",
+                Some(json!({ "error": error })),
+            );
+        }
+    }
+
     /// `node.dropStore(store)` for a job that will never run again; its failure is the store's business.
     fn drop_core(self: &Arc<Self>, store: String) {
         let inner = self.clone();
@@ -2044,7 +2056,7 @@ where
                 self.save();
             } else {
                 if let Some(blobs) = existing.get("blobs").and_then(Value::as_str) {
-                    let _ = self.node.keep_copy(blobs, false);
+                    self.release_copy(blobs);
                 }
                 self.with_job(id, |job| {
                     job.status = JobStatus::Running;
@@ -2285,7 +2297,7 @@ where
         if matched {
             return Ok(Some(op));
         }
-        let _ = self.node.keep_copy(&blobs, false);
+        self.release_copy(&blobs);
         if let Some(key) = src.get("key").and_then(Value::as_str) {
             let _ = self.node.clear_cache(Some(key), None).await;
         }
@@ -2561,7 +2573,7 @@ where
                 && let Some(existing) = &job.existing
                 && let Some(blobs) = existing.get("blobs").and_then(Value::as_str)
             {
-                let _ = self.node.keep_copy(blobs, false);
+                self.release_copy(blobs);
             }
         }
         if closed
@@ -2846,7 +2858,7 @@ where
                 inner.drop_core(store);
             }
             if let Some(blobs) = drop_existing {
-                let _ = inner.node.keep_copy(&blobs, false);
+                inner.release_copy(&blobs);
             }
             diagnostics::event(
                 Level::Info,
@@ -2886,7 +2898,7 @@ where
                     .and_then(|e| e.get("blobs"))
                     .and_then(Value::as_str)
                 {
-                    let _ = inner.node.keep_copy(blobs, false);
+                    inner.release_copy(blobs);
                 }
             }
             return Ok(Some(removed.public_json()));

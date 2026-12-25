@@ -1012,11 +1012,7 @@ where
         let Some(key) = parse_hex32(hex_key) else {
             return Ok(());
         };
-        let changed = lock(&self.inner.kept).set(key, on);
-        if let Err(error) = &changed {
-            warn("saved files list not written", error);
-        }
-        changed
+        lock(&self.inner.kept).set(key, on)
     }
 
     /// While true, no cleanup may delete a block.
