@@ -1,25 +1,27 @@
 //! Port of the app's `src/node/identity.js`: a private `identity.json` (or encrypted `vault.enc`)
-//! beside `settings.json` that holds ONLY the derived 32-byte `masterSeed` (64-hex) and subscriber
-//! epoch keys — never the 12/24-word recovery phrase — plus the owner claim, epoch rotation, and
-//! at-rest vault lifecycle the apps and relay call.
+//! beside `settings.json` that holds the derived 32-byte `masterSeed` (64-hex), subscriber epoch
+//! keys and, only sealed and only until a backup is confirmed, the 12 words (`recovery`), plus the
+//! owner claim, epoch rotation, and at-rest vault lifecycle the apps and relay call.
 //!
 //! Files are `0600`, written to `.tmp` and renamed so a crash leaves the old one whole, and never
 //! go into the Corestore. An explicit `masterSeed` or `mnemonic` option wins over the saved one
-//! and is fatal when invalid; a saved legacy `mnemonic` is auto-migrated to `masterSeed` on save
-//! or unlock, and an invalid saved value is ignored.
+//! and is fatal when invalid; a saved legacy `mnemonic` is auto-migrated to `masterSeed` and sealed
+//! words on save or unlock, and an invalid saved value is ignored.
 
 use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::app_settings::{js_number, js_string, js_string_or_empty, js_truthy};
 use crate::mnemonic::{
     Identity as Vault, MnemonicError, derive_identity_from_seed_hex, format_access_uri,
-    generate_mnemonic, mnemonic_to_master_seed, normalize_mnemonic, validate_mnemonic,
+    generate_mnemonic, mnemonic_to_master_seed, normalize_mnemonic, seal_for_public_key,
+    unseal_with_keypair, validate_mnemonic,
 };
 use crate::protocol::{clean_text, hex_encode, is_hex64, js_trim};
 use crate::storage_format::{StorageError, assert_storage_format, mark_storage_format};
@@ -97,7 +99,8 @@ impl IdentityError {
     }
 
     /// The app error's `code` for a refused folder (`STORAGE_FORMAT_TOO_NEW`,
-    /// `STORAGE_FORMAT_UNREADABLE`, `IDENTITY_UNREADABLE`); `None` for any other error.
+    /// `STORAGE_FORMAT_UNREADABLE`, `IDENTITY_UNREADABLE`) or refused recovery words
+    /// (`no_recovery_words`, `wrong_recovery_words`); `None` for any other error.
     pub fn code(&self) -> Option<&'static str> {
         self.code
     }
@@ -114,13 +117,27 @@ impl From<StorageError> for IdentityError {
 
 /// The `identity.json` fields this engine reads. Any other field belongs to a newer engine and is
 /// written back as found.
-const IDENTITY_FIELDS: [&str; 5] = [
+const IDENTITY_FIELDS: [&str; 6] = [
     "masterSeed",
     "mnemonic",
     "founded",
     "formerFounded",
     "accessKeys",
+    "recovery",
 ];
+
+/// `wordsBackup`: whether the person has the 12 words of the open account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WordsBackup {
+    /// The words are here and nobody confirmed a backup.
+    Needed,
+    /// Someone gave this device the right words.
+    Confirmed,
+    /// This device holds no words and cannot tell, as for an account made before the words were
+    /// kept, or one that came from its words or from another device.
+    Unknown,
+}
 
 /// `identityUnreadable`: the open fails and mints nothing.
 fn identity_unreadable(detail: impl fmt::Display) -> IdentityError {
@@ -238,6 +255,11 @@ pub struct Identity<C: Channel> {
     /// Channels this device founded before `founded_key` replaced them, in the order they were
     /// replaced; same-store migration still imports their items.
     former_founded: Vec<String>,
+    /// `{ channelKey, sealedWords }`: the 12 words of the account this device made, sealed to that
+    /// account's own key. Its seed opens them, so a vault protects them too. A confirmed backup
+    /// leaves `sealedWords` empty. A record of another account, or in a shape this engine cannot
+    /// read, is written back as found.
+    recovery: Option<Value>,
     /// The `identity.json` fields this engine does not read, written back as found.
     extra_fields: Map<String, Value>,
     guest: bool,
@@ -339,6 +361,40 @@ fn seed_hex_from_mnemonic(phrase: &str) -> Result<String, IdentityError> {
     let hex = hex_encode(&seed);
     seed.zeroize();
     Ok(hex)
+}
+
+/// Whether `words` are the ones that `seed_hex` came from.
+fn words_open(words: &str, seed_hex: &str) -> Result<bool, IdentityError> {
+    let seed = Zeroizing::new(parse_optional_seed(None, Some(words), false)?);
+    Ok(!seed.is_empty() && *seed == seed_hex)
+}
+
+/// `keepWords`: the `recovery` record that holds `words`, sealed to `vault`'s own key.
+fn seal_words(words: &str, vault: &Vault) -> Result<Value, IdentityError> {
+    let sealed = seal_for_public_key(words.as_bytes(), &vault.seal_public_key_hex)?;
+    // The save that follows can erase the only other copy, so the sealed one has to open first.
+    let opened = unseal_with_keypair(&sealed, &vault.seal_public_key, &vault.seal_secret_key)
+        .map(Zeroizing::new);
+    if opened.is_none_or(|opened| opened.as_slice() != words.as_bytes()) {
+        return Err(IdentityError::new("The sealed recovery words do not open"));
+    }
+    Ok(json!({ "channelKey": vault.channel_key, "sealedWords": sealed }))
+}
+
+/// `sealLegacyWords`: older engines saved the plain words. The next save drops them, so the only
+/// copy is sealed first. `None` when `record` holds no words of the open account.
+fn seal_legacy_words(
+    record: &Value,
+    vault: Option<&Vault>,
+    seed_hex: &str,
+) -> Result<Option<Value>, IdentityError> {
+    let words = Zeroizing::new(normalize_mnemonic(&js_string_or_empty(
+        record.get("mnemonic"),
+    )));
+    match vault {
+        Some(vault) if words_open(&words, seed_hex)? => seal_words(&words, vault).map(Some),
+        _ => Ok(None),
+    }
 }
 
 fn parse_optional_seed(
@@ -557,6 +613,7 @@ impl<C: Channel> Identity<C> {
         }
         let extra_fields = crate::storage_format::unknown_fields(&saved, &IDENTITY_FIELDS);
 
+        let mut recovery = saved.get("recovery").cloned();
         let mut access_keys = Map::new();
         let vault_meta = vault_mgr.metadata();
         let founded_key = match saved.get("founded") {
@@ -596,6 +653,9 @@ impl<C: Channel> Identity<C> {
                         // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
                         if unlocked.get("mnemonic").is_some_and(js_truthy) {
                             dirty = true;
+                            recovery =
+                                seal_legacy_words(&unlocked, vault.as_ref(), &current_seed_hex)?
+                                    .or(recovery);
                         }
                     }
                     Err(err) if ctx.best_effort_vault_key => {
@@ -648,6 +708,7 @@ impl<C: Channel> Identity<C> {
             // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
             dirty = (!current_seed_hex.is_empty() && current_seed_hex != saved_seed)
                 || (saved.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty());
+            recovery = seal_legacy_words(&saved, vault.as_ref(), &current_seed_hex)?.or(recovery);
         }
         mark_storage_format(&ctx.storage, folder_format)?;
 
@@ -661,6 +722,7 @@ impl<C: Channel> Identity<C> {
             vault,
             founded_key,
             former_founded,
+            recovery,
             extra_fields,
             guest: ctx.guest,
             dirty,
@@ -684,14 +746,17 @@ impl<C: Channel> Identity<C> {
             return None;
         }
         if self.vault.is_none() {
-            let mut phrase = generate_mnemonic(12);
-            if let Ok(seed_hex) = seed_hex_from_mnemonic(&phrase) {
+            let words = Zeroizing::new(generate_mnemonic(12));
+            if let Ok(seed_hex) = seed_hex_from_mnemonic(&words) {
                 self.current_seed_hex.zeroize();
                 self.current_seed_hex = seed_hex;
                 self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
+                self.recovery = self
+                    .vault
+                    .as_ref()
+                    .and_then(|vault| seal_words(&words, vault).ok());
                 self.dirty = true;
             }
-            phrase.zeroize();
         }
         self.vault.as_ref()
     }
@@ -766,12 +831,15 @@ impl<C: Channel> Identity<C> {
             ),
         );
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
+        if let Some(recovery) = &self.recovery {
+            payload.insert("recovery".to_owned(), recovery.clone());
+        }
         payload.extend(self.extra_fields.clone());
         let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
         text.push('\n');
-        crate::external::store::write_json_state(&self.file, text.as_bytes())
+        crate::external::store::write_json_state_read_back(&self.file, text.as_bytes())
             .map_err(|error| IdentityError::new(error.message()))
     }
 
@@ -805,8 +873,10 @@ impl<C: Channel> Identity<C> {
                 "masterSeed": self.current_seed_hex,
                 "accessKeys": Value::Object(self.access_keys.clone()),
             });
-            self.vault_mgr.save_unlocked(&payload, Some(meta))?;
+            // First, because the vault save below drops an older engine's plain words: a crash
+            // between the two keeps a copy.
             self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
+            self.vault_mgr.save_unlocked(&payload, Some(meta))?;
             self.dirty = false;
             return Ok(());
         }
@@ -831,6 +901,11 @@ impl<C: Channel> Identity<C> {
             self.ensure_vault();
         }
         let slot = resolve_setup_slot(opts);
+        // vault.enc holds no words, and identity.json is not read for them once it exists: they
+        // are on disk sealed first.
+        if self.dirty {
+            self.save_identity()?;
+        }
         let payload = json!({
             "masterSeed": self.current_seed_hex,
             "accessKeys": Value::Object(self.access_keys.clone()),
@@ -878,7 +953,11 @@ impl<C: Channel> Identity<C> {
         load_access_map(&mut self.access_keys, payload.get("accessKeys"));
         // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
         if payload.get("mnemonic").is_some_and(js_truthy) {
-            let _ = self.save_identity();
+            let _ = seal_legacy_words(&payload, self.vault.as_ref(), &self.current_seed_hex)
+                .and_then(|words| {
+                    self.recovery = words.or(self.recovery.take());
+                    self.save_identity()
+                });
         }
         let pending = self
             .sealed_pending()
@@ -1210,8 +1289,80 @@ impl<C: Channel> Identity<C> {
         self.vault.as_ref().ok_or_else(locked_error)
     }
 
-    /// `identity`: the channel, this device's writer, role and epoch key for the apps.
-    /// The 12-word recovery phrase is shown strictly once at generation and never returned here.
+    /// The sealed words of the open account, also while its vault is locked: empty once a backup is
+    /// confirmed, `None` when this device has no record of them.
+    fn sealed_words(&self) -> Option<&str> {
+        let channel_key = match self.vault.as_ref() {
+            Some(vault) => vault.channel_key.clone(),
+            None => self.vault_mgr.metadata()?.channel_key,
+        };
+        let record = self.recovery.as_ref()?;
+        let own = !channel_key.is_empty() && record.get("channelKey")?.as_str()? == channel_key;
+        record.get("sealedWords")?.as_str().filter(|_| own)
+    }
+
+    /// `wordsBackup`.
+    pub fn words_backup(&self) -> WordsBackup {
+        match self.sealed_words() {
+            None => WordsBackup::Unknown,
+            Some("") => WordsBackup::Confirmed,
+            Some(_) => WordsBackup::Needed,
+        }
+    }
+
+    /// `recoveryWords`: the words, for one screen to show, and the account they open. No HTTP route
+    /// returns them.
+    pub fn recovery_words(&self) -> Result<(String, &Vault), IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(locked_error());
+        }
+        self.vault
+            .as_ref()
+            .and_then(|vault| {
+                let opened = unseal_with_keypair(
+                    self.sealed_words()?,
+                    &vault.seal_public_key,
+                    &vault.seal_secret_key,
+                )?;
+                let words = Zeroizing::new(String::from_utf8(opened).ok()?);
+                // Anyone who can write identity.json can seal other words to this account's public
+                // key, so only its own are shown.
+                words_open(&words, &self.current_seed_hex)
+                    .is_ok_and(|own| own)
+                    .then(|| (words.to_string(), vault))
+            })
+            .ok_or_else(|| IdentityError {
+                message: "This device holds no recovery words for this account".to_owned(),
+                code: Some("no_recovery_words"),
+            })
+    }
+
+    /// `confirmRecoveryWords`: erases the words once the person has saved them. It takes the words,
+    /// not a yes: only a caller that holds the words of the open account can erase its last copy
+    /// here, and a screen left open across an account switch cannot.
+    pub fn confirm_recovery_words(&mut self, words: &str) -> Result<(), IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(locked_error());
+        }
+        let own = words_open(words, &self.current_seed_hex)?;
+        let Some(vault) = self.vault.as_ref().filter(|_| own) else {
+            return Err(IdentityError {
+                message: "These recovery words are not for this account".to_owned(),
+                code: Some("wrong_recovery_words"),
+            });
+        };
+        let confirmed = json!({ "channelKey": vault.channel_key, "sealedWords": "" });
+        let before = self.recovery.replace(confirmed);
+        if let Err(error) = self.save_identity() {
+            self.recovery = before;
+            return Err(error);
+        }
+        self.channel.update();
+        Ok(())
+    }
+
+    /// `identity`: the channel, this device's writer, role and epoch key for the apps, and whether
+    /// its 12 words are backed up. The words themselves are never returned here.
     /// A guest node shows no channel, no writers and no epoch access.
     pub async fn identity(&mut self, _reveal_mnemonic: bool) -> Result<Value, IdentityError> {
         let guest = self.channel.is_guest();
@@ -1246,6 +1397,7 @@ impl<C: Channel> Identity<C> {
             "mnemonicSet".to_owned(),
             Value::Bool(!self.current_seed_hex.is_empty() || configured),
         );
+        out.insert("wordsBackup".to_owned(), json!(self.words_backup()));
         out.insert("vaultConfigured".to_owned(), Value::Bool(configured));
         out.insert("vaultLocked".to_owned(), Value::Bool(locked));
         out.insert("writers".to_owned(), Value::Array(writers));
@@ -1571,6 +1723,29 @@ mod tests {
         assert!(!file.exists());
         std::fs::copy(&backup, &file).expect("restore backup");
         assert_eq!(persisted_owner_key(dir.path()), key);
+    }
+
+    /// The save after a seal erases the plain words of 0.5.0. A sealed copy that does not open
+    /// must stop the update before that save.
+    #[test]
+    fn words_that_do_not_open_after_the_seal_are_refused() {
+        let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let seed_hex = seed_hex_from_mnemonic(words).expect("seed");
+        let record = json!({ "mnemonic": words });
+        let mut vault = derive_identity_from_seed_hex(&seed_hex).expect("vault");
+        let sealed = seal_legacy_words(&record, Some(&vault), &seed_hex);
+        assert!(
+            matches!(sealed, Ok(Some(_))),
+            "control: the account's own key pair seals its words"
+        );
+
+        vault.seal_secret_key[0] ^= 0xff;
+        vault.seal_secret_key[1] ^= 0xff;
+        let sealed = seal_legacy_words(&record, Some(&vault), &seed_hex);
+        assert_eq!(
+            sealed.err().map(|error| error.message().to_owned()),
+            Some("The sealed recovery words do not open".to_owned())
+        );
     }
 
     #[test]

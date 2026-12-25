@@ -13,6 +13,7 @@ use std::pin::Pin;
 use peartube_native::app::{AppHost, NativeApp, ReceiverStartRequest, StartRequest};
 use peartube_native::external::store::ExternalStore;
 use peartube_native::identity::{Channel, Identity, IdentityContext};
+use peartube_native::mnemonic::derive_identity;
 use peartube_native::node::Node;
 use peartube_native::node::core::create_node;
 use peartube_native::relay::Relay;
@@ -198,7 +199,35 @@ fn open_case(table: &Value, case: &Value) {
             identity.unlock_vault(&creds).expect("unlock vault");
         }
         identity.save_identity().expect("save");
-        let saved = read_json(dir.path(), "identity.json").expect("identity.json");
+        let mut saved = read_json(dir.path(), "identity.json").expect("identity.json");
+        let recovery = saved
+            .as_object_mut()
+            .expect("object")
+            .remove("recovery")
+            .unwrap_or_default();
+        if let Some(words) = expect["recoveryWords"].as_str() {
+            // A seal differs on each write, so a second engine opens it from the file.
+            let reopened = Identity::new(IdentityContext {
+                storage: dir.path().to_path_buf(),
+                mnemonic: None,
+                master_seed: None,
+                vault_key: case["vaultKey"].as_str().map(str::to_owned),
+                best_effort_vault_key: false,
+                guest: false,
+                channel: NoChannel,
+            })
+            .expect("reopen");
+            let (kept, _) = reopened.recovery_words().expect("recovery words");
+            assert_eq!(recovery["channelKey"], json!(channel_key), "{name}");
+            if words == "minted" {
+                let seed = derive_identity(&kept).expect("derive").master_seed_hex();
+                assert_eq!(saved["masterSeed"], json!(seed), "{name}: minted words");
+            } else {
+                assert_eq!(kept, words, "{name}: recovery words");
+            }
+        } else {
+            assert_eq!(recovery, expect["recovery"], "{name}: recovery");
+        }
         let mut want = expect["identity"].clone();
         if expect["channelKey"] == "minted" {
             assert!(is_hex64(&channel_key), "{name}: minted channel key");

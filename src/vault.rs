@@ -698,7 +698,8 @@ impl VaultManager {
         let mut text =
             serde_json::to_string_pretty(&next).map_err(|e| VaultError::new(e.to_string()))?;
         text.push('\n');
-        write_atomic_0600(&self.vault_file, &text)?;
+        crate::external::store::write_json_state_read_back(&self.vault_file, text.as_bytes())
+            .map_err(|e| VaultError::new(e.message()))?;
         self.envelope = Some(next);
         Ok(())
     }

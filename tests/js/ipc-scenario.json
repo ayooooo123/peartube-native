@@ -77,6 +77,7 @@
       "writable": true,
       "guest": false,
       "mnemonicSet": true,
+      "wordsBackup": "needed",
       "writers": [
         { "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "role": "owner", "alias": "Mine", "self": true }
       ],

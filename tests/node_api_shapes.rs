@@ -53,14 +53,14 @@ fn node_json_shapes() {
     let writer = json!({"key":"key","role":"owner","alias":"primary","self":true});
     roundtrip::<Writer>(writer.clone());
     roundtrip::<Identity>(
-        json!({"channel":"key","founded":"","writer":"key","role":null,"writable":false,"guest":false,"mnemonicSet":false,"writers":[writer],"epoch":1}),
+        json!({"channel":"key","founded":"","writer":"key","role":null,"writable":false,"guest":false,"mnemonicSet":false,"wordsBackup":"unknown","writers":[writer],"epoch":1}),
     );
     // A guest TV before a phone links it: no channel, no role, no writers.
     roundtrip::<Identity>(
-        json!({"channel":"","founded":"","writer":"key","role":null,"writable":false,"guest":true,"mnemonicSet":false,"writers":[],"epoch":1}),
+        json!({"channel":"","founded":"","writer":"key","role":null,"writable":false,"guest":true,"mnemonicSet":false,"wordsBackup":"unknown","writers":[],"epoch":1}),
     );
     roundtrip::<Identity>(
-        json!({"channel":"key","founded":"key","writer":"key","role":"owner","writable":true,"guest":false,"mnemonicSet":true,"vaultConfigured":true,"vaultLocked":false,"writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
+        json!({"channel":"key","founded":"key","writer":"key","role":"owner","writable":true,"guest":false,"mnemonicSet":true,"wordsBackup":"needed","vaultConfigured":true,"vaultLocked":false,"writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
     );
     roundtrip::<RecoveryPhrase>(
         json!({"mnemonic":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about","channelKey":"key","accountKey":"acc"}),

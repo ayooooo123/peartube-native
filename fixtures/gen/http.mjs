@@ -33,7 +33,7 @@ const EPISODE = {
   sourceKind: 'followed', season: 1, episode: 2, seriesKey: 'show', baseTitle: 'Show', year: null
 }
 const IDENTITY = {
-  channel: 'chan', founded: 'chan', writer: 'wr', role: 'owner', writable: true, guest: false, mnemonicSet: true,
+  channel: 'chan', founded: 'chan', writer: 'wr', role: 'owner', writable: true, guest: false, mnemonicSet: true, wordsBackup: 'needed',
   writers: [{ key: 'wr', role: 'owner', alias: 'main', self: true }], epoch: 1
 }
 
