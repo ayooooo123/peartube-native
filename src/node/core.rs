@@ -1621,8 +1621,17 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
             .map(|text| text.to_owned()),
         best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
         guest: guest_opt,
+        found: options.get("found").is_some_and(js_truthy),
         channel: handle.clone(),
     })?;
+    // This device made these words and has not founded their channel yet: it founds it now, also when
+    // an earlier start was killed. An iPhone sends the words of "Create channel" without the channel
+    // key, which looks like a join.
+    let seed_is_new = identity.seed_is_new();
+    let join_requested = options.get("join").is_some_and(js_truthy);
+    let new_channel_tracker = (seed_is_new && join_requested)
+        .then(|| identity.id_vault().map(|vault| vault.channel_key.clone()))
+        .flatten();
     let storage = Storage::open(&storage_path, worklet, wal)?;
     let local_db = Arc::new(LocalDb::new(storage.store().store().clone()));
     let closing = Arc::new(AtomicBool::new(false));
@@ -1719,14 +1728,15 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
         .get("tracker")
         .and_then(Value::as_str)
         .map(|text| text.trim().to_lowercase())
-        .filter(|text| !text.is_empty());
+        .filter(|text| !text.is_empty())
+        .or(new_channel_tracker);
     if let Some(target) = &tracker_opt
         && !is_hex64(target)
     {
         return Err(NodeError("Channel key must be 64 hex characters".into()));
     }
-    let join_opt = options.get("join").is_some_and(js_truthy);
-    let found_opt = options.get("found").is_some_and(js_truthy);
+    let join_opt = join_requested && !seed_is_new;
+    let found_opt = seed_is_new || options.get("found").is_some_and(js_truthy);
     let initial_sources: Vec<SourceSpec> = options
         .get("sources")
         .and_then(Value::as_array)
@@ -1931,18 +1941,24 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
     // an earlier seed's channel (first launch); an older channel whose genesis key is still in the
     // store must not take the record from the active identity.
     let genesis = !is_guest && channel.signs_genesis();
+    let mut own_channel = false;
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        let owns_record = identity.founded_key().is_empty()
-            || identity
-                .id_vault()
-                .is_some_and(|vault| vault.channel_key == primary_hex);
+        own_channel = identity
+            .id_vault()
+            .is_some_and(|vault| vault.channel_key == primary_hex);
+        let owns_record = identity.founded_key().is_empty() || own_channel;
         if genesis && owns_record {
             identity.mark_founded(&primary_hex);
         }
-        if identity.is_dirty() {
-            let _ = identity.save_identity();
+        // Best effort for the founder record, never for the words of this start: the app drops them
+        // once it answers.
+        if identity.is_dirty()
+            && let Err(error) = identity.save_identity()
+            && identity.words_unsaved()
+        {
+            return Err(error.into());
         }
         shared.refresh_from(identity);
     }
@@ -1951,8 +1967,9 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
     let _ = shared.channel.set(channel.clone());
     channel.set_authority(Arc::new(Authority(weak.clone())));
 
-    // `founding`: opened as its founder, not by key.
-    if genesis && target_key.is_none() && channel.local_length() == 0 {
+    // `founding`: opened as its founder, not by key. A Create killed between the save of vault.enc
+    // and of identity.json opens its channel by key at the next start, and still owes it the init.
+    if genesis && (target_key.is_none() || own_channel) && channel.local_length() == 0 {
         let owner = lock(&shared.vault)
             .as_ref()
             .map(|vault| vault.owner_public_key.clone());
@@ -4649,6 +4666,225 @@ mod tests {
         .await
         .expect("the next write took over 10 s")
         .expect("the next write");
+        next.close().await.expect("close");
+    }
+
+    const CREATED_WORDS: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    /// What ios/App sends for "Create channel": the words with the mark, and no channel key, so it
+    /// looks like a link.
+    fn iphone_create() -> Value {
+        json!({ "mnemonic": CREATED_WORDS, "join": true, "found": true })
+    }
+
+    async fn assert_founded(node: &CoreNode, channel_key: &str, op_id: &str) {
+        let status = node.status().await;
+        assert_eq!(status.channel, channel_key);
+        assert_eq!(status.writer, channel_key, "it writes in the genesis core");
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, node.append(announce_op(op_id)))
+            .await
+            .expect("the channel write took over 10 s")
+            .expect("the channel write");
+        tokio::time::timeout(
+            limit,
+            node.account_put("watch:imdb:tt0894001", watch(1_000)),
+        )
+        .await
+        .expect("the account write took over 10 s")
+        .expect("this device founded the account");
+    }
+
+    /// App `test/create-keeps-words.test.js`: an iPhone's Create founds its channel, and still owns
+    /// it after a restart without words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_iphone_create_founds_its_channel() {
+        let created = crate::mnemonic::derive_identity(CREATED_WORDS).expect("derive");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (options, op_id) in [
+            (iphone_create(), "yt:iphonecrea1:s01e01"),
+            (json!({}), "yt:iphonecrea2:s01e01"),
+        ] {
+            let node = create_node(offline(dir.path(), options))
+                .await
+                .expect("node");
+            assert_founded(&node, &created.channel_key, op_id).await;
+            node.close().await.expect("close");
+        }
+    }
+
+    /// App `test/create-keeps-words.test.js`: a Create killed after it saved its words, before any
+    /// store opened. The next start sends no words and founds the channel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_killed_before_its_store_opens_is_founded_at_the_next_start() {
+        let created = crate::mnemonic::derive_identity(CREATED_WORDS).expect("derive");
+        let dir = tempfile::tempdir().expect("tempdir");
+        drop(
+            IdentityStore::new(IdentityContext {
+                storage: dir.path().to_path_buf(),
+                mnemonic: Some(CREATED_WORDS.to_owned()),
+                master_seed: None,
+                vault_key: None,
+                best_effort_vault_key: false,
+                guest: false,
+                found: true,
+                channel: ChannelHandle::default(),
+            })
+            .expect("identity"),
+        );
+        let next = create_node(offline(dir.path(), json!({})))
+            .await
+            .expect("next node");
+        assert_founded(&next, &created.channel_key, "yt:killedcrea1:s01e01").await;
+        next.close().await.expect("close");
+    }
+
+    /// App `test/create-keeps-words.test.js`: the mark counts only for words that are new to the
+    /// folder. A linked device that gets it again keeps its own log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linked_device_that_gets_the_create_mark_keeps_its_own_log() {
+        let created = crate::mnemonic::derive_identity(CREATED_WORDS).expect("derive");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for options in [
+            json!({ "mnemonic": CREATED_WORDS, "join": true }),
+            iphone_create(),
+        ] {
+            let node = create_node(offline(dir.path(), options))
+                .await
+                .expect("node");
+            let status = node.status().await;
+            assert_eq!(status.channel, created.channel_key);
+            assert_ne!(status.writer, created.channel_key);
+            node.close().await.expect("close");
+        }
+    }
+
+    /// App `test/create-keeps-words.test.js`: over an account, a Create whose words cannot be saved
+    /// fails, and the account stays.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_over_an_account_fails_when_its_words_cannot_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = create_node(offline(dir.path(), json!({})))
+            .await
+            .expect("first node");
+        let first_channel = first.status().await.channel;
+        first.close().await.expect("close");
+        let identity_file = dir.path().join("identity.json");
+        let before = std::fs::read(&identity_file).expect("identity.json");
+        let mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
+                .expect("folder mode");
+        };
+        mode(0o500);
+        let created = create_node(offline(dir.path(), iphone_create())).await;
+        mode(0o700);
+        let error = created.err().expect("Create fails").to_string();
+        assert!(error.contains("Permission denied"), "{error}");
+        assert!(
+            std::fs::read(&identity_file).expect("identity.json") == before,
+            "the account stays"
+        );
+        let next = create_node(offline(dir.path(), json!({})))
+            .await
+            .expect("next node");
+        assert_eq!(next.status().await.writer, first_channel);
+        next.close().await.expect("close");
+    }
+
+    /// `Create over a vault, killed after the save of vault.enc` in app
+    /// `test/create-keeps-words.test.js`: identity.json still names the old channel. The next
+    /// start, with the vault key and no words, founds the new channel and its account.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_killed_between_the_vault_and_the_identity_is_founded_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = create_node(offline(dir.path(), json!({})))
+            .await
+            .expect("first node");
+        let first_channel = first.status().await.channel;
+        let vault_key = first
+            .setup_vault(json!({ "rawKeyHex": "5a".repeat(32) }))
+            .await
+            .expect("vault setup")
+            .vmk_hex;
+        first.close().await.expect("close");
+        let identity_file = dir.path().join("identity.json");
+        let old_identity = std::fs::read(&identity_file).expect("identity.json");
+
+        // What the killed start did: it opened the new channel as its founder, saved vault.enc, and
+        // wrote neither identity.json nor a record in the channel's log.
+        let created = crate::mnemonic::derive_identity(CREATED_WORDS).expect("derive");
+        let channel_key = created.channel_key.clone();
+        {
+            let storage = Storage::open(dir.path(), true, true).expect("storage");
+            let namespace = storage.store().namespace(format!("channel:{channel_key}"));
+            let channel = Channel::open(
+                namespace,
+                None,
+                parse_hex32(&channel_key).expect("channel key"),
+                Some(created.genesis_key_pair.clone()),
+                Apply::new(channel_key.clone()),
+                Hooks::default(),
+                Arc::new(protomux_wakeup::WakeupSwarm::new(|_, _| {})),
+                Arc::new(AtomicBool::new(false)),
+                true,
+            )
+            .await
+            .expect("founder open");
+            assert!(channel.signs_genesis(), "the store signs the genesis core");
+            assert_eq!(channel.local_length(), 0, "the log holds no record");
+            channel.close().await;
+            storage.close().await;
+            let mut identity = IdentityStore::new(IdentityContext {
+                storage: dir.path().to_path_buf(),
+                mnemonic: Some(CREATED_WORDS.to_owned()),
+                master_seed: None,
+                vault_key: Some(vault_key.clone()),
+                best_effort_vault_key: false,
+                guest: false,
+                found: false,
+                channel: ChannelHandle::default(),
+            })
+            .expect("identity");
+            identity.mark_founded(&channel_key);
+            identity.save_identity().expect("save");
+        }
+        std::fs::write(&identity_file, &old_identity).expect("old identity.json");
+        let saved = || -> Value {
+            serde_json::from_slice(&std::fs::read(&identity_file).expect("identity.json"))
+                .expect("identity json")
+        };
+        assert_eq!(saved()["founded"], first_channel.as_str());
+
+        let next = create_node(offline(dir.path(), json!({ "vaultKey": vault_key })))
+            .await
+            .expect("next node");
+        let status = next.status().await;
+        assert_eq!(status.channel, channel_key);
+        assert_eq!(status.writer, channel_key, "it writes in the genesis core");
+        assert_eq!(saved()["founded"], channel_key.as_str());
+        let channel = Arc::clone(next.inner.channel.get().expect("channel"));
+        channel.applied().await;
+        // `current_epoch` answers 1 for a missing record too, so the record itself is read.
+        assert_eq!(
+            channel.view_get_raw_timeout(b"meta/epoch").await.as_deref(),
+            Some(b"1".as_slice()),
+            "the channel has its first record"
+        );
+        let rotated = tokio::time::timeout(Duration::from_secs(10), next.rotate_epoch())
+            .await
+            .expect("the rotation took over 10 s")
+            .expect("the rotation");
+        assert_eq!(rotated.epoch, 2);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            next.account_put("watch:imdb:tt0894001", watch(1_000)),
+        )
+        .await
+        .expect("the account write took over 10 s")
+        .expect("this device founded the account");
         next.close().await.expect("close");
     }
 
