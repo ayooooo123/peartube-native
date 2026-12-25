@@ -724,6 +724,22 @@ mod tests {
     }
 
     #[test]
+    fn a_second_rebuild_does_not_bring_back_a_copy_that_was_given_back() {
+        let dir = tempfile::tempdir().expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        kept.settle([A, B]);
+        kept.set(A, false).expect("test step");
+        // A slower reader of the logs settles second, with what it read before the removal.
+        kept.settle([A, B]);
+        assert!(!kept.contains(&A) && kept.contains(&B));
+        for name in [LIST, BACKUP] {
+            assert_eq!(read(dir.path(), name), Some(list(&[B])), "{name}");
+        }
+        let kept = KeptCopies::load(dir.path(), false);
+        assert!(!kept.is_lost() && !kept.contains(&A) && kept.contains(&B));
+    }
+
+    #[test]
     fn a_change_before_the_rebuild_goes_to_the_second_copy_and_the_list_stays_lost() {
         let dir = tempfile::tempdir().expect("test step");
         let mut kept = KeptCopies::load(dir.path(), false);
