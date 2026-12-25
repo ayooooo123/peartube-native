@@ -119,8 +119,8 @@ pub(super) struct PinList {
 }
 
 impl PinList {
-    /// Reads the list and repairs its files. A store that this start created (`is_new`) holds no
-    /// files yet, so nothing in it can be lost.
+    /// Reads the list and repairs its files. In a store that this start created (`is_new`), a
+    /// marker without any trace of a list is a leftover, so nothing is lost.
     pub fn load(storage: &Path, is_new: bool) -> (Self, Vec<PinRecord>) {
         Self::load_with(storage, is_new, write_json_state)
     }
@@ -136,6 +136,9 @@ impl PinList {
         };
         let main = Copy::read(&list.file);
         let second = Copy::read(&list.backup);
+        let no_trace = [&main, &second]
+            .iter()
+            .all(|copy| !copy.complete && !copy.damaged);
         let mut pins = main.pins;
         if !main.complete {
             // A second copy without a download that the damaged list still names missed a change,
@@ -152,7 +155,7 @@ impl PinList {
                 pins.extend(more.filter(|pin| !known.contains(&pin.key)));
             }
         }
-        if is_new && list.lost {
+        if is_new && no_trace && list.lost {
             list.lost = false;
             if list.marker.exists()
                 && let Err(error) = std::fs::remove_file(&list.marker)
@@ -298,42 +301,56 @@ mod tests {
         assert_eq!(&on_disk(dir, &aside[0]), value);
     }
 
-    #[test]
-    fn a_bad_entry_without_a_complete_second_copy_keeps_the_good_ones_and_the_list_is_lost() {
-        let bad = json!({ "key": "bad" });
-        let (a, b) = (pin("a"), pin("b"));
-        for (list, backup, listed) in [
-            (json!([bad, null]), None, vec![]),
-            (json!([a, bad, b]), None, vec!["a", "b"]),
-            (json!([a, bad]), Some(json!([bad, b])), vec!["a", "b"]),
-            // The second copy missed a download that the list has.
-            (json!([a, bad, b]), Some(json!([a])), vec!["a", "b"]),
-        ] {
-            let mut files = vec![(LIST, list.clone())];
-            files.extend(backup.map(|backup| (BACKUP, backup)));
-            let dir = store(&files);
-            for _ in 0..2 {
-                let (lost, kept) = start(&dir);
-                assert_eq!(kept, listed, "{list}");
-                assert!(lost, "{list}");
-            }
-            assert_set_aside(&dir, LIST, &list);
+    fn bad() -> Value {
+        json!({ "key": "bad" })
+    }
+
+    /// Two starts give the same answer, and the damaged list is set aside once.
+    fn damaged_list_gives(list: Value, backup: Option<Value>, lost: bool, listed: &[&str]) {
+        let mut files = vec![(LIST, list.clone())];
+        files.extend(backup.map(|backup| (BACKUP, backup)));
+        let dir = store(&files);
+        for start_no in 1..=2 {
+            let (is_lost, kept) = start(&dir);
+            assert_eq!(is_lost, lost, "start {start_no}: lost");
+            assert_eq!(kept, listed, "start {start_no}: the entries");
         }
+        assert_set_aside(&dir, LIST, &list);
     }
 
     #[test]
-    fn a_bad_entry_with_a_complete_second_copy_loses_nothing() {
-        let bad = json!({ "key": "bad" });
-        for list in [json!([bad]), json!([pin("a"), bad, pin("b")])] {
-            let backup = json!([pin("a"), pin("b"), pin("c")]);
-            let dir = store(&[(LIST, list.clone()), (BACKUP, backup)]);
-            for _ in 0..2 {
-                let (lost, kept) = start(&dir);
-                assert_eq!(kept, ["a", "b", "c"], "{list}");
-                assert!(!lost, "{list}");
-            }
-            assert_set_aside(&dir, LIST, &list);
-        }
+    fn all_entries_bad_and_no_second_copy_is_lost() {
+        damaged_list_gives(json!([bad(), null]), None, true, &[]);
+    }
+
+    #[test]
+    fn one_bad_entry_and_no_second_copy_keeps_the_good_ones_and_is_lost() {
+        damaged_list_gives(json!([pin("a"), bad(), pin("b")]), None, true, &["a", "b"]);
+    }
+
+    #[test]
+    fn a_bad_entry_in_both_copies_keeps_the_good_ones_of_both_and_is_lost() {
+        let backup = json!([bad(), pin("b")]);
+        damaged_list_gives(json!([pin("a"), bad()]), Some(backup), true, &["a", "b"]);
+    }
+
+    #[test]
+    fn a_second_copy_without_a_download_that_the_damaged_list_has_is_not_complete() {
+        let list = json!([pin("a"), bad(), pin("b")]);
+        damaged_list_gives(list, Some(json!([pin("a")])), true, &["a", "b"]);
+    }
+
+    #[test]
+    fn all_entries_bad_and_a_complete_second_copy_loses_nothing() {
+        let backup = json!([pin("a"), pin("b"), pin("c")]);
+        damaged_list_gives(json!([bad()]), Some(backup), false, &["a", "b", "c"]);
+    }
+
+    #[test]
+    fn one_bad_entry_and_a_complete_second_copy_loses_nothing() {
+        let list = json!([pin("a"), bad(), pin("b")]);
+        let backup = json!([pin("a"), pin("b"), pin("c")]);
+        damaged_list_gives(list, Some(backup), false, &["a", "b", "c"]);
     }
 
     #[test]
@@ -346,41 +363,63 @@ mod tests {
         assert!(dir.path().join(MARKER).exists(), "the marker is written");
     }
 
-    #[test]
-    fn a_file_set_aside_proves_that_a_missing_list_was_lost() {
-        for name in [LIST, BACKUP] {
-            for aside in ["corrupt-1700000000000", "quarantine-stage-4242-1"] {
-                let dir = store(&[]);
-                let path = dir.path().join(format!("{name}.{aside}"));
-                if aside.starts_with("corrupt") {
-                    std::fs::write(path, "[").expect("write file");
-                } else {
-                    // What a full disk leaves when the damaged file is moved but cannot get its
-                    // final name.
-                    std::fs::create_dir(&path).expect("stage folder");
-                    std::fs::write(path.join("data"), "[").expect("write file");
-                }
-                let (list, _) = PinList::load(dir.path(), false);
-                assert!(list.is_lost(), "{name}.{aside}");
-                assert!(list.save(&records(&[pin("a")])).is_ok(), "{name}.{aside}");
-                assert_eq!(start(&dir), (true, vec!["a".to_owned()]), "{name}.{aside}");
-            }
-        }
+    /// No copy of the list is there, and what is in the folder proves that there was one.
+    fn is_lost_and_can_save(dir: &tempfile::TempDir) {
+        let (list, _) = PinList::load(dir.path(), false);
+        assert!(list.is_lost(), "a file set aside proves the loss");
+        assert!(list.save(&records(&[pin("a")])).is_ok(), "a save works");
+        assert_eq!(start(dir), (true, vec!["a".to_owned()]), "after a restart");
+    }
+
+    /// What a full disk leaves when the damaged file is moved but cannot get its final name.
+    fn with_stage_folder(name: &str) -> tempfile::TempDir {
+        let dir = store(&[]);
+        let stage = dir.path().join(format!("{name}.quarantine-stage-4242-1"));
+        std::fs::create_dir(&stage).expect("stage folder");
+        std::fs::write(stage.join("data"), "[").expect("write file");
+        dir
     }
 
     #[test]
-    fn a_download_saved_after_a_full_disk_does_not_hide_the_loss() {
-        for files in [
-            vec![(LIST, json!("[")), (BACKUP, json!("["))],
-            vec![(BACKUP, json!("["))],
-        ] {
-            let dir = store(&files);
-            DISK_FULL.set(true);
-            let (list, _) = PinList::load_with(dir.path(), false, write_unless_full);
-            DISK_FULL.set(false);
-            assert!(list.save(&records(&[pin("a")])).is_ok(), "{files:?}");
-            assert_eq!(start(&dir), (true, vec!["a".to_owned()]), "{files:?}");
-        }
+    fn a_missing_list_beside_a_damaged_list_set_aside_is_lost() {
+        is_lost_and_can_save(&store(&[("pins.json.corrupt-1700000000000", json!("["))]));
+    }
+
+    #[test]
+    fn a_missing_list_beside_a_damaged_second_copy_set_aside_is_lost() {
+        is_lost_and_can_save(&store(&[(
+            "pins.json.bak.corrupt-1700000000000",
+            json!("["),
+        )]));
+    }
+
+    #[test]
+    fn a_missing_list_whose_move_stopped_halfway_is_lost() {
+        is_lost_and_can_save(&with_stage_folder(LIST));
+    }
+
+    #[test]
+    fn a_missing_second_copy_whose_move_stopped_halfway_is_lost() {
+        is_lost_and_can_save(&with_stage_folder(BACKUP));
+    }
+
+    fn save_after_a_full_disk_stays_lost(files: &[(&str, Value)]) {
+        let dir = store(files);
+        DISK_FULL.set(true);
+        let (list, _) = PinList::load_with(dir.path(), false, write_unless_full);
+        DISK_FULL.set(false);
+        assert!(list.save(&records(&[pin("a")])).is_ok(), "the save works");
+        assert_eq!(start(&dir), (true, vec!["a".to_owned()]), "after a restart");
+    }
+
+    #[test]
+    fn a_download_saved_after_a_full_disk_does_not_hide_two_damaged_copies() {
+        save_after_a_full_disk_stays_lost(&[(LIST, json!("[")), (BACKUP, json!("["))]);
+    }
+
+    #[test]
+    fn a_download_saved_after_a_full_disk_does_not_hide_a_damaged_second_copy() {
+        save_after_a_full_disk_stays_lost(&[(BACKUP, json!("["))]);
     }
 
     #[test]
@@ -398,9 +437,46 @@ mod tests {
             assert!(!PinList::load(dir.path(), is_new).0.is_lost());
             assert!(!start(&dir).0, "also after a restart");
         }
+    }
+
+    #[test]
+    fn a_stray_marker_in_a_new_store_is_cleared() {
         let dir = store(&[(MARKER, json!(true))]);
         assert!(!PinList::load(dir.path(), true).0.is_lost());
         assert!(!start(&dir).0, "and stays so");
+    }
+
+    #[test]
+    fn two_damaged_copies_in_a_new_store_are_lost() {
+        let dir = store(&[(LIST, json!("[")), (BACKUP, json!("["))]);
+        for start_no in 1..=2 {
+            let (list, _) = PinList::load(dir.path(), true);
+            assert!(list.is_lost(), "start {start_no}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_set_aside_in_a_new_store_is_lost() {
+        let dir = store(&[("pins.json.corrupt-1700000000000", json!("["))]);
+        assert!(PinList::load(dir.path(), true).0.is_lost());
+    }
+
+    #[test]
+    fn a_damaged_second_copy_set_aside_in_a_new_store_is_lost() {
+        let dir = store(&[("pins.json.bak.corrupt-1700000000000", json!("["))]);
+        assert!(PinList::load(dir.path(), true).0.is_lost());
+    }
+
+    #[test]
+    fn a_list_whose_move_stopped_halfway_in_a_new_store_is_lost() {
+        let dir = with_stage_folder(LIST);
+        assert!(PinList::load(dir.path(), true).0.is_lost());
+    }
+
+    #[test]
+    fn a_second_copy_whose_move_stopped_halfway_in_a_new_store_is_lost() {
+        let dir = with_stage_folder(BACKUP);
+        assert!(PinList::load(dir.path(), true).0.is_lost());
     }
 
     #[test]

@@ -1590,6 +1590,7 @@ async fn with_download() -> (Media, String, String) {
 
 #[tokio::test]
 async fn a_lost_list_of_downloads_comes_back_from_its_second_copy() {
+    let mut wrong = Vec::new();
     for how in BOTH {
         for damage in [None, Some(""), Some("[{\"key\":\"imdb:tt00")] {
             let (media, download, _) = with_download().await;
@@ -1599,13 +1600,18 @@ async fn a_lost_list_of_downloads_comes_back_from_its_second_copy() {
             }
             let node = media.boot(None).await;
             let pins = node.pins().await;
-            assert_eq!(pins.len(), 1, "{how:?} {damage:?}");
-            assert_eq!(pins[0].key, download);
-            assert_eq!(clean(&node, how).await, None, "{how:?} {damage:?}");
-            assert_eq!(media.left(&node).await, DOWNLOAD, "{how:?} {damage:?}");
+            let listed = pins.len() == 1 && pins[0].key == download;
+            let error = clean(&node, how).await;
+            let left = media.left(&node).await;
+            if !listed || error.is_some() || left != DOWNLOAD {
+                wrong.push(format!(
+                    "{how:?} {damage:?}: listed {listed}, {error:?}, {left:?}"
+                ));
+            }
             node.close().await.expect("close node");
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]
