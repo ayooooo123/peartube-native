@@ -1625,14 +1625,14 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 async fn a_damaged_list_stops_cleanup_also_after_a_restart() {
     for (what, content) in [
         ("an empty file", String::new()),
-        ("half a file", "[\"{copied}\",\"{unfinished:.30}".to_owned()),
+        ("half a file", "[\"{copied}\",\"{unfinished}".to_owned()),
         ("an object", "{}".to_owned()),
         ("a list of numbers", "[1]".to_owned()),
     ] {
         let media = Media::new().await;
         let content = content
             .replace("{copied}", &hex_encode(&media.copied))
-            .replace("{unfinished:.30}", &hex_encode(&media.unfinished)[..30]);
+            .replace("{unfinished}", &hex_encode(&media.unfinished[..15]));
         media.write(LIST, &content);
         stays_lost(&media, what).await;
         assert!(!media.dir.path().join(LIST).exists(), "{what}: no list");
@@ -2157,5 +2157,6 @@ async fn a_new_device_starts_with_a_written_empty_list() {
     .expect("create_node");
     let list = std::fs::read_to_string(storage.join(LIST));
     node.close().await.expect("close node");
-    assert_eq!(list.expect("the list exists"), "[]");
+    // The app ends the file with a line feed.
+    assert_eq!(list.expect("the list exists"), "[]\n");
 }
