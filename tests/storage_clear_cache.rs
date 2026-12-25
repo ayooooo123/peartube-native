@@ -1596,7 +1596,7 @@ async fn refuses_cleanup(media: &Media, node: &CoreNode, when: &str) {
     assert_eq!(media.left(node).await, [ALL; 5], "{when}: limit");
     let error = clean(node, Cleanup::ClearCache).await;
     assert!(
-        error.is_some_and(|text| text.contains("deleted nothing")),
+        error.is_some_and(|text| text.contains("does not free space on this device")),
         "{when}: Clear Cache is refused"
     );
     assert_eq!(media.left(node).await, [ALL; 5], "{when}: nothing goes");
@@ -1756,7 +1756,7 @@ async fn a_damaged_list_and_a_gap_in_the_log_stay_lost_and_changes_are_saved() {
     let node = media.boot(None).await;
     let error = clean(&node, Cleanup::ClearCache).await;
     assert!(
-        error.is_some_and(|text| text.contains("deleted nothing")),
+        error.is_some_and(|text| text.contains("does not free space on this device")),
         "the pass that rebuilds is refused too"
     );
     refuses_cleanup(&media, &node, "first start").await;

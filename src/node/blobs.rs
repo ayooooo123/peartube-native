@@ -176,6 +176,8 @@ pub enum BlobsError {
     },
     /// `kept-copies.json` is lost and could not be rebuilt yet.
     KeptUnknown,
+    /// `kept-copies.json` is still lost after its rebuild, so a new try does not help.
+    KeptLost,
     Closing,
     Core(CoreError),
     Store(corestore::Error),
@@ -221,6 +223,10 @@ impl std::fmt::Display for BlobsError {
             Self::KeptUnknown => write!(
                 f,
                 "PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute."
+            ),
+            Self::KeptLost => write!(
+                f,
+                "PearTube lost part of its list of saved files. To protect them, it does not free space on this device."
             ),
             Self::Closing => write!(f, "Node closing"),
             Self::Core(e) => write!(f, "{e}"),
@@ -1076,7 +1082,7 @@ where
 
     fn kept_known(&self) -> Result<(), BlobsError> {
         if self.kept_is_lost() {
-            Err(BlobsError::KeptUnknown)
+            Err(BlobsError::KeptLost)
         } else {
             Ok(())
         }
