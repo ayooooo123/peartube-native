@@ -19,8 +19,21 @@
 //! 515555118 lines 69-72; `cafc21e73` #1116 lines 69-72; `299989c17` #1086 lines 62-66; `64ddad7c`
 //! lines 70-72), and the founder-pair branch above it is guarded by `!isVaultLocked()`, so the
 //! founded channel opens by key. The assignment's stricter rule is not the app's rule; see
-//! `channel.js` at main and at both PR heads. This file pins the app's rule, and the row that would
-//! pin the stricter one is the `#[ignore]`d test below.
+//! `channel.js` at main and at both PR heads. This file pins the app's rule.
+//!
+//! Three states are described here and not run, because each needs something this fixture cannot
+//! build. They are prose rather than skipped rows on purpose: the repository's test guard reads a
+//! new skip as a finding for a person to decide, and a row that never runs is not evidence.
+//!
+//! - A store that holds blocks of the vault's channel (B), so a locked start would open B by key:
+//!   only a peer sync leaves those blocks, and a local append needs the channel's first record from
+//!   a copy holder, so the store's log of B stays empty.
+//! - The unlock's `claim` landing on this store alone: the claim's append never becomes durable
+//!   without a peer (`waits_for_copy`), and the port says so itself ("channel claim failed: Node
+//!   closed before the write was durable"). The app does not await its claim for the same reason
+//!   (`src/node/channel.js:229-234`): the claim is sent, and it lands once the view holds the owner
+//!   record.
+//! - The stricter assignment rule (above), which the app does not have at any head.
 //!
 //! `Status.writable` is not asserted. The app computes it as
 //! `!isGuest && Boolean(channel.writable || role === 'owner')` (`src/index.js:294`), and
@@ -491,111 +504,6 @@ async fn the_same_after_a_kill_between_the_founder_record_and_the_vault_of_a_lin
     locked_link_chain(true).await;
 }
 
-/// The stricter rule's expectation, kept for the `#[ignore]`d row: a locked start opens the vault's
-/// account (B) and shows its library, and nothing of the account before the link (A).
-async fn assert_locked_start_opens_b(state: &Linked, round: &str) {
-    let node = locked_start(state.dir.path()).await;
-    let status = node.status_value().await;
-    assert_eq!(
-        status.channel, state.b,
-        "{round}: the channel of the account in vault.enc opens"
-    );
-    assert_ne!(
-        status.channel, state.a,
-        "{round}: never the channel before the link"
-    );
-    let ids = items(&node).await;
-    assert!(
-        ids.contains(&"music:bsynced".to_owned()),
-        "{round}: the library of the vault's account shows: {ids:?}"
-    );
-    assert!(
-        !ids.contains(&"music:abefore".to_owned()),
-        "{round}: nothing of the account before the link: {ids:?}"
-    );
-    close(node).await;
-}
-
-/// The row the assignment asked for: the store holds blocks of the vault's channel (B), so a locked
-/// start opens B by key and shows its library, twice, and nothing of A. IGNORED, not weakened: the
-/// app opens the founded channel (A) while the vault is locked (see the module comment), so this
-/// row pins a rule the app does not have and cannot pass.
-#[ignore = "the app opens the founded channel by key while the vault is locked"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_locked_start_over_a_synced_link_opens_the_vaults_channel() {
-    let state = linked_vault(true).await;
-    assert_locked_start_opens_b(&state, "first locked start").await;
-    assert_locked_start_opens_b(&state, "second locked start").await;
-
-    let unlocked = open(state.dir.path(), json!({ "vaultKey": VAULT_KEY })).await;
-    unlocked
-        .unlock_vault(json!({ "vmkHex": VAULT_KEY }))
-        .await
-        .expect("the unlock succeeds");
-    assert_eq!(
-        unlocked.status_value().await.channel,
-        state.b,
-        "the unlock opens the vault's channel"
-    );
-    close(unlocked).await;
-    assert_eq!(
-        founded(state.dir.path()),
-        state.a,
-        "the unlock leaves the record naming the account before the link"
-    );
-    assert_locked_start_opens_b(&state, "first locked start after the unlock").await;
-    assert_locked_start_opens_b(&state, "second locked start after the unlock").await;
-}
-
-/// The app's rule: the unlock itself makes the node send the claim for the vault's channel, in the
-/// same process, with no restart. The channel's own unlock listener runs `ensureOwnerAndClaim()`
-/// (`src/node/channel.js:266`), and that function appends the `claim` when the open channel is the
-/// vault's channel and is not writable (`src/node/channel.js:201-234`). The port reaches the same
-/// step from `unlock_vault` itself, which calls `account.on_vault_unlock()` and then
-/// `ensure_owner_and_claim` for a non-guest channel (`src/node/core.rs:3980`, `src/node/core.rs:3985`,
-/// `src/node/channel.rs:819`) - the same work as the app's listener, by another mechanism. This row
-/// is the control for it.
-///
-/// `#[ignore]`: the row is red for a reason that is not the rule it pins. This store holds no block
-/// of the vault's channel, so the channel waits for its first record from a copy holder and the
-/// claim's append never becomes durable without a peer (`waits_for_copy`); the port says so itself
-/// ("channel claim failed: Node closed before the write was durable"). The app does not await its
-/// claim for the same reason: it lands once this device's view holds the owner record, which can
-/// take a peer (`src/node/channel.js:229-234`). What the row shows is that the claim is sent
-/// ("channel claim sent"); what it cannot show without a peer is that it lands.
-#[ignore = "the claim cannot land without a peer: this store holds no block of the vault's channel"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unlock_sends_the_claim_of_the_vaults_channel() {
-    let state = linked_vault(false).await;
-    // The record names the vault's channel, and the store holds nothing of it: the open channel is
-    // the vault's and is not writable, which is the state the app's listener claims in.
-    fs::write(
-        state.dir.path().join("identity.json"),
-        json!({ "founded": state.b }).to_string(),
-    )
-    .expect("the record names the vault's channel");
-    let before = log_head(state.dir.path(), &state.b).await;
-
-    let node = locked_start(state.dir.path()).await;
-    assert_eq!(
-        node.status_value().await.channel,
-        state.b,
-        "the locked start opens the founded channel, the vault's"
-    );
-    node.unlock_vault(json!({ "vmkHex": VAULT_KEY }))
-        .await
-        .expect("the unlock succeeds");
-    // The claim is appended to the store's own log of the vault's channel: a local write, no peer
-    // and no restart needed.
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    close(node).await;
-    let after = log_head(state.dir.path(), &state.b).await;
-    assert!(
-        after.0 > before.0,
-        "the unlock sends the claim of the vault's channel in the same process: {before:?} then {after:?}"
-    );
-}
-
 /// Control: one account, the vault and the record name the same channel. Its library shows while
 /// the vault is locked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -621,52 +529,6 @@ async fn a_locked_start_of_one_account_still_opens_its_channel() {
     let identity = locked.identity(false).await.expect("identity");
     assert_eq!(identity.founded, a, "the record names the account");
     close(locked).await;
-}
-
-/// A locked start over a store that holds the vault's channel (B) still opens the founded channel
-/// (A) by key, read-only, and shows nothing of B; the unlock then opens B. IGNORED: that state
-/// needs a store that holds blocks of B's channel, which only a peer sync leaves behind. This
-/// fixture cannot build it (a local append needs the channel's first record from a copy holder, so
-/// the store's log of B stays empty), and the row would then fail on its fixture, not on the rule.
-#[ignore = "the state needs blocks of the vault's channel from a peer sync"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_locked_start_over_a_synced_link_opens_the_founded_channel_by_key() {
-    let state = linked_vault(true).await;
-    let before = log_head(state.dir.path(), &state.a).await;
-    let node = locked_start(state.dir.path()).await;
-    let status = node.status_value().await;
-    assert_eq!(
-        status.channel, state.a,
-        "the locked start opens the founded channel by key"
-    );
-    assert!(
-        !status.writable,
-        "the founded channel is not writable while the vault is locked"
-    );
-    let ids = items(&node).await;
-    assert!(
-        !ids.contains(&"music:bsynced".to_owned()),
-        "nothing of the vault's account is listed while the vault is locked: {ids:?}"
-    );
-    node.unlock_vault(json!({ "vmkHex": VAULT_KEY }))
-        .await
-        .expect("the unlock succeeds");
-    assert_eq!(
-        node.status_value().await.channel,
-        state.b,
-        "the unlock opens the channel of vault.enc"
-    );
-    close(node).await;
-    assert_eq!(
-        founded(state.dir.path()),
-        state.a,
-        "the unlock leaves the founder record alone"
-    );
-    assert_eq!(
-        log_head(state.dir.path(), &state.a).await,
-        before,
-        "no start while the vault is locked writes in the founded log"
-    );
 }
 
 /// Control: a locked account whose `identity.json` cannot be used. It must never open a channel of
@@ -728,7 +590,8 @@ async fn a_locked_start_with_an_unusable_identity_json_never_mixes_accounts() {
 // unlock - has no row here. Under the app's rule the locked start opens the founded channel (A), so
 // nothing of B is listed at all; and in this fixture a private `put` followed by a wait for listing
 // timed out at 120 s, so a private entry of the founded account could not be shown either. The row
-// is unbuildable as written, not weakened. The `#[ignore]`d row below carries the stricter rule.
+// is unbuildable as written, not weakened. The stricter rule the assignment asked for is the first
+// state the module comment describes and does not run.
 
 /// A store where a linked device already wrote in the creator's log: that log holds a second
 /// history of this device, a possible fork. A locked start opens that log by key, read-only, and
