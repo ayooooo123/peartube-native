@@ -1,8 +1,17 @@
 //! `src/node/kept-copies.js`: the list of files this device saved from other devices
 //! (`kept-copies.json`). Cache cleanup must never delete them.
 //!
-//! A missing or damaged list is lost: any cached file may then be a saved one, so the blob store
-//! deletes nothing until [`KeptCopies::settle`] has put the list together again from other evidence.
+//! While the list is lost, any cached file may be a saved one, so the blob store deletes nothing.
+//! [`KeptCopies::settle`] adds the names that other evidence gives.
+//! - No trace of a list: a first update from a version that wrote none. `settle` makes the list
+//!   complete. A list that was deleted without a trace looks the same.
+//! - Any trace (a damaged file, a file set aside, a second copy alone, or the marker
+//!   `kept-copies.lost`): nothing proves that all names were found, so the list stays lost, also
+//!   after a restart. Only the second copy then holds the names, because the file itself would
+//!   read as complete. The marker is `true` once that copy has every name that can be found, and
+//!   `false` before.
+//!
+//! The app's engine opens the same folder, so the file names and their content are the app's.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -154,51 +163,97 @@ pub(super) fn job_copies(storage: &Path) -> Vec<Key> {
     .collect()
 }
 
+const LIST: &str = "kept-copies.json";
+
 pub(super) struct KeptCopies {
     file: ListFile,
-    /// The same list, at most one write behind. While the list is lost only this file is written,
-    /// because `file` would read as complete.
+    /// The second copy. While the list is lost only this file is written.
     backup: ListFile,
+    marker: PathBuf,
     keys: Vec<Key>,
+    /// Copies given back before the rebuild ran: it must not bring them back. The app waits for
+    /// the rebuild instead, but here the call that saves a copy does not wait.
+    released: HashSet<Key>,
+    /// A trace of an earlier list was found: the list stays lost.
+    damaged: bool,
     lost: bool,
+    /// Memory has every name that can be found.
+    rebuilt: bool,
+    /// The disk has them too.
+    stored: bool,
+    /// The file was a whole list at the start. A lost list removes it.
+    main_complete: bool,
 }
 
 struct ListFile {
     path: PathBuf,
-    /// The file holds bytes that are not a list: they are copied aside before a write replaces them.
+    /// The path holds something that could not be read or moved away: it is not written over.
+    blocked: bool,
+}
+
+/// One copy of the list, as read at the start.
+struct ListCopy {
+    list: Vec<Key>,
+    complete: bool,
     damaged: bool,
 }
 
-enum Loaded {
-    List(Vec<Key>),
-    Missing,
-    /// With the keys that can still be read: a list that was cut short names the copies before the cut.
-    Damaged(Vec<Key>),
-}
-
 impl KeptCopies {
-    pub(super) fn load(storage: &Path) -> Self {
-        let mut kept = Self {
-            file: ListFile::new(storage.join("kept-copies.json")),
-            backup: ListFile::new(storage.join("kept-copies.json.bak")),
-            keys: Vec::new(),
-            lost: false,
-        };
-        let main = kept.file.load();
-        let backup = kept.backup.load();
-        if let Loaded::List(keys) = main {
-            // A list from before backups existed, or a backup write that failed.
-            if !matches!(&backup, Loaded::List(copy) if *copy == keys) {
-                kept.write_backup(&keys);
-            }
-            kept.keys = keys;
-            return kept;
+    /// `is_new`: this start created the store.
+    pub(super) fn load(storage: &Path, is_new: bool) -> Self {
+        let mut file = ListFile::new(storage.join(LIST));
+        let mut backup = ListFile::new(storage.join(format!("{LIST}.bak")));
+        let marker_path = storage.join("kept-copies.lost");
+        let had_file = file.path.exists();
+        let main = file.read();
+        let second = backup.read();
+        let no_copy = [&main, &second]
+            .iter()
+            .all(|copy| !copy.complete && !copy.damaged);
+        // In a store that this start created, a marker without any copy of a list, also none set
+        // aside, is a stray one.
+        if is_new
+            && no_copy
+            && let Err(error) = std::fs::remove_file(&marker_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            warn("saved files marker not removed", &error);
         }
-        kept.lost = true;
-        for source in [main, backup] {
-            if let Loaded::List(keys) | Loaded::Damaged(keys) = source {
-                kept.keys = union(&kept.keys, keys);
+        let marker = read_marker(&marker_path);
+        let damaged = marker.is_some() || (!main.complete && !no_copy);
+        let rebuilt = marker == Some(true) && second.complete && !had_file;
+        let mut keys = main.list;
+        if damaged {
+            let more = if rebuilt {
+                second.list
+            } else {
+                salvage(storage)
+            };
+            keys = union(&keys, more);
+        }
+        let mut kept = Self {
+            file,
+            backup,
+            marker: marker_path,
+            keys,
+            released: HashSet::new(),
+            damaged,
+            lost: damaged || !main.complete,
+            rebuilt,
+            stored: rebuilt,
+            main_complete: main.complete,
+        };
+        if kept.damaged {
+            if !kept.stored {
+                kept.try_store_lost();
             }
+        } else if kept.lost {
+            if is_new {
+                kept.settle([]);
+            }
+        } else if !second.complete {
+            // From now on a missing list leaves a trace.
+            kept.write_backup(&kept.keys.clone());
         }
         kept
     }
@@ -215,8 +270,23 @@ impl KeptCopies {
         self.lost
     }
 
+    /// True while [`Self::settle`] can still add names.
+    pub(super) fn needs_rebuild(&self) -> bool {
+        self.lost && !self.rebuilt
+    }
+
     /// Persists first, then changes memory: a failed write leaves both as they were.
+    ///
+    /// Before the rebuild of a list without a trace, only memory changes: a second copy written
+    /// then, without a list, would read as a lost list at the next start. `settle` writes the change.
     pub(super) fn set(&mut self, key: Key, on: bool) -> io::Result<()> {
+        if self.needs_rebuild() {
+            if on {
+                self.released.remove(&key);
+            } else {
+                self.released.insert(key);
+            }
+        }
         if self.contains(&key) == on {
             return Ok(());
         }
@@ -226,24 +296,66 @@ impl KeptCopies {
         } else {
             next.retain(|kept| *kept != key);
         }
-        if self.lost {
+        if self.damaged {
+            if !self.stored {
+                self.store_lost()?;
+            }
             self.backup.write(&next)?;
-        } else {
+        } else if !self.lost {
             self.write(&next)?;
         }
         self.keys = next;
         Ok(())
     }
 
-    /// `found` names every copy, so it counts at once. A full disk that refuses the file must not
-    /// keep cleanup off; the next start puts the list together again.
+    /// `found` names every copy that the other evidence shows. A list without a trace is complete
+    /// with them. A damaged list stays lost: nothing proves that these are all.
     pub(super) fn settle(&mut self, found: impl IntoIterator<Item = Key>) {
-        let next = union(&self.keys, found);
+        let released = std::mem::take(&mut self.released);
+        let found = found.into_iter().filter(|key| !released.contains(key));
+        self.keys = union(&self.keys, found);
+        self.rebuilt = true;
+        if self.damaged {
+            self.stored = false;
+            self.try_store_lost();
+            return;
+        }
         self.lost = false;
-        if let Err(error) = self.write(&next) {
+        // A full disk that refuses the file must not keep cleanup off.
+        if let Err(error) = self.write(&self.keys.clone()) {
             warn("saved files list not written", &error);
         }
-        self.keys = next;
+    }
+
+    /// Puts the names of a lost list in the second copy. A failure at any step leaves the marker
+    /// or another trace, and the next start looks for the names again.
+    fn store_lost(&mut self) -> io::Result<()> {
+        if !self.rebuilt {
+            self.mark(false)?;
+        }
+        self.backup.write(&self.keys)?;
+        if self.rebuilt {
+            self.mark(true)?;
+        }
+        if self.main_complete {
+            match std::fs::remove_file(&self.file.path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        self.stored = true;
+        Ok(())
+    }
+
+    fn try_store_lost(&mut self) {
+        if let Err(error) = self.store_lost() {
+            warn("lost list of saved files not stored", &error);
+        }
+    }
+
+    fn mark(&self, complete: bool) -> io::Result<()> {
+        let text: &[u8] = if complete { b"true\n" } else { b"false\n" };
+        write_synced(&self.marker, text)
     }
 
     fn write(&mut self, keys: &[Key]) -> io::Result<()> {
@@ -263,41 +375,68 @@ impl ListFile {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            damaged: false,
+            blocked: false,
         }
     }
 
-    fn load(&mut self) -> Loaded {
+    /// Reads this copy. A damaged file is moved to `<path>.corrupt-<unix ms>`. A missing copy is
+    /// damaged too when a file set aside earlier proves that there was one.
+    fn read(&mut self) -> ListCopy {
+        let damaged = ListCopy {
+            list: Vec::new(),
+            complete: false,
+            damaged: true,
+        };
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return ListCopy {
+                    damaged: has_set_aside_copy(&self.path),
+                    ..damaged
+                };
+            }
             Err(error) => {
                 warn("saved files list unreadable", &error);
-                self.damaged = true;
-                return Loaded::Damaged(Vec::new());
+                self.blocked = true;
+                return damaged;
             }
         };
-        if let Some(keys) = parse(&bytes) {
-            return Loaded::List(keys);
+        if let Some(list) = parse(&bytes) {
+            return ListCopy {
+                list,
+                complete: true,
+                damaged: false,
+            };
         }
         warn("saved files list damaged", &self.path.display());
-        self.damaged = true;
-        Loaded::Damaged(salvage(&bytes))
+        // Once the damaged file is moved away, a new one may take its place.
+        if let Err(error) = move_aside(&self.path, &bytes) {
+            warn("damaged list of saved files not moved away", &error);
+            self.blocked = true;
+        }
+        damaged
     }
 
     fn write(&mut self, keys: &[Key]) -> io::Result<()> {
-        if self.damaged {
-            copy_aside(&self.path)?;
-            self.damaged = false;
+        if self.blocked {
+            return Err(io::Error::other(
+                "the file could not be read, so it is not written over",
+            ));
         }
         let list: Vec<String> = keys.iter().map(|key| hex_encode(key)).collect();
-        write_private_atomic(&self.path, &serde_json::to_vec(&list)?)?;
-        #[cfg(unix)]
-        if let Some(dir) = self.path.parent() {
-            crate::external::store::sync_parent_dir(dir)?;
-        }
-        Ok(())
+        let mut text = serde_json::to_vec(&list)?;
+        text.push(b'\n');
+        write_synced(&self.path, &text)
     }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_atomic(path, bytes)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        crate::external::store::sync_parent_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn parse(bytes: &[u8]) -> Option<Vec<Key>> {
@@ -309,14 +448,78 @@ fn parse(bytes: &[u8]) -> Option<Vec<Key>> {
     Some(union(&[], keys?))
 }
 
+/// `None` without a marker. A marker that cannot be read says that names may be missing.
+fn read_marker(path: &Path) -> Option<bool> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| value == true)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            warn("saved files marker unreadable", &error);
+            Some(false)
+        }
+    }
+}
+
+/// Tells whether a damaged `path` was moved aside before: `<file>.corrupt-*`, or the app's
+/// `<file>.quarantine-stage-*` folder that stays when the move could not be finished.
+fn has_set_aside_copy(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
+    else {
+        return false;
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            warn("saved files folder unreadable", &error);
+            return true;
+        }
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .and_then(|entry| entry.strip_prefix(name))
+            .is_some_and(|rest| {
+                rest.starts_with(".corrupt-") || rest.starts_with(".quarantine-stage-")
+            })
+    })
+}
+
+/// The names in every file that is left of a list, also one set aside: a list that was cut short
+/// still names the copies before the cut.
+fn salvage(storage: &Path) -> Vec<Key> {
+    let entries = match std::fs::read_dir(storage) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warn("saved files folder unreadable", &error);
+            return Vec::new();
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(LIST) {
+            continue;
+        }
+        let mut path = entry.path();
+        if path.is_dir() {
+            path.push("data");
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => found.extend(quoted_keys(&bytes)),
+            Err(error) => warn("saved files list not searched for names", &error),
+        }
+    }
+    union(&[], found)
+}
+
 /// Every complete quoted key in `bytes`.
-fn salvage(bytes: &[u8]) -> Vec<Key> {
-    let keys = bytes.windows(66).filter_map(|quoted| {
+fn quoted_keys(bytes: &[u8]) -> impl Iterator<Item = Key> + '_ {
+    bytes.windows(66).filter_map(|quoted| {
         let text = quoted.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
         let text = std::str::from_utf8(text).ok()?;
         is_hex64(text).then(|| parse_hex32(text)).flatten()
-    });
-    union(&[], keys)
+    })
 }
 
 fn union(keys: &[Key], more: impl IntoIterator<Item = Key>) -> Vec<Key> {
@@ -326,14 +529,11 @@ fn union(keys: &[Key], more: impl IntoIterator<Item = Key>) -> Vec<Key> {
     out
 }
 
-/// Copies `path` to a free `<path>.damaged-<unix ms>`.
-fn copy_aside(path: &Path) -> io::Result<()> {
-    let mut source = match std::fs::File::open(path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut stamp = SystemTime::now()
+/// Moves the damaged `path` to a free `<path>.corrupt-<unix ms>` (then `-1`, `-2`): the copy is
+/// written from `bytes`, and after that the file is removed.
+fn move_aside(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
     let mut options = std::fs::OpenOptions::new();
@@ -343,23 +543,29 @@ fn copy_aside(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    loop {
+    for attempt in 0..=10_000 {
         let mut name = path.as_os_str().to_owned();
-        name.push(format!(".damaged-{stamp}"));
+        name.push(format!(".corrupt-{stamp}"));
+        if attempt > 0 {
+            name.push(format!("-{attempt}"));
+        }
         match options.open(&name) {
             Ok(mut copy) => {
-                let copied = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
-                if copied.is_err()
-                    && let Err(error) = std::fs::remove_file(&name)
-                {
-                    warn("partial copy of the damaged list not removed", &error);
+                // After an error a partial copy stays: it is a trace, and its names are read again.
+                copy.write_all(bytes)?;
+                copy.sync_all()?;
+                std::fs::remove_file(path)?;
+                #[cfg(unix)]
+                if let Some(dir) = path.parent() {
+                    crate::external::store::sync_parent_dir(dir)?;
                 }
-                return copied;
+                return Ok(());
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => stamp += 1,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
+    Err(io::Error::other("no free name for the damaged list"))
 }
 
 #[cfg(test)]
@@ -368,10 +574,12 @@ mod tests {
 
     const A: Key = [0xaa; 32];
     const B: Key = [0xbb; 32];
+    const BACKUP: &str = "kept-copies.json.bak";
+    const MARKER: &str = "kept-copies.lost";
 
     fn list(keys: &[Key]) -> String {
         let keys: Vec<String> = keys.iter().map(|key| hex_encode(key)).collect();
-        serde_json::to_string(&keys).expect("test step")
+        serde_json::to_string(&keys).expect("test step") + "\n"
     }
 
     fn read(dir: &Path, name: &str) -> Option<String> {
@@ -382,15 +590,15 @@ mod tests {
         std::fs::read_dir(dir)
             .expect("test step")
             .map(|entry| entry.expect("test step").path())
-            .filter(|path| path.to_string_lossy().contains(".damaged-"))
+            .filter(|path| path.to_string_lossy().contains(".corrupt-"))
             .collect()
     }
 
     #[test]
     fn a_failed_write_is_an_error_and_changes_nothing() {
         let dir = tempfile::tempdir().expect("test step");
-        std::fs::write(dir.path().join("kept-copies.json"), list(&[A])).expect("test step");
-        let mut kept = KeptCopies::load(dir.path());
+        std::fs::write(dir.path().join(LIST), list(&[A])).expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
         // The temp file cannot be made, as on a full disk.
         let blocked = dir.path().join("kept-copies.tmp");
         std::fs::create_dir(&blocked).expect("test step");
@@ -398,11 +606,11 @@ mod tests {
         assert!(!kept.contains(&B));
         assert!(kept.set(A, false).is_err());
         assert!(kept.contains(&A));
-        assert_eq!(read(dir.path(), "kept-copies.json"), Some(list(&[A])));
+        assert_eq!(read(dir.path(), LIST), Some(list(&[A])));
 
         std::fs::remove_dir(&blocked).expect("test step");
         kept.set(B, true).expect("test step");
-        for name in ["kept-copies.json", "kept-copies.json.bak"] {
+        for name in [LIST, BACKUP] {
             assert_eq!(read(dir.path(), name), Some(list(&[A, B])), "{name}");
         }
     }
@@ -410,43 +618,108 @@ mod tests {
     #[test]
     fn a_failed_backup_write_does_not_fail_the_save() {
         let dir = tempfile::tempdir().expect("test step");
-        std::fs::write(dir.path().join("kept-copies.json"), "[]").expect("test step");
-        std::fs::create_dir(dir.path().join("kept-copies.json.bak")).expect("test step");
-        let mut kept = KeptCopies::load(dir.path());
+        std::fs::write(dir.path().join(LIST), "[]").expect("test step");
+        std::fs::create_dir(dir.path().join(BACKUP)).expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        assert!(!kept.is_lost());
         kept.set(A, true).expect("test step");
-        assert_eq!(read(dir.path(), "kept-copies.json"), Some(list(&[A])));
+        assert_eq!(read(dir.path(), LIST), Some(list(&[A])));
     }
 
     #[test]
-    fn a_lost_list_writes_only_the_backup_and_sets_the_damaged_file_aside_when_it_settles() {
+    fn a_damaged_list_stays_lost_and_only_the_second_copy_is_written() {
         let dir = tempfile::tempdir().expect("test step");
         let cut = &list(&[A, B])[..80];
-        std::fs::write(dir.path().join("kept-copies.json"), cut).expect("test step");
-        let mut kept = KeptCopies::load(dir.path());
-        assert!(kept.is_lost() && kept.contains(&A) && !kept.contains(&B));
-
-        kept.set(B, true).expect("test step");
-        assert_eq!(read(dir.path(), "kept-copies.json").as_deref(), Some(cut));
-        assert_eq!(
-            read(dir.path(), "kept-copies.json.bak"),
-            Some(list(&[A, B]))
-        );
-        assert!(set_aside(dir.path()).is_empty());
-
-        kept.settle([B]);
-        assert!(!kept.is_lost());
-        assert_eq!(read(dir.path(), "kept-copies.json"), Some(list(&[A, B])));
+        std::fs::write(dir.path().join(LIST), cut).expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.is_lost() && kept.needs_rebuild());
+        assert!(kept.contains(&A) && !kept.contains(&B));
         let aside = set_aside(dir.path());
         assert_eq!(aside.len(), 1);
         assert_eq!(std::fs::read_to_string(&aside[0]).expect("test step"), cut);
+        assert_eq!(read(dir.path(), MARKER).as_deref(), Some("false\n"));
+        assert_eq!(read(dir.path(), BACKUP), Some(list(&[A])));
+
+        kept.settle([B]);
+        assert!(kept.is_lost() && !kept.needs_rebuild());
+        assert_eq!(read(dir.path(), MARKER).as_deref(), Some("true\n"));
+        assert_eq!(read(dir.path(), BACKUP), Some(list(&[A, B])));
+        kept.set(A, false).expect("test step");
+        assert_eq!(read(dir.path(), LIST), None, "the list would read as complete");
+
+        // The next start has every name, and has no rebuild to wait for.
+        let kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.is_lost() && !kept.needs_rebuild());
+        assert!(kept.contains(&B) && !kept.contains(&A));
+    }
+
+    #[test]
+    fn each_trace_of_an_earlier_list_keeps_the_list_lost() {
+        let traces: [(&str, &str); 5] = [
+            (BACKUP, "[]\n"),
+            (MARKER, "true\n"),
+            (MARKER, "fal"),
+            ("kept-copies.json.corrupt-1700000000000", ""),
+            ("kept-copies.json.quarantine-stage-7-1/data", ""),
+        ];
+        for (name, text) in traces {
+            let dir = tempfile::tempdir().expect("test step");
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("test step")).expect("test step");
+            std::fs::write(path, text).expect("test step");
+            let mut kept = KeptCopies::load(dir.path(), false);
+            kept.settle([A]);
+            assert!(kept.is_lost(), "{name}");
+            assert_eq!(read(dir.path(), LIST), None, "{name}");
+            assert!(KeptCopies::load(dir.path(), false).is_lost(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_marker_with_a_whole_list_takes_the_list_away() {
+        let dir = tempfile::tempdir().expect("test step");
+        std::fs::write(dir.path().join(LIST), list(&[A])).expect("test step");
+        std::fs::write(dir.path().join(MARKER), "false\n").expect("test step");
+        let kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.is_lost() && kept.needs_rebuild() && kept.contains(&A));
+        assert_eq!(read(dir.path(), LIST), None);
+        assert_eq!(read(dir.path(), BACKUP), Some(list(&[A])));
+    }
+
+    #[test]
+    fn no_trace_of_a_list_is_a_first_update() {
+        let dir = tempfile::tempdir().expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.is_lost() && kept.needs_rebuild());
+        // Before the rebuild no file is written: a second copy alone would be a trace.
+        kept.set(A, true).expect("test step");
+        kept.set(B, false).expect("test step");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("test step").count(), 0);
+
+        kept.settle([B]);
+        assert!(!kept.is_lost());
+        for name in [LIST, BACKUP] {
+            assert_eq!(read(dir.path(), name), Some(list(&[A])), "{name}");
+        }
+        assert_eq!(read(dir.path(), MARKER), None);
+    }
+
+    #[test]
+    fn a_new_store_starts_with_a_whole_list_and_drops_a_stray_marker() {
+        let dir = tempfile::tempdir().expect("test step");
+        std::fs::write(dir.path().join(MARKER), "true\n").expect("test step");
+        let kept = KeptCopies::load(dir.path(), true);
+        assert!(!kept.is_lost());
+        assert_eq!(read(dir.path(), LIST), Some(list(&[])));
+        assert_eq!(read(dir.path(), MARKER), None);
     }
 
     #[test]
     fn json_that_is_not_a_list_of_keys_is_lost() {
         for text in ["", "null", "{}", "[1]", "[\"ab\"]", "[null]"] {
             let dir = tempfile::tempdir().expect("test step");
-            std::fs::write(dir.path().join("kept-copies.json"), text).expect("test step");
-            assert!(KeptCopies::load(dir.path()).is_lost(), "{text:?}");
+            std::fs::write(dir.path().join(LIST), text).expect("test step");
+            assert!(KeptCopies::load(dir.path(), false).is_lost(), "{text:?}");
         }
     }
 }

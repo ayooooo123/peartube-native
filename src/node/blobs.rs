@@ -824,10 +824,7 @@ where
             });
         }
         let slot_set: HashSet<[u8; 32]> = slots.iter().map(|s| s.key).collect();
-        let mut kept = KeptCopies::load(&storage);
-        if kept.is_lost() && host.store_is_new() {
-            kept.settle([]);
-        }
+        let kept = KeptCopies::load(&storage, host.store_is_new());
         let inner = Arc::new(Inner {
             store,
             storage,
@@ -1012,7 +1009,23 @@ where
         let Some(key) = parse_hex32(hex_key) else {
             return Ok(());
         };
-        lock(&self.inner.kept).set(key, on)
+        let waits = {
+            let mut kept = lock(&self.inner.kept);
+            kept.set(key, on)?;
+            kept.needs_rebuild()
+        };
+        // The other names are not found yet. The rebuild does not bring back a copy that was given
+        // back now, and on a first update it writes this change with the list.
+        if waits && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let blobs = self.clone();
+            runtime.spawn(async move {
+                // The next cleanup tries a failed rebuild again.
+                if let Err(error) = blobs.settle_kept().await {
+                    warn("saved files list still lost after a change", &error);
+                }
+            });
+        }
+        Ok(())
     }
 
     /// While true, no cleanup may delete a block.
@@ -1020,19 +1033,20 @@ where
         lock(&self.inner.kept).is_lost()
     }
 
-    /// Rebuilds a lost list of saved copies. An error means that nothing may be deleted.
+    /// Rebuilds a lost list of saved copies. An error means that nothing may be deleted, and a
+    /// damaged list never gets past it (`kept.rs`).
     ///
     /// Only a save keeps a copy (`acquire`): it is in `jobs.json` before that, and in this device's
     /// own channel log after it. That a file is whole proves nothing: a film streamed to its end is
     /// whole too.
     async fn settle_kept(&self) -> Result<(), BlobsError> {
-        if !self.kept_is_lost() {
-            return Ok(());
+        if !self.kept_needs_rebuild() {
+            return self.kept_known();
         }
         let _one = self.inner.kept_rebuild.lock().await;
         // Another caller may have rebuilt it during the wait.
-        if !self.kept_is_lost() {
-            return Ok(());
+        if !self.kept_needs_rebuild() {
+            return self.kept_known();
         }
         let store = self.inner.store.store().clone();
         let storage = self.inner.storage.clone();
@@ -1053,7 +1067,19 @@ where
         })?;
         found.retain(|key| !self.is_owned_blob(key));
         lock(&self.inner.kept).settle(found);
-        Ok(())
+        self.kept_known()
+    }
+
+    fn kept_needs_rebuild(&self) -> bool {
+        lock(&self.inner.kept).needs_rebuild()
+    }
+
+    fn kept_known(&self) -> Result<(), BlobsError> {
+        if self.kept_is_lost() {
+            Err(BlobsError::KeptUnknown)
+        } else {
+            Ok(())
+        }
     }
 
     fn load_pins(&self) {
