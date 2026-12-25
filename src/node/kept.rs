@@ -144,6 +144,14 @@ fn read_own_log(
     Ok(())
 }
 
+/// Every copy that the other evidence names: unfinished saves and this device's own logs. Jobs
+/// come first: a save that ends in between is then in the log.
+pub(super) fn found_copies(store: &Store, storage: &Path) -> Result<Vec<Key>, String> {
+    let mut found = job_copies(storage);
+    found.extend(listed_by_this_device(store)?);
+    Ok(found)
+}
+
 /// Copies that unfinished saves in `jobs.json` took or were about to list. A damaged file names no
 /// save that can go on.
 pub(super) fn job_copies(storage: &Path) -> Vec<Key> {
@@ -171,8 +179,7 @@ pub(super) struct KeptCopies {
     backup: ListFile,
     marker: PathBuf,
     keys: Vec<Key>,
-    /// Copies given back before the rebuild ran: it must not bring them back. The app waits for
-    /// the rebuild instead, but here the call that saves a copy does not wait.
+    /// Copies given back before the rebuild ran: it must not bring them back.
     released: HashSet<Key>,
     /// A trace of an earlier list was found: the list stays lost.
     damaged: bool,
@@ -311,6 +318,10 @@ impl KeptCopies {
     /// `found` names every copy that the other evidence shows. A list without a trace is complete
     /// with them. A damaged list stays lost: nothing proves that these are all.
     pub(super) fn settle(&mut self, found: impl IntoIterator<Item = Key>) {
+        // A second rebuild must not bring back a copy that was given back after the first.
+        if !self.needs_rebuild() {
+            return;
+        }
         let released = std::mem::take(&mut self.released);
         let found = found.into_iter().filter(|key| !released.contains(key));
         self.keys = union(&self.keys, found);

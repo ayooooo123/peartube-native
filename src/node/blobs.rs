@@ -1009,23 +1009,22 @@ where
         let Some(key) = parse_hex32(hex_key) else {
             return Ok(());
         };
-        let waits = {
-            let mut kept = lock(&self.inner.kept);
-            kept.set(key, on)?;
-            kept.needs_rebuild()
-        };
-        // The other names are not found yet. The rebuild does not bring back a copy that was given
-        // back now, and on a first update it writes this change with the list.
-        if waits && let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let blobs = self.clone();
-            runtime.spawn(async move {
-                // The next cleanup tries a failed rebuild again.
-                if let Err(error) = blobs.settle_kept().await {
-                    warn("saved files list still lost after a change", &error);
-                }
-            });
+        // The rebuild comes first, as in the app: the change is then written at once, and a write
+        // that fails is the caller's error. It runs in this call, which cannot wait for another
+        // task. That happens once for a store, and a second rebuild changes nothing.
+        if self.kept_needs_rebuild() {
+            let found = kept::found_copies(self.inner.store.store(), &self.inner.storage);
+            let mut found = found.map_err(|error| {
+                warn("saved files list not rebuilt", &error);
+                std::io::Error::other(BlobsError::KeptUnknown.to_string())
+            })?;
+            if self.inner.host.closing() {
+                return Err(std::io::Error::other(BlobsError::Closing.to_string()));
+            }
+            found.retain(|key| !self.is_owned_blob(key));
+            lock(&self.inner.kept).settle(found);
         }
-        Ok(())
+        lock(&self.inner.kept).set(key, on)
     }
 
     /// While true, no cleanup may delete a block.
@@ -1050,14 +1049,9 @@ where
         }
         let store = self.inner.store.store().clone();
         let storage = self.inner.storage.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            // Jobs first: a save that ends in between is then in the log.
-            let mut found = kept::job_copies(&storage);
-            found.extend(kept::listed_by_this_device(&store)?);
-            Ok::<_, String>(found)
-        })
-        .await
-        .unwrap_or_else(|error| Err(error.to_string()));
+        let found = tokio::task::spawn_blocking(move || kept::found_copies(&store, &storage))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
         if self.inner.host.closing() {
             return Err(BlobsError::Closing);
         }
