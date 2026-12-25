@@ -1597,7 +1597,13 @@ pub(crate) fn guard_state_write(path: &Path) -> Result<(), StateReadError> {
 /// refusing when the path is quarantined or its current target is unreadable. The caller appends
 /// the trailing newline that `writeJsonState` always adds.
 pub(crate) fn write_json_state(path: &Path, bytes: &[u8]) -> Result<(), StateReadError> {
-    write_json_state_mode(path, bytes, Some(0o600))
+    write_state(path, bytes, Some(0o600), false)
+}
+
+/// `writeJsonState` with `readBack`: for a file that holds the only copy of a key, the old file
+/// stays unless the new bytes read back.
+pub(crate) fn write_json_state_read_back(path: &Path, bytes: &[u8]) -> Result<(), StateReadError> {
+    write_state(path, bytes, Some(0o600), true)
 }
 
 /// `writeJsonState` with the app's `mode` option: `None` creates the file with mode 0666 less the
@@ -1606,6 +1612,15 @@ pub(crate) fn write_json_state_mode(
     path: &Path,
     bytes: &[u8],
     mode: Option<u32>,
+) -> Result<(), StateReadError> {
+    write_state(path, bytes, mode, false)
+}
+
+fn write_state(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    read_back: bool,
 ) -> Result<(), StateReadError> {
     #[cfg(not(unix))]
     let _ = mode;
@@ -1639,6 +1654,9 @@ pub(crate) fn write_json_state_mode(
                 &tmp,
                 fs::Permissions::from_mode(mode),
             ))?;
+        }
+        if read_back && fs::read(&tmp)? != bytes {
+            return Err(std::io::Error::other("the written bytes do not read back"));
         }
         fs::rename(&tmp, path)?;
         sync_parent_dir(parent)

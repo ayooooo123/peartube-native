@@ -372,6 +372,12 @@ fn words_open(words: &str, seed_hex: &str) -> Result<bool, IdentityError> {
 /// `keepWords`: the `recovery` record that holds `words`, sealed to `vault`'s own key.
 fn seal_words(words: &str, vault: &Vault) -> Result<Value, IdentityError> {
     let sealed = seal_for_public_key(words.as_bytes(), &vault.seal_public_key_hex)?;
+    // The save that follows can erase the only other copy, so the sealed one has to open first.
+    let opened = unseal_with_keypair(&sealed, &vault.seal_public_key, &vault.seal_secret_key)
+        .map(Zeroizing::new);
+    if opened.is_none_or(|opened| opened.as_slice() != words.as_bytes()) {
+        return Err(IdentityError::new("The sealed recovery words do not open"));
+    }
     Ok(json!({ "channelKey": vault.channel_key, "sealedWords": sealed }))
 }
 
@@ -833,7 +839,7 @@ impl<C: Channel> Identity<C> {
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
         text.push('\n');
-        crate::external::store::write_json_state(&self.file, text.as_bytes())
+        crate::external::store::write_json_state_read_back(&self.file, text.as_bytes())
             .map_err(|error| IdentityError::new(error.message()))
     }
 
@@ -895,6 +901,11 @@ impl<C: Channel> Identity<C> {
             self.ensure_vault();
         }
         let slot = resolve_setup_slot(opts);
+        // vault.enc holds no words, and identity.json is not read for them once it exists: they
+        // are on disk sealed first.
+        if self.dirty {
+            self.save_identity()?;
+        }
         let payload = json!({
             "masterSeed": self.current_seed_hex,
             "accessKeys": Value::Object(self.access_keys.clone()),

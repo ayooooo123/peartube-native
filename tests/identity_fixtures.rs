@@ -325,9 +325,18 @@ fn identity_files_match_byte_for_byte() {
         }
         let file = dir.join("identity.json");
         match case["finalFile"].as_str() {
+            Some(expected) if expected.contains("\"sealedWords\": \"<sealed>\"") => {
+                let written = fs::read_to_string(&file).expect("written identity.json");
+                assert_ne!(written, expected, "case {index} {name}: a real seal");
+                assert_eq!(
+                    without_seal(&written),
+                    expected,
+                    "case {index} {name}: sealed file"
+                );
+            }
             Some(expected) => {
                 assert_eq!(
-                    without_seal(&fs::read_to_string(&file).expect("written identity.json")),
+                    fs::read_to_string(&file).expect("written identity.json"),
                     expected,
                     "case {index} {name}: file"
                 );
