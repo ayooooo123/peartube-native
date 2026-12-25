@@ -53,7 +53,8 @@ use tempfile::TempDir;
 /// The account this device founded before the link.
 const A_WORDS: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
 /// The account the link adopts: its words land in `vault.enc`, `identity.json` keeps A's record.
-const B_WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const B_WORDS: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 /// The vault key these tests enroll the vault with.
 const VAULT_KEY: &str = "abababababababababababababababababababababababababababababababab";
 /// A bootstrap address with no DHT behind it: the node runs offline.
@@ -231,7 +232,11 @@ async fn linked_vault(synced: bool) -> Linked {
 
     if synced {
         sync_the_vaults_channel(dir.path(), &b).await;
-        assert_eq!(founded(dir.path()), a, "the record still names A after the sync");
+        assert_eq!(
+            founded(dir.path()),
+            a,
+            "the record still names A after the sync"
+        );
     }
     Linked { dir, a, b }
 }
@@ -534,7 +539,10 @@ async fn assert_locked_start_opens_b(state: &Linked, round: &str) {
         status.channel, state.b,
         "{round}: the channel of the account in vault.enc opens"
     );
-    assert_ne!(status.channel, state.a, "{round}: never the channel before the link");
+    assert_ne!(
+        status.channel, state.a,
+        "{round}: never the channel before the link"
+    );
     let ids = items(&node).await;
     assert!(
         ids.contains(&"music:bsynced".to_owned()),
@@ -715,18 +723,24 @@ async fn a_locked_start_with_an_unusable_identity_json_never_mixes_accounts() {
     assert_ne!(a, other, "the two accounts differ");
 
     // A file this engine cannot read: refused whole, never mixed in.
-    fs::write(dir.path().join("identity.json"), b"{ this is not json").expect("break identity.json");
+    fs::write(dir.path().join("identity.json"), b"{ this is not json")
+        .expect("break identity.json");
     let started = tokio::time::timeout(WAIT, create_node(offline(dir.path(), json!({}))))
         .await
         .expect("a start answers in time");
     match started {
         Err(error) => assert!(
-            error.message().contains("refusing to create a new identity"),
+            error
+                .message()
+                .contains("refusing to create a new identity"),
             "a record this engine cannot read is refused whole: {error}"
         ),
         Ok(node) => {
             let status = node.status_value().await;
-            assert_ne!(status.channel, other, "a broken record never opens another account");
+            assert_ne!(
+                status.channel, other,
+                "a broken record never opens another account"
+            );
             close(node).await;
         }
     }
@@ -737,7 +751,10 @@ async fn a_locked_start_with_an_unusable_identity_json_never_mixes_accounts() {
         .await
         .expect("a start with a record that carries no account");
     let status = node.status_value().await;
-    assert_ne!(status.channel, other, "never the channel of another account");
+    assert_ne!(
+        status.channel, other,
+        "never the channel of another account"
+    );
     assert_eq!(status.channel, a, "the vault names the account");
     assert!(
         items(&node).await.contains(&"music:aonly".to_owned()),
@@ -758,7 +775,9 @@ async fn a_locked_start_with_an_unusable_identity_json_never_mixes_accounts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_where_a_linked_device_wrote_in_the_creator_log_says_it_and_writes_nothing() {
     let state = linked_vault(false).await;
-    let a_key_pair = derive_identity(A_WORDS).expect("A's words").genesis_key_pair;
+    let a_key_pair = derive_identity(A_WORDS)
+        .expect("A's words")
+        .genesis_key_pair;
     let before = log_head(state.dir.path(), &state.a).await;
     write_in_log(
         state.dir.path(),
@@ -790,5 +809,9 @@ async fn a_store_where_a_linked_device_wrote_in_the_creator_log_says_it_and_writ
             "{round}: the locked start opens the founded channel by key"
         );
     }
-    assert_eq!(founded(state.dir.path()), state.a, "the record stays on disk");
+    assert_eq!(
+        founded(state.dir.path()),
+        state.a,
+        "the record stays on disk"
+    );
 }
