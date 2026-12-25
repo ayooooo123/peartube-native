@@ -193,7 +193,7 @@ fn utf16_slice_from(text: &str, units: usize) -> &str {
     let mut seen = 0;
     for (at, c) in text.char_indices() {
         if seen >= units {
-            return &text[at..];
+            return text.get(at..).unwrap_or("");
         }
         seen += c.len_utf16();
     }
