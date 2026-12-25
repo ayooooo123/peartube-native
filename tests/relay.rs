@@ -19,6 +19,9 @@ use peartube_native::node::core::{CoreNode, create_node};
 use peartube_native::relay::Relay;
 use serde_json::{Value, json};
 
+/// The relays here are managed by their owner: the token rides on every request.
+const TOKEN: &str = "synthetic";
+
 fn get_json(addr: SocketAddr, path: &str) -> Value {
     request_json(addr, "GET", path, "")
 }
@@ -37,7 +40,7 @@ fn try_request_json(addr: SocketAddr, method: &str, path: &str, body: &str) -> (
         .unwrap();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -60,6 +63,7 @@ fn env(storage: &std::path::Path) -> HashMap<String, String> {
 fn env_on(storage: &std::path::Path, bootstrap: &str) -> HashMap<String, String> {
     [
         ("PEARTUBE_STORAGE", storage.display().to_string()),
+        ("PEARTUBE_API_TOKEN", TOKEN.into()),
         ("PEARTUBE_API_HOST", "127.0.0.1".into()),
         ("PEARTUBE_API_PORT", "0".into()),
         ("PEARTUBE_STREAM_HOST", "127.0.0.1".into()),
@@ -610,7 +614,7 @@ fn begin(addr: SocketAddr, method: &str, path: &str, body: &str) -> TcpStream {
     let mut stream = TcpStream::connect(addr).expect("api listens");
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

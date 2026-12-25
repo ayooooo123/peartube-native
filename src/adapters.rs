@@ -596,6 +596,8 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             },
         );
         let options = Options {
+            // This process's own app is what calls it there.
+            loopback_owner: true,
             blob,
             poster: Some(metahub("poster", "small")),
             backdrop: Some(metahub("background", "medium")),

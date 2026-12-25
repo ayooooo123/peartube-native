@@ -43,6 +43,7 @@ async fn disconnect(
     let dir = tempfile::tempdir().unwrap();
     let env = [
         ("PEARTUBE_STORAGE", dir.path().to_str().unwrap()),
+        ("PEARTUBE_API_TOKEN", "synthetic"),
         ("PEARTUBE_API_HOST", "127.0.0.1"),
         ("PEARTUBE_API_PORT", "0"),
         ("PEARTUBE_HTTPS_PORT", "0"),
@@ -89,7 +90,7 @@ async fn disconnect(
     };
     let mut client = TcpStream::connect(addr).await.unwrap();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     client.write_all(request.as_bytes()).await.unwrap();
@@ -146,7 +147,9 @@ async fn disconnect(
     assert!(open.is_some());
     drop(open);
     let mut client = TcpStream::connect(addr).await.unwrap();
-    let get = format!("GET /v1/identity HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let get = format!(
+        "GET /v1/identity HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer synthetic\r\nConnection: close\r\n\r\n"
+    );
     client.write_all(get.as_bytes()).await.unwrap();
     let mut response = String::new();
     tokio::time::timeout(
@@ -229,6 +232,7 @@ async fn failed_claim_after_reopen(use_seed: bool) {
             "PEARTUBE_STORAGE",
             dir.path().to_str().expect("storage path"),
         ),
+        ("PEARTUBE_API_TOKEN", "synthetic"),
         ("PEARTUBE_API_HOST", "127.0.0.1"),
         ("PEARTUBE_API_PORT", "0"),
         ("PEARTUBE_HTTPS_PORT", "0"),
@@ -265,7 +269,7 @@ async fn failed_claim_after_reopen(use_seed: bool) {
         .expect("connect timeout")
         .expect("connect");
     let request = format!(
-        "POST /v1/identity/recover HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /v1/identity/recover HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer synthetic\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     tokio::time::timeout(Duration::from_secs(5), client.write_all(request.as_bytes()))

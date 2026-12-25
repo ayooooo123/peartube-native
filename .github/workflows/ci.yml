@@ -244,6 +244,7 @@ jobs:
         with:
           context: .
           file: stack/peartube-native/relay.Dockerfile
+          build-args: PEARTUBE_COMMIT=${{ github.sha }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
           outputs: type=oci,dest=relay-${{ matrix.arch }}.tar

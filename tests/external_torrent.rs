@@ -346,6 +346,7 @@ async fn setup_stack(
     let blob = *node.blob_server();
     let api = Arc::new(Api::with_node(
         Options {
+            loopback_owner: true,
             blob: Some(BlobAddr::new(blob.ip().to_string(), blob.port())),
             acquirer: Some(Arc::new(AcquirerHttpBridge(acquirer.clone()))),
             external: Some(external.clone()),
@@ -1072,6 +1073,7 @@ async fn catalog_browse_supports_q_query_param() {
         onchange: None,
     });
     let api = Arc::new(Api::<peartube_native::backend::MissingNode>::new(Options {
+        loopback_owner: true,
         external: Some(external.clone()),
         ..Options::default()
     }));

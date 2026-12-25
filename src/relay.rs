@@ -278,6 +278,7 @@ impl Relay {
                     .get("PEARTUBE_API_TOKEN")
                     .cloned()
                     .filter(|t| !t.is_empty()),
+                build: Some(build_info(&env)),
                 fallback_status: Some(fallback_status),
                 extra_status: Some({
                     let (extra, guard) = (extra.clone(), guard.clone());
@@ -2315,12 +2316,29 @@ pub async fn run_with_shutdown_watchdog(
     .await
 }
 
+const NO_TOKEN: &str = "Without a token, everybody who can reach this port can add videos to your \
+    channel in your name. Settings, devices, pairing, vault and removing are off until you set \
+    PEARTUBE_API_TOKEN and restart, also on a relay that was updated.";
+
+/// What runs, for the start log and the token holder's status. The image sets the commit.
+fn build_info(env: &HashMap<String, String>) -> Value {
+    json!({
+        "engine": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env.get("PEARTUBE_COMMIT").filter(|c| !c.is_empty()),
+    })
+}
+
 async fn run_inner(
     env: HashMap<String, String>,
     stop: impl Future<Output = ()>,
     watchdog: Option<(Duration, Box<dyn FnOnce() + Send + 'static>)>,
 ) -> i32 {
     let api_port = port(&env, "PEARTUBE_API_PORT", API_PORT);
+    let build = build_info(&env);
+    if env.get("PEARTUBE_API_TOKEN").is_none_or(|t| t.is_empty()) {
+        log("no PEARTUBE_API_TOKEN", json!({ "note": NO_TOKEN }));
+    }
     let relay = match Relay::listen(env).await {
         Ok(relay) => relay,
         Err(error) => {
@@ -2336,6 +2354,7 @@ async fn run_inner(
     let heartbeat = match opened {
         Some(Ok(mut status)) => {
             if let Some(status) = status.as_object_mut() {
+                status.insert("build".into(), build);
                 status.insert("api".into(), json!(api_port));
             }
             log("relay ready", status);

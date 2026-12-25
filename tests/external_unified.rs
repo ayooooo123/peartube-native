@@ -678,6 +678,7 @@ async fn rust_debrid_miss_falls_back_to_embedded_torrent_prewarm_and_http_save()
     let blob = *node.blob_server();
     let api = Arc::new(Api::with_node(
         Options {
+            loopback_owner: true,
             blob: Some(BlobAddr::new(blob.ip().to_string(), blob.port())),
             acquirer: Some(Arc::new(AcquirerHttpBridge(acquirer.clone()))),
             external: Some(Arc::clone(&host)),
@@ -933,6 +934,7 @@ async fn rust_multi_file_stremio_and_torznab_distinct_ids_and_resolve_file_idx()
     .expect("config");
 
     let api = Arc::new(Api::<CoreNode>::new(Options {
+        loopback_owner: true,
         external: Some(Arc::clone(&host)),
         ..Options::default()
     }));
@@ -1230,6 +1232,7 @@ async fn rust_stremio_negative_file_idx_normalizes_to_none_and_streams() {
     .expect("config");
 
     let api = Arc::new(Api::<CoreNode>::new(Options {
+        loopback_owner: true,
         external: Some(Arc::clone(&host)),
         ..Options::default()
     }));
@@ -1398,6 +1401,7 @@ async fn invalid_btih_and_zero_hash_magnets_are_not_indexed_to_p2p() {
     .expect("config");
 
     let api = Arc::new(Api::<CoreNode>::new(Options {
+        loopback_owner: true,
         external: Some(Arc::clone(&host)),
         ..Options::default()
     }));
@@ -1883,6 +1887,7 @@ async fn prewarm_sets_prewarmed_flag_only_on_cache_hit() {
         onchange: None,
     }));
     let api = Arc::new(Api::<CoreNode>::new(Options {
+        loopback_owner: true,
         external: Some(Arc::clone(&host)),
         ..Options::default()
     }));

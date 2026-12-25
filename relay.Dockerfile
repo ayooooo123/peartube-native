@@ -25,7 +25,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 FROM gcr.io/distroless/cc-debian12
 COPY --from=build /peartube-relay /usr/local/bin/peartube-relay
 COPY --from=web /web /usr/local/bin/web
-ENV PEARTUBE_STORAGE=/data
+ARG PEARTUBE_COMMIT=
+ENV PEARTUBE_STORAGE=/data PEARTUBE_COMMIT=$PEARTUBE_COMMIT
 # glibc raises its mmap threshold to the largest block freed so far (up to 32 MiB) and its trim
 # threshold to twice that, and the relay frees a 16 MiB block within minutes of starting: each of
 # its 17 arenas could then keep 32 MiB free at its top (650 MB resident, about 200 MiB in use).

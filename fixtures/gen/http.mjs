@@ -162,7 +162,10 @@ const cast = {
 const artPoster = async imdb => (imdb === 'tt1234567' ? 'https://img.test/poster.jpg' : null)
 const artBackdrop = async () => null
 
+// The apps' own engine: without a token it keeps the owner routes on loopback. A relay's gate is
+// in `tests/owner_gate.rs`.
 const full = {
+  loopbackOwner: true,
   node,
   acquirer,
   mirror,
@@ -183,6 +186,7 @@ const library = {
   mirror: libraryMirror
 }
 const bare = {
+  loopbackOwner: true,
   node: null,
   fallbackStatus: { tracker: 'trk' },
   fallbackJobs: () => [{ jobId: 'fallback' }, { jobId: JOBS[2], state: 'queued' }],

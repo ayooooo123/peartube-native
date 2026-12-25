@@ -150,6 +150,7 @@ async fn a_write_answered_as_saved_is_there_after_a_restart() {
     let other = open(other_dir.path(), PHRASE_OTHER, &bootstrap, false).await;
     connected(&device, &other.peer_key()).await;
     let options = Options {
+        loopback_owner: true,
         api_token: Some(TOKEN.to_owned()),
         ..Options::default()
     };

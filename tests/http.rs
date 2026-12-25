@@ -1055,6 +1055,7 @@ fn backdrop() -> ArtLookup {
 
 fn identify() -> Options {
     Options {
+        loopback_owner: true,
         identify: Some(Arc::new(|url: String| {
             Box::pin(async move { Ok(json!({ "title": "Identified", "url": url })) })
         })),
@@ -1300,6 +1301,7 @@ async fn fast_source_reaches_the_client_while_the_peer_is_still_searching() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_scenario_matches_the_app() {
     let options = Options {
+        loopback_owner: true,
         fallback_status: Some(json!({ "tracker": "trk" })),
         fallback_jobs: Some(Arc::new(|| {
             json!([
@@ -1467,6 +1469,7 @@ async fn cache_clear_dispatches_the_exact_selector_and_rejects_null_and_oversize
 async fn settings_are_private_and_gated_by_token() {
     let dir = tempfile::tempdir().unwrap();
     let options = Options {
+        loopback_owner: true,
         settings: Some(Arc::new(tokio::sync::Mutex::new(
             peartube_native::settings::Settings::new(dir.path(), Default::default()),
         ))),

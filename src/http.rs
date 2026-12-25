@@ -369,6 +369,11 @@ pub trait DiscoverBridge: Send + Sync {
 pub struct Options {
     /// `PEARTUBE_API_TOKEN`: when set, writes and settings reads need `Authorization: Bearer`.
     pub api_token: Option<String>,
+    /// `state.loopbackOwner`: the caller on loopback is this process's own app, so it keeps the
+    /// `is_token_only` routes without a token. Never for a relay: see there.
+    pub loopback_owner: bool,
+    /// `state.build`: the engine, version and commit, told to the token holder in the status.
+    pub build: Option<Value>,
     /// `state.fallbackStatus`: the status answered with before a node exists.
     pub fallback_status: Option<Value>,
     /// `state.extraStatus`: fields merged over the node status (`lan`, `apiUrl`, `lanStats`).
@@ -1368,7 +1373,7 @@ impl<N: Node> Api<N> {
         let path = url.path();
         let node = self.node();
         if is_write(method) || is_owner_path(path) {
-            self.require_owner(req)?;
+            self.require_owner_for(req, is_token_only(method, path))?;
         }
         // Separate poll frames: the combined handler alone used over 1 MiB of
         // worker stack in debug builds, even for unrelated external requests.
@@ -1386,10 +1391,10 @@ impl<N: Node> Api<N> {
         let method = req.method;
         let url = req.url;
         let path = url.path();
-        let host_header = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
-        let settings_open =
-            self.token().is_some() || (is_private(req.remote) && is_local_host(host_header));
         if *method == Method::GET && path == "/v1/status" {
+            // Whether the settings open for this client, with the token when one is set.
+            let settings_open =
+                self.token().is_some() || (self.own_loopback(req.remote) && from_home(req));
             let mut status = match node {
                 Some(node) => status_object(node.status().await),
                 None => object(self.options.fallback_status.clone().unwrap_or(Value::Null)),
@@ -1404,6 +1409,12 @@ impl<N: Node> Api<N> {
                 Value::Bool(self.token().is_some()),
             );
             status.insert("settingsOpen".to_owned(), Value::Bool(settings_open));
+            if let Some(build) = &self.options.build
+                && self.token().is_some()
+                && self.is_owner(req)
+            {
+                status.insert("build".to_owned(), build.clone());
+            }
             return Ok(Some(Value::Object(status)));
         }
         if *method == Method::GET && path == "/v1/diagnostics" {
@@ -2792,16 +2803,39 @@ impl<N: Node> Api<N> {
         if self.token().is_some() {
             self.has_token(req.headers)
         } else {
-            let host = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
-            is_private(req.remote) && is_local_host(host)
+            from_home(req)
         }
     }
 
+    fn own_loopback(&self, remote: SocketAddr) -> bool {
+        self.options.loopback_owner && remote.ip().to_canonical().is_loopback()
+    }
+
     fn require_owner(&self, req: &RequestContext<'_>) -> Result<(), HttpError> {
+        self.require_owner_for(req, false)
+    }
+
+    fn require_owner_for(
+        &self,
+        req: &RequestContext<'_>,
+        needs_token: bool,
+    ) -> Result<(), HttpError> {
         if self.token().is_some() {
             if !self.has_token(req.headers) {
                 return Err(HttpError::new(401, "Unauthorized"));
             }
+        } else if via_proxy(req.headers) {
+            return Err(HttpError::new(
+                403,
+                format!(
+                    "This relay has no token, so nobody can change it through a proxy. {SET_TOKEN}"
+                ),
+            ));
+        } else if needs_token && !self.own_loopback(req.remote) {
+            return Err(HttpError::new(
+                403,
+                format!("This relay has no token, so this is off over the network. {SET_TOKEN}"),
+            ));
         } else if !is_private(req.remote) {
             return Err(HttpError::new(
                 403,
@@ -3685,6 +3719,52 @@ fn is_owner_path(path: &str) -> bool {
         || path.starts_with("/v1/meta/sources/")
 }
 
+const SET_TOKEN: &str = "Set PEARTUBE_API_TOKEN to a long random text where the relay starts \
+    (Docker: -e PEARTUBE_API_TOKEN=<text>), restart it, and sign in with that text.";
+
+/// The app's `tokenOnly`: off without a token, unless [`Options::loopback_owner`]. A proxy or a
+/// container's port forwarder can pass a stranger on as a home device, or as this machine, with
+/// nothing in the request to tell them apart. So: the identity, linked devices, account, vault,
+/// diagnostics, saved keys, and what takes something away from the channel's followers. A job's
+/// DELETE only stops a save or drops its row, so it stays.
+fn is_token_only(method: &Method, path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/settings"
+            | "/v1/restart"
+            | "/v1/diagnostics"
+            | "/v1/external/config"
+            | "/v1/external/test"
+            | "/v1/entries/remove"
+            | "/v1/channel/publish"
+            | "/v1/cache/clear"
+    ) || path.starts_with("/v1/identity")
+        || path.starts_with("/v1/vault")
+        || path.starts_with("/v1/account")
+        || path.starts_with("/v1/pair")
+        || (*method == Method::DELETE && !path.starts_with("/v1/jobs/"))
+}
+
+/// A request that carries one of these came through a proxy: its address and `Host` are the
+/// proxy's, not the client's.
+fn via_proxy(headers: &HeaderMap) -> bool {
+    [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "forwarded",
+        "via",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
+fn from_home(req: &RequestContext<'_>) -> bool {
+    let host = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    !via_proxy(req.headers) && is_private(req.remote) && is_local_host(host)
+}
+
 /// The writes that `handle` does not start once their body is read. The reasons are in
 /// `docs/port-notes-01269456c.md`, "HTTP handlers across a suspend or a dropped client".
 fn starts_itself(method: &Method, path: &str) -> bool {
@@ -4418,6 +4498,27 @@ mod discover_route_tests {
         assert!(is_owner_path("/v1/discover/feed"));
         assert!(is_owner_path("/v1/discover/browse"));
         assert!(is_owner_path("/v1/discover/thumb/0123456789abcdef0123"));
+    }
+
+    /// A phone's API listens on the network while it casts: only its own app is the owner. A relay
+    /// trusts not even loopback, where a proxy can stand.
+    #[test]
+    fn only_the_apps_own_engine_trusts_loopback() {
+        let api = |loopback_owner| {
+            Api::<crate::node::core::CoreNode>::new(Options {
+                loopback_owner,
+                ..Options::default()
+            })
+        };
+        let open =
+            |api: &Api<_>, ip: &str| api.own_loopback(SocketAddr::new(ip.parse().unwrap(), 1));
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(open(&api(true), ip), "{ip}");
+            assert!(!open(&api(false), ip), "{ip}");
+        }
+        for ip in ["192.168.1.20", "172.17.0.1", "203.0.113.9"] {
+            assert!(!open(&api(true), ip), "{ip}");
+        }
     }
 
     /// app #900: `GET /v1/diagnostics` is an owner path, so a token-guarded relay refuses it

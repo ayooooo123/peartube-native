@@ -21,6 +21,10 @@ download them into the folder `watch-dir` sweeps, and `/v1/jobs` lists those mir
 the acquirer's jobs. Where the app loads the `peartube-soulseek-bare` addon, the relay links
 the crate that addon wraps, `peartube-soulseek`.
 
+Set `PEARTUBE_API_TOKEN`. A relay without it says so in its log at start and keeps settings, linking,
+restoring, the vault, diagnostics and removals off, because a proxy or Docker can make a stranger look
+like a device at home. Saves and follows from private addresses go on, except through a proxy.
+
 ## Image
 
 `relay.Dockerfile` builds the image; the comment at its top has the build command and the folder layout
