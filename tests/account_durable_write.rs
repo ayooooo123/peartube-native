@@ -266,3 +266,77 @@ async fn a_sealed_record_stays_queued_until_its_write_is_durable() {
     device.close().await.expect("close");
     owner.close().await.expect("close");
 }
+
+/// A flush whose write fails keeps the record. The only peer serves the account but is not a writer
+/// either, so the flush starts and its write waits until the node closes. The record is still queued
+/// after the restart, and reaches the account once when the owner is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_record_whose_flush_fails_stays_queued_and_arrives_once() {
+    let udx = libudx::UdxRuntime::new().expect("udx runtime");
+    let bootstrap = testnet(&udx).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let joiner_dir = tempfile::tempdir().expect("tempdir");
+    let owner_dir = tempfile::tempdir().expect("tempdir");
+    let device = open(dir.path(), PHRASE, &bootstrap, true).await;
+    let passphrase = json!({ "passphrase": "vault-pass", "iterations": 10_000 });
+    device.setup_vault(passphrase.clone()).await.expect("vault");
+    device.lock_vault().await;
+    device
+        .seal_pending(json!({ "type": "put", "key": KEY, "value": watch(44_000) }))
+        .await
+        .expect("seal");
+    device
+        .unlock_vault(passphrase.clone())
+        .await
+        .expect("unlock");
+
+    let joiner = open(joiner_dir.path(), PHRASE, &bootstrap, true).await;
+    connected(&device, &joiner.peer_key()).await;
+    wait_until!(
+        "the account peer that starts the flush",
+        device.account_sync_status().await.authenticated_peers > 0
+    );
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        assert_eq!(
+            device.vault_status().await.pending_count,
+            1,
+            "the write still waits, so its record must stay on disk"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    device.close().await.expect("close");
+    joiner.close().await.expect("close");
+
+    // The vault holds the identity now, so the restart passes no phrase and starts locked.
+    let options = json!({
+        "storage": dir.path().display().to_string(),
+        "join": true,
+        "bootstrap": bootstrap,
+    });
+    let device = tokio::time::timeout(WAIT, create_node(options))
+        .await
+        .expect("a node opens in time")
+        .expect("node opens");
+    assert_eq!(
+        device.vault_status().await.pending_count,
+        1,
+        "the write failed, so its record is still queued after a restart"
+    );
+    device.unlock_vault(passphrase).await.expect("unlock");
+    let owner = open(owner_dir.path(), PHRASE, &bootstrap, false).await;
+    connected(&device, &owner.peer_key()).await;
+    wait_until!(
+        "the sealed record on the owner",
+        position(&owner, KEY).await == Some(44_000)
+    );
+    wait_until!(
+        "an empty queue",
+        device.vault_status().await.pending_count == 0
+    );
+    let state = owner.account_state().await.expect("owner state");
+    assert_eq!(state.watch_history.len(), 1, "{:?}", state.watch_history);
+    assert_eq!(state.raw[KEY]["rev"], 1, "the record was written once");
+    device.close().await.expect("close");
+    owner.close().await.expect("close");
+}
