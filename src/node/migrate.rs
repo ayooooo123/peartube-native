@@ -93,6 +93,68 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// `createOldStores` (`src/node/old-stores.js`): the bytes of the store folders an older version
+/// left. A walk runs at the first read and after a migration or a storage inspection, never on each
+/// status poll.
+#[derive(Default)]
+pub struct OldStores {
+    handed: Mutex<HashSet<PathBuf>>,
+    bytes: Mutex<Option<u64>>,
+}
+
+impl OldStores {
+    /// Folders the host gives to the migration: counted for as long as they stay on disk.
+    pub fn hand(&self, dirs: &[String]) {
+        let dirs = dirs.iter().filter(|dir| !dir.is_empty());
+        lock(&self.handed).extend(dirs.map(|dir| resolve(Path::new(dir))));
+    }
+
+    /// Measures again at the next read: a migration can delete a folder.
+    pub fn forget(&self) {
+        *lock(&self.bytes) = None;
+    }
+
+    pub fn measure(&self, storage: &Path) -> u64 {
+        let active = resolve(storage);
+        let mut dirs = lock(&self.handed).clone();
+        dirs.retain(|dir| is_node_store(dir));
+        dirs.extend(old_stores_beside(&active));
+        dirs.retain(|dir| !active.starts_with(dir) && !dir.starts_with(&active));
+        let bytes = dirs.iter().map(|dir| super::core::dir_bytes(dir)).sum();
+        *lock(&self.bytes) = Some(bytes);
+        bytes
+    }
+
+    pub fn bytes(&self, storage: &Path) -> u64 {
+        let known = *lock(&self.bytes);
+        known.unwrap_or_else(|| self.measure(storage))
+    }
+}
+
+/// `oldStoresBeside(storageDir)`: the start adopts one of these, and the storage totals count the
+/// ones that are left.
+fn old_stores_beside(storage_dir: &Path) -> Vec<PathBuf> {
+    let Some(root) = storage_dir.parent() else {
+        return Vec::new();
+    };
+    if storage_dir.file_name().is_none_or(|name| name != "node") {
+        return Vec::new();
+    }
+    let trackers = root.join("trackers");
+    match std::fs::read_dir(&trackers) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|dir| is_node_store(dir))
+            .collect(),
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("reading {} failed: {err}", trackers.display());
+            }
+            Vec::new()
+        }
+    }
+}
+
 fn closing(shared: &Shared) -> bool {
     shared.closing.load(Ordering::Acquire)
 }
@@ -732,11 +794,8 @@ pub fn adopt_legacy_node_store(
     if storage_dir.file_name().is_none_or(|name| name != "node") || !is_unused_dir(storage_dir) {
         return Ok(None);
     }
-    let Some(parent) = storage_dir.parent() else {
-        return Ok(None);
-    };
-    let Some(dir) = pick_legacy_store(&parent.join("trackers"), tracker, master_seed, mnemonic)
-    else {
+    let stores = old_stores_beside(storage_dir);
+    let Some(dir) = pick_legacy_store(stores, tracker, master_seed, mnemonic) else {
         return Ok(None);
     };
     crate::storage_format::assert_storage_format(&dir).map_err(|err| err.to_string())?;
@@ -828,13 +887,13 @@ fn named_account(tracker: &str, master_seed: &str, mnemonic: &str) -> Option<(St
 /// names no account, the only old folder that holds an identity. Never a folder whose saved seed
 /// the start's seed would replace.
 fn pick_legacy_store(
-    trackers: &Path,
+    stores: Vec<PathBuf>,
     tracker: &str,
     master_seed: &str,
     mnemonic: &str,
 ) -> Option<PathBuf> {
     let (channel, mut seed) = named_account(tracker, master_seed, mnemonic)?;
-    let dir = find_legacy_store(trackers, &channel);
+    let dir = find_legacy_store(stores, &channel);
     let refused = dir
         .as_deref()
         .is_some_and(|dir| !seed.is_empty() && !keeps_seed(dir, &seed));
@@ -851,20 +910,7 @@ fn pick_legacy_store(
     dir
 }
 
-fn find_legacy_store(trackers: &Path, owner: &str) -> Option<PathBuf> {
-    let entries = match std::fs::read_dir(trackers) {
-        Ok(entries) => entries,
-        Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("reading {} failed: {err}", trackers.display());
-            }
-            return None;
-        }
-    };
-    let stores: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|dir| is_node_store(dir))
-        .collect();
+fn find_legacy_store(stores: Vec<PathBuf>, owner: &str) -> Option<PathBuf> {
     let only = |mut found: Vec<PathBuf>| (found.len() == 1).then(|| found.remove(0));
     if !owner.is_empty() {
         if let Some(named) = stores

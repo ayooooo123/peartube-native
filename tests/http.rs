@@ -283,6 +283,7 @@ fn status() -> Status {
         blob_bytes: 3,
         cached_bytes: 4,
         pinned_bytes: None,
+        older_files_bytes: None,
         cache_max_bytes: 5,
         peers: 1,
         lan_peers: 0,

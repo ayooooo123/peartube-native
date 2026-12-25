@@ -593,7 +593,7 @@ async fn collect_known_system_discs(shared: &Shared) -> HashSet<[u8; 32]> {
     discs
 }
 
-fn dir_bytes(path: &Path) -> u64 {
+pub(super) fn dir_bytes(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
     };
@@ -654,6 +654,7 @@ pub struct Shared {
     pub stream_window: u64,
     /// `migrateLocalLibrary`'s `inflight` run.
     pub migrate_inflight: Mutex<Option<super::migrate::MigrateRun>>,
+    pub old_stores: super::migrate::OldStores,
     /// Join-mode flag of the Account Sync session before a candidate seed switch started.
     pub prior_account_join: AtomicBool,
     /// Monotonic token generator for candidate seed-switch transactions.
@@ -1170,6 +1171,7 @@ impl CoreNode {
             blob_bytes,
             cached_bytes,
             pinned_bytes: Some(blobs.held_total_bytes()),
+            older_files_bytes: Some(self.inner.old_stores.bytes(self.inner.storage.path())),
             cache_max_bytes: blobs.cache_max_bytes(),
             // JS `swarm.connections.size`: the swarm's own peers; LAN ones count only in lanPeers.
             peers: net
@@ -1692,6 +1694,7 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
         stream_addr,
         stream_window,
         migrate_inflight: Mutex::new(None),
+        old_stores: Default::default(),
         prior_account_join: AtomicBool::new(false),
         seed_switch_next: AtomicU64::new(1),
         active_seed_switch: Mutex::new(None),
@@ -4116,7 +4119,10 @@ impl Node for CoreNode {
     }
 
     async fn migrate_local_library(&self, opts: MigrateOptions) -> Result<MigrateResult, String> {
-        super::migrate::migrate_local_library(Arc::clone(&self.inner), opts).await
+        self.inner.old_stores.hand(&opts.legacy_dirs);
+        let res = super::migrate::migrate_local_library(Arc::clone(&self.inner), opts).await;
+        self.inner.old_stores.forget();
+        res
     }
 
     async fn grant_writer(
@@ -4346,6 +4352,7 @@ impl Node for CoreNode {
             active_catalog_blobs,
             scopes_for_discovery: Box::new(move |disc| replication.scopes_for_discovery(disc)),
             orphan_adoption: blobs.orphan_scan_stats(),
+            older_files_bytes: self.inner.old_stores.measure(self.inner.storage.path()),
         };
         super::storage_breakdown::inspect_storage_breakdown(&ctx, &opts)
     }
@@ -4356,13 +4363,16 @@ impl Node for CoreNode {
         protect_dirs: Vec<String>,
         import_follows: Option<super::migrate::FollowsImporter>,
     ) -> Result<ReclaimLegacyStorageResult, String> {
-        super::migrate::reclaim_legacy_storage(
+        self.inner.old_stores.hand(&legacy_dirs);
+        let res = super::migrate::reclaim_legacy_storage(
             Arc::clone(&self.inner),
             legacy_dirs,
             protect_dirs,
             import_follows,
         )
-        .await
+        .await;
+        self.inner.old_stores.forget();
+        res
     }
 
     async fn has_blob_blocks(&self, blobs_hex: &str, block_offset: u64, block_length: u64) -> bool {

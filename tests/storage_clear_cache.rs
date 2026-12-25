@@ -713,6 +713,37 @@ async fn pinned_downloads_survive_ceiling_and_clear_cache_until_unpinned() {
 }
 
 #[tokio::test]
+async fn an_old_store_folder_counts_in_the_storage_total() {
+    let root = tempfile::tempdir().expect("root");
+    let old = root.path().join("trackers/default/corestore/db");
+    std::fs::create_dir_all(&old).expect("mkdir old store");
+    std::fs::write(old.join("1.sst"), vec![7; 600_000]).expect("write old store");
+    let node = create_node(json!({
+        "storage": root.path().join("node"),
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("create_node");
+
+    assert_eq!(node.status().await.older_files_bytes, Some(600_000));
+    let opts = StorageBreakdownOptions::default();
+    let summary = node.storage_breakdown(opts.clone()).await["summary"].clone();
+    assert_eq!(summary["olderFilesBytes"], 600_000);
+    assert!(
+        summary["totalBytes"].as_u64()
+            >= summary["corestoreDiskBytes"].as_u64().map(|n| n + 600_000)
+    );
+
+    std::fs::remove_dir_all(root.path().join("trackers")).expect("remove old store");
+    let summary = node.storage_breakdown(opts).await["summary"].clone();
+    assert_eq!(summary["olderFilesBytes"], 0);
+    assert_eq!(node.status().await.older_files_bytes, Some(0));
+    node.close().await.expect("close node");
+}
+
+#[tokio::test]
 async fn storage_breakdown_classifies_buckets_redacts_names_and_ignores_symlinks() {
     let root = tempfile::tempdir().expect("root");
     let trackers_dir = root.path().join("trackers");

@@ -77,6 +77,9 @@ pub struct Status {
     pub cached_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_bytes: Option<u64>,
+    /// Store folders that an older version left on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_files_bytes: Option<u64>,
     pub cache_max_bytes: u64,
     pub peers: u64,
     pub lan_peers: u64,
