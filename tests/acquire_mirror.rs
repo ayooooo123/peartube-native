@@ -1654,7 +1654,15 @@ async fn acquirer_matches_the_app() {
         failed["status"] = json!("failed");
         failed["store"] = json!("video:gone");
         announcing["announce"] = json!({"type": "announce", "id": "imdb:tt6666666", "title": LINK, "size": 4, "sha256": "c".repeat(64), "blobs": "DDDD", "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4}});
-        let harness = Harness::with_jobs(AcquirePath::Acquirer, Some(json!([announcing, failed])));
+        // In the channel already: its announce stays equal to the entry.
+        let mut announced = announcing.clone();
+        announced["jobId"] = json!("eeeeeeee-0000-4000-8000-000000000006");
+        announced["status"] = json!("done");
+        announced["announcedVerified"] = json!(true);
+        let harness = Harness::with_jobs(
+            AcquirePath::Acquirer,
+            Some(json!([announcing, failed, announced])),
+        );
         harness.http.plan(
             (0..4)
                 .map(|_| reply(200, &[("content-length", "3")], &["xyz"]))
@@ -1670,6 +1678,11 @@ async fn acquirer_matches_the_app() {
         for part in ["list", "calls"] {
             assert!(!trace[part].to_string().contains("tok3nZq81"), "{part}");
         }
+        let saved = trace["saved"].as_array().expect("saved jobs");
+        let kept = saved
+            .iter()
+            .find(|job| job["jobId"] == "eeeeeeee-0000-4000-8000-000000000006");
+        assert_eq!(kept.expect("announced job")["announce"]["title"], LINK);
         traces.insert("links".into(), trace);
     }
 

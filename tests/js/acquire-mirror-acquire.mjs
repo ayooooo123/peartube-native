@@ -241,16 +241,19 @@ for (const [name, setup, body] of [
       hashState: null,
       hashBytes: 0
     }
+    const announcing = {
+      ...stored,
+      jobId: 'eeeeeeee-0000-4000-8000-000000000004',
+      id: 'imdb:tt6666666',
+      status: 'announcing',
+      store: 'video:link',
+      announce: { type: 'announce', id: 'imdb:tt6666666', title: LINK, size: 4, sha256: 'c'.repeat(64), blobs: 'DDDD', blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 4 } }
+    }
     seed([
-      {
-        ...stored,
-        jobId: 'eeeeeeee-0000-4000-8000-000000000004',
-        id: 'imdb:tt6666666',
-        status: 'announcing',
-        store: 'video:link',
-        announce: { type: 'announce', id: 'imdb:tt6666666', title: LINK, size: 4, sha256: 'c'.repeat(64), blobs: 'DDDD', blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 4 } }
-      },
-      { ...stored, jobId: 'eeeeeeee-0000-4000-8000-000000000005', id: 'imdb:tt6666667', status: 'failed', store: 'video:gone' }
+      announcing,
+      { ...stored, jobId: 'eeeeeeee-0000-4000-8000-000000000005', id: 'imdb:tt6666667', status: 'failed', store: 'video:gone' },
+      // In the channel already: its announce stays equal to the entry.
+      { ...announcing, jobId: 'eeeeeeee-0000-4000-8000-000000000006', status: 'done', announcedVerified: true }
     ])
     httpStub.plan(Array.from({ length: 4 }, () => ({ statusCode: 200, headers: { 'content-length': '3' }, body: ['xyz'] })))
   }, async (node, acquirer) => {
