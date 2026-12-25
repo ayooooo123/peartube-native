@@ -1955,6 +1955,16 @@ async fn a_list_that_cannot_be_written_does_not_stop_cleanup_or_lose_a_save() {
         assert_eq!(media.left(&node).await, EVIDENCE, "{how:?}");
         node.close().await.expect("close node");
     }
+    // The first change gives back a copy that only the rebuild finds. The next start finds it
+    // again, so the caller must know that the change is not stored.
+    let media = Media::new().await;
+    std::fs::create_dir(media.dir.path().join("kept-copies.tmp")).expect("block the temp file");
+    let node = media.boot(None).await;
+    assert!(
+        node.keep_copy(&hex_encode(&media.copied), false).is_err(),
+        "a removal that no file records is refused"
+    );
+    node.close().await.expect("close node");
 
     // 3. A folder is in the place of `kept-copies.json` itself: it cannot be read or written.
     // That is a trace of a list, so cleanup stops. The save goes to `kept-copies.json.bak`, and

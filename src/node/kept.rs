@@ -957,6 +957,33 @@ mod tests {
     }
 
     #[test]
+    fn while_the_list_is_lost_a_change_that_cannot_be_written_is_an_error() {
+        for (text, rebuilt) in [(Some("["), true), (Some("["), false), (None, false)] {
+            let what = format!("damaged: {}, rebuilt: {rebuilt}", text.is_some());
+            let dir = tempfile::tempdir().expect("test step");
+            if let Some(text) = text {
+                std::fs::write(dir.path().join(LIST), text).expect("test step");
+            }
+            let mut kept = KeptCopies::load(dir.path(), false);
+            if rebuilt {
+                kept.settle([]);
+            }
+            kept.set(A, true).expect("test step");
+            assert!(kept.is_lost(), "{what}");
+            // The temp file of the second copy cannot be made, as on a full disk.
+            let blocked = dir.path().join(BACKUP_TEMP);
+            std::fs::create_dir(&blocked).expect("test step");
+            assert!(kept.set(B, true).is_err(), "{what}: a save");
+            assert!(kept.set(A, false).is_err(), "{what}: a removal");
+            assert!(kept.contains(&A) && !kept.contains(&B), "{what}");
+
+            std::fs::remove_dir(&blocked).expect("test step");
+            let kept = KeptCopies::load(dir.path(), false);
+            assert!(kept.contains(&A) && !kept.contains(&B), "{what}: restart");
+        }
+    }
+
+    #[test]
     fn a_kill_around_a_save_before_the_first_rebuild_leaves_no_lost_list() {
         // The marker is written, and the save is not.
         let dir = tempfile::tempdir().expect("test step");
