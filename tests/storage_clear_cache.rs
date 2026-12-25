@@ -1708,8 +1708,13 @@ async fn a_save_and_a_removal_while_the_list_is_lost_survive_a_restart() {
 async fn gap_in_the_log(media: &Media) {
     let node = media.boot(None).await;
     let writer = node.status().await.writer;
-    let key: [u8; 32] = (0..32)
-        .map(|i| u8::from_str_radix(&writer[i * 2..i * 2 + 2], 16).expect("hex"))
+    let key: [u8; 32] = writer
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).expect("hex");
+            u8::from_str_radix(pair, 16).expect("hex")
+        })
         .collect::<Vec<u8>>()
         .try_into()
         .expect("a key");
