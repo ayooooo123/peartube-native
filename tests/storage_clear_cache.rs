@@ -406,6 +406,9 @@ async fn orphan_readonly_media_core_adopted_and_reclaimed_while_small_and_writab
     store.close().await;
 
     let disk_before = db_bytes(dir.path());
+    // The list of saved files is known. Without it, the writable unnamed core may be a channel
+    // log that cannot be read, and cleanup deletes nothing.
+    std::fs::write(dir.path().join(LIST), "[]").expect("write the list");
 
     let store2 = open_disk_store(dir.path());
     let host = DiskHost::new(dir.path().to_path_buf(), store2.clone(), 3_000_000);
@@ -1349,6 +1352,7 @@ async fn clear_cache_reclaims_meta_torrent_and_idle_aux_caches_without_touching_
 
 const LIST: &str = "kept-copies.json";
 const LIST_BACKUP: &str = "kept-copies.json.bak";
+const LIST_MARKER: &str = "kept-copies.lost";
 const FILE_BLOCKS: u64 = 20;
 const FILE_BLOCK: usize = 64 * 1024;
 const ALL: u64 = FILE_BLOCKS;
@@ -1582,30 +1586,274 @@ async fn a_missing_list_keeps_saved_files_and_streamed_cache_is_cleared() {
     cleanup_leaves(|_| {}, EVIDENCE).await;
 }
 
-#[tokio::test]
-async fn an_empty_list_file_keeps_saved_files() {
-    cleanup_leaves(|media| media.write(LIST, ""), EVIDENCE).await;
+// App test `kept-list-lost` (#1076): a damaged list stays lost. PearTube 0.5.0 wrote the list in
+// place, so a kill or a full disk left an empty or cut file. A store without any trace of a list is
+// a normal first update.
+
+/// Both cleanups must delete nothing.
+async fn refuses_cleanup(media: &Media, node: &CoreNode, when: &str) {
+    clean(node, Cleanup::Automatic).await;
+    assert_eq!(media.left(node).await, [ALL; 5], "{when}: limit");
+    let error = clean(node, Cleanup::ClearCache).await;
+    assert!(
+        error.is_some_and(|text| text.contains("does not free space on this device")),
+        "{when}: Clear Cache is refused"
+    );
+    assert_eq!(media.left(node).await, [ALL; 5], "{when}: nothing goes");
+}
+
+/// Starts the device twice: a restart must not make the list complete.
+async fn stays_lost(media: &Media, what: &str) {
+    for start in ["first start", "second start"] {
+        let node = media.boot(None).await;
+        refuses_cleanup(media, &node, &format!("{what}, {start}")).await;
+        node.close().await.expect("close node");
+    }
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
 }
 
 #[tokio::test]
-async fn a_truncated_list_keeps_saved_files_and_the_copies_it_still_names() {
-    cleanup_leaves(
-        |media| {
-            let text = format!("[\"{}\",\"12", hex_encode(&media.streamed));
-            media.write(LIST, &text);
-        },
-        [ALL, ALL, ALL, 0, ALL],
-    )
-    .await;
+async fn a_damaged_list_stops_cleanup_also_after_a_restart() {
+    for (what, content) in [
+        ("an empty file", String::new()),
+        ("half a file", "[\"{copied}\",\"{unfinished}".to_owned()),
+        ("an object", "{}".to_owned()),
+        ("a list of numbers", "[1]".to_owned()),
+    ] {
+        let media = Media::new().await;
+        let content = content
+            .replace("{copied}", &hex_encode(&media.copied))
+            .replace("{unfinished}", &hex_encode(&media.unfinished[..15]));
+        media.write(LIST, &content);
+        stays_lost(&media, what).await;
+        assert!(!media.dir.path().join(LIST).exists(), "{what}: no list");
+    }
 }
 
 #[tokio::test]
-async fn a_missing_list_with_a_backup_keeps_what_the_backup_names() {
-    cleanup_leaves(
-        |media| media.write(LIST_BACKUP, &list_of(&[&media.streamed])),
-        [ALL, ALL, ALL, 0, ALL],
-    )
+async fn a_second_copy_alone_stops_cleanup_also_after_a_restart() {
+    let media = Media::new().await;
+    media.write(LIST_BACKUP, &list_of(&[&media.streamed]));
+    stays_lost(&media, "a second copy alone").await;
+}
+
+#[tokio::test]
+async fn no_trace_of_a_list_frees_streamed_media_at_each_start() {
+    let media = Media::new().await;
+    for start in ["first start", "second start"] {
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, Cleanup::ClearCache).await, None, "{start}");
+        assert_eq!(media.left(&node).await, EVIDENCE, "{start}");
+        node.close().await.expect("close node");
+    }
+    let mut saved = [hex_encode(&media.copied), hex_encode(&media.unfinished)];
+    saved.sort();
+    assert_eq!(media.listed(), saved);
+}
+
+fn backup_list(media: &Media) -> Vec<String> {
+    let text = std::fs::read_to_string(media.dir.path().join(LIST_BACKUP)).expect("second copy");
+    let mut keys: Vec<String> = serde_json::from_str(&text).expect("a list of keys");
+    keys.sort();
+    keys
+}
+
+fn marker(media: &Media) -> Option<String> {
+    std::fs::read_to_string(media.dir.path().join(LIST_MARKER)).ok()
+}
+
+#[tokio::test]
+async fn a_save_and_a_removal_while_the_list_is_lost_survive_a_restart() {
+    let media = Media::new().await;
+    let cut = list_of(&[&media.copied, &media.unfinished]);
+    media.write(LIST, cut.trim_end_matches(']'));
+    let node = media.boot(None).await;
+    // The removal comes first: the damaged file and this device's log still name that copy.
+    node.keep_copy(&hex_encode(&media.copied), false)
+        .expect("give the copy back");
+    node.keep_copy(&hex_encode(&media.streamed), true)
+        .expect("save the copy");
+    until("the names of the lost list", || {
+        marker(&media).as_deref() == Some("true\n")
+    })
     .await;
+    node.close().await.expect("close node");
+
+    let mut saved = [hex_encode(&media.streamed), hex_encode(&media.unfinished)];
+    saved.sort();
+    for start in ["second start", "third start"] {
+        let node = media.boot(None).await;
+        refuses_cleanup(&media, &node, start).await;
+        node.close().await.expect("close node");
+        assert!(
+            !media.dir.path().join(LIST).exists(),
+            "{start}: the list does not read as complete"
+        );
+        assert_eq!(backup_list(&media), saved, "{start}");
+    }
+}
+
+/// Removes, from this device's own channel log, the block that names the saved copy, and loses
+/// the list. The gap is made by hand here.
+async fn gap_in_the_log(media: &Media) {
+    let node = media.boot(None).await;
+    let writer = node.status().await.writer;
+    let key: [u8; 32] = writer
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).expect("hex");
+            u8::from_str_radix(pair, 16).expect("hex")
+        })
+        .collect::<Vec<u8>>()
+        .try_into()
+        .expect("a key");
+    let log = node
+        .store()
+        .get(StoreGetOptions {
+            key: Some(key),
+            ..Default::default()
+        })
+        .await
+        .expect("own log");
+    let copied = hex_encode(&media.copied);
+    let mut gap = 0;
+    for index in 1..log.length() {
+        let options = hypercore::GetOptions {
+            wait: false,
+            ..Default::default()
+        };
+        let block = log.get(index, options).await.expect("read the log");
+        if block.is_some_and(|block| String::from_utf8_lossy(&block).contains(&copied)) {
+            gap = index;
+        }
+    }
+    assert!(
+        log.writable() && gap > 0,
+        "the log names the copy after its first block"
+    );
+    log.clear(gap, gap + 1).await.expect("clear the block");
+    assert!(!log.has(gap));
+    log.close();
+    node.close().await.expect("close node");
+    media.lose_list();
+}
+
+#[tokio::test]
+async fn a_damaged_list_and_a_gap_in_the_log_stay_lost_and_changes_are_saved() {
+    let media = Media::new().await;
+    gap_in_the_log(&media).await;
+    media.write(LIST, &format!("[\"{}\"", hex_encode(&media.unfinished)));
+    let node = media.boot(None).await;
+    let error = clean(&node, Cleanup::ClearCache).await;
+    assert!(
+        error.is_some_and(|text| text.contains("does not free space on this device")),
+        "the pass that rebuilds is refused too"
+    );
+    refuses_cleanup(&media, &node, "first start").await;
+    node.keep_copy(&hex_encode(&media.streamed), true)
+        .expect("save the copy");
+    node.keep_copy(&hex_encode(&media.unfinished), false)
+        .expect("give the copy back");
+    node.close().await.expect("close node");
+
+    let node = media.boot(None).await;
+    refuses_cleanup(&media, &node, "second start").await;
+    node.close().await.expect("close node");
+    assert_eq!(backup_list(&media), [hex_encode(&media.streamed)]);
+}
+
+#[tokio::test]
+async fn no_trace_of_a_list_and_a_gap_in_the_log_do_not_stop_cleanup() {
+    let media = Media::new().await;
+    gap_in_the_log(&media).await;
+    for start in ["first start", "second start"] {
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, Cleanup::ClearCache).await, None, "{start}");
+        assert_eq!(media.left(&node).await[0], 0, "{start}");
+        node.close().await.expect("close node");
+    }
+}
+
+#[tokio::test]
+async fn a_save_in_the_first_moments_of_a_first_update_does_not_make_a_lost_list() {
+    let media = Media::new().await;
+    let node = media.boot(None).await;
+    // No log and no job names this copy as saved.
+    node.keep_copy(&hex_encode(&media.streamed), true)
+        .expect("save the copy");
+    assert_eq!(marker(&media), None);
+    // This engine writes the save with the list, when the other names are found.
+    until("the list", || media.dir.path().join(LIST).exists()).await;
+    node.close().await.expect("close node");
+
+    let node = media.boot(None).await;
+    assert_eq!(clean(&node, Cleanup::ClearCache).await, None);
+    assert_eq!(media.left(&node).await, [ALL, ALL, ALL, 0, ALL]);
+    node.close().await.expect("close node");
+}
+
+/// Runs a script of `tests/js` with the app's modules and returns the JSON of its last line. It
+/// needs the app's installed modules beside this repository.
+fn app_script(script: &str, args: &[&std::ffi::OsStr]) -> Value {
+    let output = std::process::Command::new("node")
+        .arg(Path::new("tests/js").join(script))
+        .args(args)
+        .env(
+            "PEARTUBE_APP",
+            std::env::var("PEARTUBE_APP").unwrap_or_else(|_| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../peartube")
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+        )
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "{script} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(text.trim().lines().last().unwrap_or_default()).expect("JSON output")
+}
+
+/// The app and this engine open the same folder. The app found a damaged list and wrote the
+/// marker and the second copy: this engine must read them as a lost list.
+#[tokio::test]
+async fn a_list_that_the_app_marked_as_lost_stays_lost_here() {
+    let media = Media::new().await;
+    let streamed = hex_encode(&media.streamed);
+    let files = app_script(
+        "kept-lost.mjs",
+        &[media.dir.path().as_os_str(), streamed.as_ref()],
+    );
+    let files: Vec<&str> = files
+        .as_array()
+        .expect("file names")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        files.contains(&LIST_BACKUP) && files.contains(&LIST_MARKER) && !files.contains(&LIST),
+        "the app left a second copy and the marker: {files:?}"
+    );
+    assert_eq!(marker(&media).as_deref(), Some("true\n"));
+
+    stays_lost(&media, "the app's marker").await;
+    assert_eq!(marker(&media).as_deref(), Some("true\n"));
+    assert_eq!(backup_list(&media), [streamed]);
+    assert!(!media.dir.path().join(LIST).exists());
 }
 
 #[tokio::test]
@@ -1666,16 +1914,87 @@ async fn saved_files_are_known_after_an_account_move_was_cut_off() {
     }
 }
 
+/// Three ways in which the list cannot be written, and what happens to a save made then.
 #[tokio::test]
 async fn a_list_that_cannot_be_written_does_not_stop_cleanup_or_lose_a_save() {
+    // 1. A whole list. `kept-copies.json` cannot be written: a folder is in the place of its temp
+    // file `kept-copies.tmp`. The save is refused, so the caller knows that it is not saved.
+    // Cleanup goes on with the list as it is, also after a restart.
     for how in BOTH {
         let media = Media::new().await;
-        std::fs::create_dir(media.dir.path().join(LIST)).expect("a folder in place of the list");
+        media.write(LIST, &list_of(&[&media.copied]));
+        std::fs::create_dir(media.dir.path().join("kept-copies.tmp")).expect("block the temp file");
+        for start in ["first start", "second start"] {
+            let node = media.boot(None).await;
+            assert!(
+                node.keep_copy(&hex_encode(&media.streamed), true).is_err(),
+                "{how:?}, {start}: the save is refused"
+            );
+            assert_eq!(clean(&node, how).await, None, "{how:?}, {start}");
+            assert_eq!(
+                media.left(&node).await,
+                [0, ALL, 0, 0, ALL],
+                "{how:?}, {start}: the copy on the list stays"
+            );
+            node.close().await.expect("close node");
+            assert_eq!(media.listed(), [hex_encode(&media.copied)], "{start}");
+        }
+    }
+
+    // 2. No list, a first update. `kept-copies.json` cannot be written in the same way. The save
+    // is refused: nothing on disk would name it. Cleanup is not stopped.
+    for how in BOTH {
+        let media = Media::new().await;
+        std::fs::create_dir(media.dir.path().join("kept-copies.tmp")).expect("block the temp file");
         let node = media.boot(None).await;
+        assert!(
+            node.keep_copy(&hex_encode(&media.streamed), true).is_err(),
+            "{how:?}: a save that no file names is refused"
+        );
         assert_eq!(clean(&node, how).await, None, "{how:?}");
         assert_eq!(media.left(&node).await, EVIDENCE, "{how:?}");
         node.close().await.expect("close node");
     }
+    // The first change gives back a copy that only the rebuild finds. The next start finds it
+    // again, so the caller must know that the change is not stored.
+    let media = Media::new().await;
+    std::fs::create_dir(media.dir.path().join("kept-copies.tmp")).expect("block the temp file");
+    let node = media.boot(None).await;
+    assert!(
+        node.keep_copy(&hex_encode(&media.copied), false).is_err(),
+        "a removal that no file records is refused"
+    );
+    node.close().await.expect("close node");
+
+    // 3. A folder is in the place of `kept-copies.json` itself: it cannot be read or written.
+    // That is a trace of a list, so cleanup stops. The save goes to `kept-copies.json.bak`, and
+    // it is there after a restart.
+    let media = Media::new().await;
+    std::fs::create_dir(media.dir.path().join(LIST)).expect("a folder in place of the list");
+    let node = media.boot(None).await;
+    node.keep_copy(&hex_encode(&media.streamed), true)
+        .expect("save the copy");
+    until("the names of the lost list", || {
+        marker(&media).as_deref() == Some("true\n")
+    })
+    .await;
+    node.close().await.expect("close node");
+    for start in ["second start", "third start"] {
+        let node = media.boot(None).await;
+        assert!(
+            backup_list(&media).contains(&hex_encode(&media.streamed)),
+            "{start}: the second copy names the save"
+        );
+        refuses_cleanup(&media, &node, start).await;
+        node.close().await.expect("close node");
+    }
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_read_stops_cleanup_also_after_a_restart() {
+    let media = Media::new().await;
+    std::fs::create_dir(media.dir.path().join(LIST)).expect("a folder in place of the list");
+    stays_lost(&media, "a folder in place of the list").await;
 }
 
 #[tokio::test]
@@ -1703,7 +2022,268 @@ async fn an_own_log_that_cannot_be_read_stops_every_cleanup() {
         "Clear Cache says that it deleted nothing"
     );
     assert_eq!(media.left(&node).await, [ALL; 5]);
+
+    // A save is still accepted, as in the app, and the second copy names it after a restart.
+    node.keep_copy(&hex_encode(&media.streamed), true)
+        .expect("save the copy");
     node.close().await.expect("close node");
+    let node = media.boot(None).await;
+    assert!(
+        backup_list(&media).contains(&hex_encode(&media.streamed)),
+        "the second copy names the save"
+    );
+    // The log may be readable on the next try, so the message still says to try again.
+    let error = clean(&node, Cleanup::ClearCache).await;
+    assert!(
+        error.is_some_and(|text| text.contains("Try again in a minute")),
+        "after the save: Clear Cache is refused"
+    );
+    assert_eq!(media.left(&node).await, [ALL; 5], "after the save");
+    node.close().await.expect("close node");
+}
+
+/// This device's own log cannot be read for a moment, and a save comes in that moment. Cleanup
+/// works again as soon as the log can be read.
+#[tokio::test]
+async fn one_failed_read_of_the_log_does_not_keep_cleanup_off_after_a_save() {
+    for restart in [false, true] {
+        let media = Media::new().await;
+        let node = media.boot(None).await;
+        let log = node
+            .store()
+            .get(StoreGetOptions::name("damaged-log"))
+            .await
+            .expect("log core");
+        log.append(&[vec![200u8]]).await.expect("append garbage");
+        log.set_user_data("referrer", Some(&ANOTHER_CHANNEL))
+            .await
+            .expect("name the channel");
+        log.close();
+        node.close().await.expect("close node");
+        media.lose_list();
+
+        let mut node = media.boot(None).await;
+        node.keep_copy(&hex_encode(&media.streamed), true)
+            .expect("save the copy");
+        if restart {
+            node.close().await.expect("close node");
+            node = media.boot(None).await;
+        }
+        let error = clean(&node, Cleanup::ClearCache).await;
+        assert!(
+            error.is_some_and(|text| text.contains("Try again in a minute")),
+            "restart {restart}: refused while the log is unread"
+        );
+        assert_eq!(media.left(&node).await, [ALL; 5], "restart {restart}");
+
+        // Without the name of a channel it is no log of this device.
+        let log = node
+            .store()
+            .get(StoreGetOptions::name("damaged-log"))
+            .await
+            .expect("log core");
+        log.set_user_data("referrer", None)
+            .await
+            .expect("take the name away");
+        log.close();
+        let error = clean(&node, Cleanup::ClearCache).await;
+        assert_eq!(error, None, "restart {restart}: the log can be read");
+        assert_eq!(
+            media.left(&node).await,
+            [ALL, ALL, ALL, 0, ALL],
+            "restart {restart}: the save stays and streamed media goes"
+        );
+        assert_eq!(marker(&media), None);
+        node.close().await.expect("close node");
+    }
+}
+
+/// A first update without a list, in its first moments: the save is on disk when the call
+/// returns, and the file stays after a restart.
+#[tokio::test]
+async fn a_save_in_the_first_moments_of_a_first_update_is_named_at_once() {
+    for how in BOTH {
+        let media = Media::new().await;
+        let node = media.boot(None).await;
+        node.keep_copy(&hex_encode(&media.streamed), true)
+            .expect("save the copy");
+        let list = std::fs::read_to_string(media.dir.path().join(LIST)).unwrap_or_default();
+        assert!(
+            list.contains(&hex_encode(&media.streamed)),
+            "{how:?}: the list names the save when the call returns: {list:?}"
+        );
+        node.close().await.expect("close node");
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(
+            media.left(&node).await,
+            [ALL, ALL, ALL, 0, ALL],
+            "{how:?}: the save stays after a restart"
+        );
+        node.close().await.expect("close node");
+    }
+}
+
+// App test `former-channel-log` (#1076): the channel log of PearTube 0.4.42 does not name its
+// channel, and an update does not add the name.
+
+/// A core of this device that has no name of a channel.
+#[derive(Clone, Copy, Debug)]
+enum Former {
+    /// The core "local" of the namespace "tracker": the log of PearTube 0.4.42.
+    Local,
+    /// The same core, with the mark that Autobee puts on a log it made without a key.
+    LocalMarked,
+    /// A core made from a key pair: the store has no name for it.
+    Keyed,
+}
+
+/// One block of a channel log, as Autobee writes it.
+fn log_block(value: &Value) -> Vec<u8> {
+    let options = autobee::encoding::ValueOptions::default();
+    autobee::encoding::encode_value(value.to_string().into_bytes().into(), &options).to_vec()
+}
+
+/// Writes the blocks to such a core while the device runs, stops the device and loses the list.
+/// `blocks` gets the key of the core.
+async fn write_former_core(media: &Media, how: Former, blocks: impl FnOnce(&str) -> Vec<Vec<u8>>) {
+    let node = media.boot(None).await;
+    let tracker = node.store().namespace("tracker");
+    let options = match how {
+        Former::Local | Former::LocalMarked => StoreGetOptions::name("local"),
+        Former::Keyed => StoreGetOptions {
+            key_pair: Some(tracker.create_key_pair("no-name")),
+            ..Default::default()
+        },
+    };
+    let core = tracker.get(options).await.expect("former core");
+    let writer = hex_encode(core.key());
+    core.append(&blocks(&writer)).await.expect("append blocks");
+    if matches!(how, Former::LocalMarked) {
+        let key = *core.key();
+        core.set_user_data("autobee/local", Some(&key))
+            .await
+            .expect("mark the log");
+    }
+    core.close();
+    node.close().await.expect("close node");
+    media.lose_list();
+}
+
+/// The former channel listed the file that is otherwise only streamed cache.
+fn former_entries(media: &Media) -> Vec<Value> {
+    vec![
+        json!({ "type": "init" }),
+        entry("imdb:tt0000009", &media.streamed),
+    ]
+}
+
+async fn stops_both_cleanups(media: &Media, what: &str) {
+    let node = media.boot(None).await;
+    clean(&node, Cleanup::Automatic).await;
+    let error = clean(&node, Cleanup::ClearCache).await;
+    assert!(
+        error.is_some_and(|text| text.contains("deleted nothing")),
+        "{what}: Clear Cache says that it deleted nothing"
+    );
+    assert_eq!(media.left(&node).await, [ALL; 5], "{what}");
+    node.close().await.expect("close node");
+}
+
+/// The rebuild tells a log from media by the name that the store has for each core. A device
+/// that moves from the app's engine has the names that the app wrote. This test needs the app's
+/// installed modules beside this repository.
+#[tokio::test]
+async fn the_store_reads_the_core_names_that_the_app_wrote() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let made = app_script("alias-store.mjs", &[dir.path().as_os_str()]);
+    let store = Corestore::open(dir.path()).expect("open the app's store");
+    let names: Vec<(String, String)> = store
+        .storage()
+        .aliases()
+        .expect("read the names")
+        .into_iter()
+        .map(|(alias, discovery_key)| (alias.name, hex_encode(&discovery_key)))
+        .collect();
+    store.close().await;
+    for (name, label) in [("local", "local"), ("video:sample", "media")] {
+        let key = made[label].as_str().expect("a key").to_owned();
+        assert!(
+            names.contains(&(name.to_owned(), key)),
+            "the store names the core {name}: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_former_log_without_a_channel_name_gives_the_list_back() {
+    for how in BOTH {
+        let media = Media::new().await;
+        let entries = former_entries(&media);
+        write_former_core(&media, Former::Local, |_| {
+            entries.iter().map(log_block).collect()
+        })
+        .await;
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(
+            media.left(&node).await,
+            [ALL, ALL, ALL, 0, ALL],
+            "{how:?} keeps the file of the former channel and this device's own media"
+        );
+        node.close().await.expect("close node");
+        assert!(
+            media.listed().contains(&hex_encode(&media.streamed)),
+            "{how:?} leaves a list that names the file of the former channel"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_the_former_channel_removed_is_not_kept() {
+    for how in BOTH {
+        let media = Media::new().await;
+        let mut entries = former_entries(&media);
+        write_former_core(&media, Former::Local, |writer| {
+            let key = format!("imdb:tt0000009/{writer}/{}:0", hex_encode(&media.streamed));
+            entries.push(json!({ "type": "remove", "key": key }));
+            entries.iter().map(log_block).collect()
+        })
+        .await;
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(media.left(&node).await, EVIDENCE, "{how:?}");
+        node.close().await.expect("close node");
+    }
+}
+
+#[tokio::test]
+async fn a_former_log_that_cannot_be_read_stops_both_cleanups() {
+    let media = Media::new().await;
+    write_former_core(&media, Former::Local, |_| vec![vec![200u8; 200]; 2]).await;
+    stops_both_cleanups(&media, "a log that cannot be read").await;
+}
+
+#[tokio::test]
+async fn a_former_log_with_entries_of_an_unknown_kind_stops_both_cleanups() {
+    for how in [Former::Local, Former::LocalMarked] {
+        let media = Media::new().await;
+        write_former_core(&media, how, |_| {
+            [json!("unknown"), json!("kind")]
+                .iter()
+                .map(log_block)
+                .collect()
+        })
+        .await;
+        stops_both_cleanups(&media, &format!("{how:?}")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_core_of_this_device_without_any_name_stops_both_cleanups() {
+    let media = Media::new().await;
+    write_former_core(&media, Former::Keyed, |_| vec![vec![200u8; 200]; 2]).await;
+    stops_both_cleanups(&media, "a core without any name").await;
 }
 
 #[tokio::test]
@@ -1756,5 +2336,6 @@ async fn a_new_device_starts_with_a_written_empty_list() {
     .expect("create_node");
     let list = std::fs::read_to_string(storage.join(LIST));
     node.close().await.expect("close node");
-    assert_eq!(list.expect("the list exists"), "[]");
+    // The app ends the file with a line feed.
+    assert_eq!(list.expect("the list exists"), "[]\n");
 }

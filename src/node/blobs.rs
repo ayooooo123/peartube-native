@@ -176,6 +176,8 @@ pub enum BlobsError {
     },
     /// `kept-copies.json` is lost and could not be rebuilt yet.
     KeptUnknown,
+    /// `kept-copies.json` is still lost after its rebuild, so a new try does not help.
+    KeptLost,
     Closing,
     Core(CoreError),
     Store(corestore::Error),
@@ -221,6 +223,10 @@ impl std::fmt::Display for BlobsError {
             Self::KeptUnknown => write!(
                 f,
                 "PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute."
+            ),
+            Self::KeptLost => write!(
+                f,
+                "PearTube lost part of its list of saved files. To protect them, it does not free space on this device."
             ),
             Self::Closing => write!(f, "Node closing"),
             Self::Core(e) => write!(f, "{e}"),
@@ -824,10 +830,7 @@ where
             });
         }
         let slot_set: HashSet<[u8; 32]> = slots.iter().map(|s| s.key).collect();
-        let mut kept = KeptCopies::load(&storage);
-        if kept.is_lost() && host.store_is_new() {
-            kept.settle([]);
-        }
+        let kept = KeptCopies::load(&storage, host.store_is_new());
         let inner = Arc::new(Inner {
             store,
             storage,
@@ -1012,6 +1015,27 @@ where
         let Some(key) = parse_hex32(hex_key) else {
             return Ok(());
         };
+        // The rebuild comes first, as in the app: the change is then written at once, and a write
+        // that fails is the caller's error. It runs in this call, which cannot wait for another
+        // task. That happens once for a store, and a second rebuild changes nothing.
+        if self.kept_needs_rebuild() {
+            let found = kept::found_copies(self.inner.store.store(), &self.inner.storage);
+            if self.inner.host.closing() {
+                return Err(std::io::Error::other(BlobsError::Closing.to_string()));
+            }
+            match found {
+                Ok(mut found) => {
+                    found.retain(|key| !self.is_owned_blob(key));
+                    // One lock for both steps: no cleanup sees the list without this change.
+                    let mut kept = lock(&self.inner.kept);
+                    kept.settle(found);
+                    return kept.set(key, on);
+                }
+                // As in the app, the change is still saved: the list stays lost, and its second
+                // copy names the change.
+                Err(error) => warn("saved files list not rebuilt", &error),
+            }
+        }
         lock(&self.inner.kept).set(key, on)
     }
 
@@ -1020,30 +1044,26 @@ where
         lock(&self.inner.kept).is_lost()
     }
 
-    /// Rebuilds a lost list of saved copies. An error means that nothing may be deleted.
+    /// Rebuilds a lost list of saved copies. An error means that nothing may be deleted, and a
+    /// damaged list never gets past it (`kept.rs`).
     ///
     /// Only a save keeps a copy (`acquire`): it is in `jobs.json` before that, and in this device's
     /// own channel log after it. That a file is whole proves nothing: a film streamed to its end is
     /// whole too.
     async fn settle_kept(&self) -> Result<(), BlobsError> {
-        if !self.kept_is_lost() {
-            return Ok(());
+        if !self.kept_needs_rebuild() {
+            return self.kept_known();
         }
         let _one = self.inner.kept_rebuild.lock().await;
         // Another caller may have rebuilt it during the wait.
-        if !self.kept_is_lost() {
-            return Ok(());
+        if !self.kept_needs_rebuild() {
+            return self.kept_known();
         }
         let store = self.inner.store.store().clone();
         let storage = self.inner.storage.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            // Jobs first: a save that ends in between is then in the log.
-            let mut found = kept::job_copies(&storage);
-            found.extend(kept::listed_by_this_device(&store)?);
-            Ok::<_, String>(found)
-        })
-        .await
-        .unwrap_or_else(|error| Err(error.to_string()));
+        let found = tokio::task::spawn_blocking(move || kept::found_copies(&store, &storage))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
         if self.inner.host.closing() {
             return Err(BlobsError::Closing);
         }
@@ -1053,7 +1073,19 @@ where
         })?;
         found.retain(|key| !self.is_owned_blob(key));
         lock(&self.inner.kept).settle(found);
-        Ok(())
+        self.kept_known()
+    }
+
+    fn kept_needs_rebuild(&self) -> bool {
+        lock(&self.inner.kept).needs_rebuild()
+    }
+
+    fn kept_known(&self) -> Result<(), BlobsError> {
+        if self.kept_is_lost() {
+            Err(BlobsError::KeptLost)
+        } else {
+            Ok(())
+        }
     }
 
     fn load_pins(&self) {
