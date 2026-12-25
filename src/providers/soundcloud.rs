@@ -28,6 +28,7 @@ use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_e
 use super::youtube::{Backend, Fetch, Picture, ProgressFn, YoutubeError};
 use crate::acquire::RandomSource;
 use crate::app_settings::{js_string_or_empty, js_truthy};
+use crate::diagnostics::job_error;
 use crate::identify::{Controller, js_num};
 use crate::protocol::{
     MAX_TITLE, encode_uri_component, is_media_file, js_trim, js_trim_end, truncate_utf16,
@@ -940,7 +941,7 @@ impl Provider {
                             status: None,
                         });
                     }
-                    let reason = truncate_utf16(&message, 200);
+                    let reason = truncate_utf16(&job_error(&message), 200);
                     job.record().skipped.push(json!({
                         "track": track.track,
                         "title": track.title,

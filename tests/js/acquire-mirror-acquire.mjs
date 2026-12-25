@@ -55,7 +55,8 @@ const modulePath = writePatched(
     "'node:fs'": stub('acquire-mirror-stubs.mjs'),
     "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
     "'b4a'": stub('acquire-mirror-b4a.mjs'),
-    "'./protocol.js'": appUrl('src/protocol.js'),
+    "'./save-title.js'": appUrl('src/save-title.js'),
+    "'./diagnostics.js'": appUrl('src/diagnostics.js'),
     "'./ssrf.js'": stub('acquire-mirror-plants.mjs'),
     "'./identify.js'": stub('acquire-mirror-identify.mjs'),
     "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
@@ -70,6 +71,7 @@ const modulePath = writePatched(
 const { createAcquirer } = await import(`file://${modulePath}?v=${Date.now()}`)
 
 const NOW = 1_700_000_000_000
+const LINK = 'https://user:tok3nZq81@cdn.example.com/dl/tok3nZq81/movie.mp4?sig=tok3nZq81'
 Date.now = () => NOW
 
 const hex = bytes => Buffer.from(bytes).toString('hex')
@@ -223,6 +225,42 @@ for (const [name, setup, body] of [
     globalThis.__pages.push({ size: 7, body: 'page-7', progress: [{ bytes: 3, total: 7 }] })
   }, (node, acquirer) => {
     acquirer.add({ id: 'imdb:tt2222222', title: 'Page', source: { url: 'http://page.test/watch/2', page: true } })
+  }],
+  // A link can hold a token, so it is in no title and in no error, of a new save or of a stored job.
+  ['links', () => {
+    const stored = {
+      title: LINK,
+      plugin: 'http-acquire',
+      channel: false,
+      private: false,
+      created: NOW,
+      source: null,
+      total: 4,
+      bytes: 4,
+      error: `The link ${LINK} answered 403`,
+      hashState: null,
+      hashBytes: 0
+    }
+    const announcing = {
+      ...stored,
+      jobId: 'eeeeeeee-0000-4000-8000-000000000004',
+      id: 'imdb:tt6666666',
+      status: 'announcing',
+      store: 'video:link',
+      announce: { type: 'announce', id: 'imdb:tt6666666', title: LINK, size: 4, sha256: 'c'.repeat(64), blobs: 'DDDD', blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 4 } }
+    }
+    seed([
+      announcing,
+      { ...stored, jobId: 'eeeeeeee-0000-4000-8000-000000000005', id: 'imdb:tt6666667', status: 'failed', store: 'video:gone' },
+      // In the channel already: its announce stays equal to the entry.
+      { ...announcing, jobId: 'eeeeeeee-0000-4000-8000-000000000006', status: 'done', announcedVerified: true }
+    ])
+    httpStub.plan(Array.from({ length: 4 }, () => ({ statusCode: 200, headers: { 'content-length': '3' }, body: ['xyz'] })))
+  }, async (node, acquirer) => {
+    for (const [i, title] of [LINK, `Trip ${LINK} 2020`, '', LINK.slice(8)].entries()) {
+      await settle(acquirer)
+      acquirer.add({ id: `imdb:tt888888${i}`, title, source: { url: LINK } })
+    }
   }],
   ['cancel', () => {
     seed([{

@@ -46,6 +46,7 @@ use crate::node::meta_helpers::{
 };
 use crate::node::network::HomeRelayEndpoint;
 use crate::protocol::{hex_encode, is_id, js_trim};
+use crate::save_title::{save_title, without_links};
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
 
@@ -2171,11 +2172,8 @@ impl ExternalHost {
     ) -> Result<SaveResponse, ExternalError> {
         let cfg = self.store.get();
         let mut parsed = parse_canonical_id(&req);
-        let mut fallback_title = req
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let req_title = req.get("title").and_then(Value::as_str).unwrap_or("");
+        let is_private = req.get("private").and_then(Value::as_bool).unwrap_or(false);
         let mut fallback_year = opt_year(req.get("year"));
 
         let req_token = ["token", "streamToken"].into_iter().find_map(|key| {
@@ -2203,15 +2201,10 @@ impl ExternalHost {
             if let Some(page_url) = page_url.filter(|url| {
                 !url.is_empty() && req.get("target").and_then(Value::as_str) == Some("relay")
             }) {
-                let title = if fallback_title.is_empty() {
-                    page_url
-                } else {
-                    &fallback_title
-                };
                 let mut body = json!({
-                    "title": title,
+                    "title": save_title(req_title, page_url, is_private, now_ms()),
                     "source": { "url": page_url, "page": true, "audio": false },
-                    "private": req.get("private").and_then(Value::as_bool).unwrap_or(false),
+                    "private": is_private,
                 });
                 if let Some(id) = req.get("id").and_then(Value::as_str).filter(|id| is_id(id)) {
                     body["id"] = json!(id);
@@ -2234,12 +2227,14 @@ impl ExternalHost {
                 episode: active.meta.episode,
             };
         }
-        if fallback_title.is_empty() {
-            fallback_title = if active.meta.title.is_empty() {
-                active.resolved.filename().to_owned()
-            } else {
-                active.meta.title.clone()
-            };
+        let link = active.resolved.link();
+        let mut name = without_links(req_title, link);
+        // Everybody can read the title of a private save: a name that the person did not see never becomes one.
+        if name.is_empty() && !is_private {
+            name = without_links(&active.meta.title, link);
+            if name.is_empty() {
+                name = without_links(active.resolved.filename(), link);
+            }
         }
         if fallback_year.is_none() {
             fallback_year = active.meta.year;
@@ -2276,7 +2271,7 @@ impl ExternalHost {
         let media_id = if !parsed.id.is_empty() {
             parsed.id.clone()
         } else {
-            let digest = Sha256::digest(format!("{fallback_title}:{}", now_ms()).as_bytes());
+            let digest = Sha256::digest(format!("{name}:{}", now_ms()).as_bytes());
             let hex = hex_encode(&digest);
             format!("clip:{}", hex.get(..16).unwrap_or(&hex))
         };
@@ -2285,8 +2280,11 @@ impl ExternalHost {
             cache.remove(&media_id);
             cache.remove(&format!("ext:{media_id}"));
         }
-        let title = format_acquire_title(&fallback_title, fallback_year, &parsed);
-        let is_private = req.get("private").and_then(Value::as_bool).unwrap_or(false);
+        let title = if !name.is_empty() || (!parsed.imdb_id.is_empty() && !is_private) {
+            format_acquire_title(&name, fallback_year, &parsed)
+        } else {
+            save_title(req_title, link, is_private, now_ms())
+        };
 
         if target == "relay" {
             let body = json!({
@@ -3110,7 +3108,8 @@ mod tests {
         .expect("local save");
         assert_eq!(local_res.target, "local");
         assert_eq!(local_res.id, "imdb:tt0133093");
-        assert_eq!(local_res.title, "The Matrix 1999");
+        // Nobody gave a title, and the title of a private save is public.
+        assert_eq!(local_res.title, "Private video");
         assert_eq!(lock(&acquirer.calls).len(), 1);
         assert_eq!(
             lock(&acquirer.calls)[0]["source"]["url"],
@@ -3263,6 +3262,62 @@ mod tests {
 
     const DISCOVER_PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
     const DISCOVER_CLIP: &str = "clip:0123456789abcdef";
+
+    #[tokio::test]
+    async fn a_save_never_takes_its_link_or_an_unseen_private_file_name_as_title() {
+        let page = "https://video.example.com/watch/tok3nZq81?sig=tok3nZq81";
+        let link = "https://cdn.example.com/dl/tok3nZq81/movie.mkv?sig=tok3nZq81";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, posts, handle) = fake_home_relay().await;
+        let (host, acquirer) = host_with_relay(dir.path(), port, true).await;
+        for (title, private) in [("", false), (page, false), (page, true)] {
+            host.save_to_peartube(json!({
+                "url": page, "id": DISCOVER_CLIP, "title": title, "target": "relay", "private": private,
+            }))
+            .await
+            .expect("relay save");
+        }
+        let token = host.register_stream_token(
+            ResolvedStream::Http {
+                url: link.to_owned(),
+                headers: Vec::new(),
+                filename: "Holiday.mkv".to_owned(),
+                size_bytes: 100,
+                provider: "direct".to_owned(),
+            },
+            CachedMeta {
+                id: String::new(),
+                imdb_id: String::new(),
+                media_type: "movie".to_owned(),
+                season: None,
+                episode: None,
+                title: String::new(),
+                year: None,
+            },
+        );
+        for (title, private) in [("", false), (link, false), ("", true), ("Seen", true)] {
+            host.save_to_peartube(json!({
+                "token": token, "title": title, "target": "local", "private": private,
+            }))
+            .await
+            .expect("local save");
+        }
+        handle.abort();
+        let title_of = |body: &Value| body["title"].as_str().unwrap_or_default().to_owned();
+        let relay: Vec<String> = lock(&posts)
+            .iter()
+            .map(|(_, body)| title_of(body))
+            .collect();
+        let local: Vec<String> = lock(&acquirer.calls).iter().map(title_of).collect();
+        for title in &relay[..2] {
+            assert!(title.starts_with("video.example.com 20"), "{title}");
+        }
+        assert_eq!(relay[2], "Private video");
+        assert_eq!(
+            local,
+            ["Holiday.mkv", "Holiday.mkv", "Private video", "Seen"]
+        );
+    }
 
     #[tokio::test]
     async fn relay_save_of_a_page_url_with_no_token_posts_the_page_to_the_home_relay() {

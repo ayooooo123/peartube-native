@@ -30,7 +30,9 @@ use crate::acquire::{
     ANNOUNCE_TIMEOUT, AcquireError, Acquirer, AddJob, JobSource, OsRandom, PutStreamFactory,
     RandomSource, SourceSpec, announce_within, spawn_write,
 };
+use crate::app_settings::js_truthy;
 use crate::art;
+use crate::external::now_ms;
 use crate::node::Node;
 use crate::node::api::{PutMeta, SearchOptions};
 use crate::protocol::{is_hex64, is_id};
@@ -40,6 +42,7 @@ use crate::providers::soulseek::{self, Provider, SoulseekError};
 use crate::providers::soundcloud;
 use crate::providers::staging::{LateOp, PlaceAndScan};
 use crate::providers::youtube;
+use crate::save_title::{save_music, save_title};
 
 /// What a mirror plugin run may ask its host for, as `ctxFor(name)` in the app.
 pub struct Ctx<N: Node> {
@@ -154,10 +157,10 @@ where
         music: Option<Value>,
     ) -> Result<Value, IngestError> {
         let mut extra = Map::new();
-        extra.insert("music".to_owned(), music.unwrap_or(Value::Null));
+        extra.insert("music".to_owned(), json!(save_music(music.as_ref(), "")));
         let meta = PutMeta {
             id: id.to_owned(),
-            title: title.to_owned(),
+            title: save_title(title, "", private, now_ms()),
             private_entry: Some(private),
             epoch: None,
             store: None,
@@ -217,6 +220,13 @@ where
             if let Some(value) = entry.get(key) {
                 op.insert(key.to_owned(), value.clone());
             }
+        }
+        if let Some(title) = entry.get("title").and_then(Value::as_str) {
+            let private = entry.get("epoch").is_some_and(js_truthy);
+            op.insert(
+                "title".into(),
+                json!(save_title(title, "", private, now_ms())),
+            );
         }
         if let Some(epoch) = entry.get("epoch").filter(|value| !value.is_null()) {
             op.insert("epoch".into(), epoch.clone());

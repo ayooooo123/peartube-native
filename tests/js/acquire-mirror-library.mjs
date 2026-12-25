@@ -26,6 +26,7 @@ for (const [from, to] of Object.entries({
   "'b4a'": b4aStub,
   "'task-backoff'": appPkg('task-backoff'),
   "'./protocol.js'": app('src/protocol.js'),
+  "'./save-title.js'": app('src/save-title.js'),
   "'./tags.js'": app('src/tags.js'),
   "'./providers/soulseek.js'": app('src/providers/soulseek.js'),
   "'./providers/staging.js'": app('src/providers/staging.js'),

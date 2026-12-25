@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::node::api::Status;
+use crate::protocol::is_js_space;
 
 /// The log file's name in the node storage dir. Android reads it (and its `.1`) by this name.
 pub const LOG_FILE: &str = "diagnostics.log";
@@ -434,6 +435,58 @@ pub fn redact(text: &str) -> String {
     pass(&s, ipv6).into_iter().collect()
 }
 
+/// The error text that a job shows and stores: [`redact`], and of each link only its host, as the rest can hold a
+/// token.
+pub(crate) fn job_error(text: &str) -> String {
+    let ends_link = |c: char| is_js_space(c) || "\"'<>".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut in_word = false;
+    let mut chars = text.chars();
+    loop {
+        let rest = chars.as_str();
+        let Some(c) = chars.next() else { break };
+        let starts_word = !in_word;
+        in_word = c.is_ascii_alphanumeric() || c == '_';
+        let link = if starts_word && in_word {
+            rest.split(ends_link).next().unwrap_or(rest)
+        } else {
+            ""
+        };
+        let Some(name) = link_name(link) else {
+            out.push(c);
+            continue;
+        };
+        out.push_str(if name.is_empty() { "link" } else { name });
+        if name.is_empty() || !link.ends_with(name) {
+            let bare = link.trim_end_matches([')', '.', ',', ':', ';', ']']);
+            out.push_str(link.strip_prefix(bare).unwrap_or_default());
+        }
+        chars = rest.strip_prefix(link).unwrap_or_default().chars();
+    }
+    redact(&out)
+}
+
+/// The host of an `http(s)` link, `magnet` for a magnet link, nothing for a percent-encoded link; `None` for text
+/// that is not a link.
+fn link_name(link: &str) -> Option<&str> {
+    let starts = |prefix: &str| {
+        link.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    if starts("magnet:?") {
+        return link.split(':').next();
+    }
+    if starts("http%3a%2f%2f") || starts("https%3a%2f%2f") {
+        return Some("");
+    }
+    if !starts("http://") && !starts("https://") {
+        return None;
+    }
+    let (_, rest) = link.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    Some(authority.rsplit('@').next().unwrap_or(authority))
+}
+
 /// `os.homedir()`.
 static HOME: LazyLock<Option<String>> = LazyLock::new(|| {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -814,6 +867,12 @@ fn iso_time(time: SystemTime) -> String {
     )
 }
 
+/// The date part of [`iso_time`] for a time in milliseconds.
+pub(crate) fn iso_date(at_ms: u64) -> String {
+    let (year, month, day) = civil(at_ms / 86_400_000);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// The proleptic Gregorian date `days` after 1970-01-01.
 fn civil(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
@@ -835,6 +894,29 @@ mod tests {
     // Vectors from the app's test/diagnostics.test.js.
     const KEY: &str = "3f9a1c7e5b2d4f60a8c1e3b5d7f90a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f";
     const SEED: &str = "8e2c4a6f0b1d3e5a7c9f2b4d6e8a0c1f3b5d7e9a2c4f6b8d0e1a3c5f7b9d2e4a";
+    #[test]
+    fn a_job_error_names_the_host_and_never_the_link() {
+        for (text, want) in [
+            (
+                "The link https://user:tok3nZq81@cdn.example.com/dl/tok3nZq81?sig=tok3nZq81 answered 403",
+                "The link cdn.example.com answered 403",
+            ),
+            (
+                "\"https://cdn.example.com/tok3nZq81\" failed",
+                "\"cdn.example.com\" failed",
+            ),
+            ("(HTTPS://cdn.example.com/tok3nZq81).", "(cdn.example.com)."),
+            (
+                "bad magnet:?xt=urn:btih:tok3nZq81, stop",
+                "bad magnet, stop",
+            ),
+            ("in https%3A%2F%2Fcdn.example.com%2Ftok3nZq81", "in link"),
+            ("Source stalled", "Source stalled"),
+        ] {
+            assert_eq!(job_error(text), want);
+        }
+    }
+
     const TOKEN: &str = "5d1f7a3c9e0b2d4f6a8c0e1b3d5f7a9c";
     const PHRASE: &str =
         "legal winner thank year wave sausage worth useful legal winner thank yellow";

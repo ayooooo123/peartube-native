@@ -30,11 +30,13 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
 use crate::diagnostics::{self, Level};
+use crate::external::now_ms;
 use crate::identify::{self, DownloadProgress, Downloaded};
 use crate::node::Node;
 use crate::node::admission::{AppendError, CHANNEL_NOT_WRITABLE};
 use crate::node::api::PutMeta;
 use crate::node::hash_state::base64_encode;
+use crate::save_title::{save_music, save_title};
 
 /// A source that will never recover without a person: 400/401/403/404/410/451.
 pub const TERMINAL_STATUS: [u16; 6] = [400, 401, 403, 404, 410, 451];
@@ -536,6 +538,7 @@ impl Job {
             .and_then(JobStatus::parse)
             .unwrap_or(JobStatus::Queued);
         let private = map.get("private").and_then(Value::as_bool).unwrap_or(false);
+        let created = map.get("created").and_then(Value::as_u64).unwrap_or(0);
         let source = match map.get("source") {
             None | Some(Value::Null) => None,
             Some(source) => Some(SourceSpec {
@@ -593,22 +596,43 @@ impl Job {
             "size",
             "sha256",
         ];
+        // Versions up to v0.5.0 let a link into the title and the error of a job. An entry that is already in the
+        // channel keeps its title; only the job, and an announce that is still to come, change (`cleanStoredJob`).
+        let link = source.as_ref().map_or("", |source| source.url.as_str());
+        let at = if created == 0 { now_ms() } else { created };
+        let clean_title = |title: &str| save_title(title, link, private, at);
+        let mut announce = map.get("announce").cloned();
+        if let Some(op) = announce.as_mut().filter(|op| op.is_object())
+            && map.get("announcedVerified") != Some(&json!(true))
+        {
+            if let Some(title) = op.get("title").and_then(Value::as_str) {
+                op["title"] = json!(clean_title(title));
+            }
+            if op.get("music").is_some_and(|music| !music.is_null()) {
+                op["music"] = json!(save_music(op.get("music"), link));
+            }
+        }
+        let title = text("title").map_or_else(String::new, |title| clean_title(&title));
+        let music = save_music(map.get("music"), link).map(|music| json!(music));
+        let error = match map.get("error") {
+            Some(Value::String(error)) if !error.is_empty() => {
+                Some(json!(diagnostics::job_error(error)))
+            }
+            error => error.cloned(),
+        };
         Some(Self {
             job_id: text("jobId").unwrap_or_default(),
             id: text("id").unwrap_or_default(),
-            title: text("title").unwrap_or_default(),
+            title,
             plugin: text("plugin").unwrap_or_else(|| "http-acquire".to_owned()),
             channel: map.get("channel").and_then(Value::as_bool).unwrap_or(false),
             private,
             status,
-            created: map.get("created").and_then(Value::as_u64).unwrap_or(0),
+            created,
             store: text("store"),
             source,
             existing: map.get("existing").cloned(),
-            music: map
-                .get("music")
-                .and_then(|v| crate::protocol::clean_music(Some(v)))
-                .and_then(|m| serde_json::to_value(m).ok()),
+            music,
             total,
             bytes: map.get("bytes").and_then(Value::as_u64),
             etag: map.get("etag").cloned(),
@@ -616,8 +640,8 @@ impl Job {
             hash_state: map.get("hashState").cloned(),
             hash_bytes: map.get("hashBytes").and_then(Value::as_u64),
             store_key: text("storeKey"),
-            announce: map.get("announce").cloned(),
-            error: map.get("error").cloned(),
+            announce,
+            error,
             attempts: map.get("attempts").and_then(Value::as_u64),
             size: map.get("size").and_then(Value::as_u64),
             sha256: text("sha256"),
@@ -2487,6 +2511,7 @@ where
             ANNOUNCE_RETRY_MS
         };
         let retry_at = self.now().saturating_add(wait_ms);
+        let reason = diagnostics::job_error(&error.message());
         let (job, waits) = self
             .with_job(id, |job| {
                 if job.status != JobStatus::Cancelled {
@@ -2496,7 +2521,7 @@ where
                         JobStatus::Failed
                     };
                 }
-                job.error = Some(json!(error.message()));
+                job.error = Some(json!(reason));
                 // The announce is durable but the channel refused it. Without this wait, `finish` starts the
                 // same announce again at once, and saves `jobs.json` on every pass.
                 let waits = job.status == JobStatus::Announcing && !closed;
@@ -2530,7 +2555,7 @@ where
         if let Some(http) = error.status() {
             failure.insert("http".into(), json!(http));
         }
-        failure.insert("reason".into(), json!(error.message()));
+        failure.insert("reason".into(), json!(reason));
         diagnostics::event(level, "acquire", "job failed", Some(Value::Object(failure)));
         if waits {
             let inner = Arc::downgrade(self);
@@ -2755,19 +2780,16 @@ where
                     "blob": ex.get("blob").cloned().unwrap_or(Value::Null),
                 })
             });
-        let music = spec
-            .music
-            .as_ref()
-            .and_then(|v| crate::protocol::clean_music(Some(v)))
-            .and_then(|m| serde_json::to_value(m).ok());
+        let music = save_music(spec.music.as_ref(), &spec.source.url).map(|music| json!(music));
+        let created = inner.now();
         let job = Job::new(NewJob {
             job_id: job_id.clone(),
             id: spec.id,
-            title: spec.title,
+            title: save_title(&spec.title, &spec.source.url, private, created),
             plugin: spec.plugin.unwrap_or_else(|| "http-acquire".to_owned()),
             channel: spec.channel.unwrap_or(inner.opts.default_channel),
             private,
-            created: inner.now(),
+            created,
             store: inner.new_store(),
             source: spec.source,
             existing,
