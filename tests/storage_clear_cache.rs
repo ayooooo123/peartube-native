@@ -406,6 +406,9 @@ async fn orphan_readonly_media_core_adopted_and_reclaimed_while_small_and_writab
     store.close().await;
 
     let disk_before = db_bytes(dir.path());
+    // The list of saved files is known. Without it, the writable unnamed core may be a channel
+    // log that cannot be read, and cleanup deletes nothing.
+    std::fs::write(dir.path().join(LIST), "[]").expect("write the list");
 
     let store2 = open_disk_store(dir.path());
     let host = DiskHost::new(dir.path().to_path_buf(), store2.clone(), 3_000_000);
@@ -1704,6 +1707,187 @@ async fn an_own_log_that_cannot_be_read_stops_every_cleanup() {
     );
     assert_eq!(media.left(&node).await, [ALL; 5]);
     node.close().await.expect("close node");
+}
+
+// App test `former-channel-log` (#1076): the channel log of PearTube 0.4.42 does not name its
+// channel, and an update does not add the name.
+
+/// A core of this device that has no name of a channel.
+#[derive(Clone, Copy, Debug)]
+enum Former {
+    /// The core "local" of the namespace "tracker": the log of PearTube 0.4.42.
+    Local,
+    /// The same core, with the mark that Autobee puts on a log it made without a key.
+    LocalMarked,
+    /// A core made from a key pair: the store has no name for it.
+    Keyed,
+}
+
+/// One block of a channel log, as Autobee writes it.
+fn log_block(value: &Value) -> Vec<u8> {
+    let options = autobee::encoding::ValueOptions::default();
+    autobee::encoding::encode_value(value.to_string().into_bytes().into(), &options).to_vec()
+}
+
+/// Writes the blocks to such a core while the device runs, stops the device and loses the list.
+/// `blocks` gets the key of the core.
+async fn write_former_core(media: &Media, how: Former, blocks: impl FnOnce(&str) -> Vec<Vec<u8>>) {
+    let node = media.boot(None).await;
+    let tracker = node.store().namespace("tracker");
+    let options = match how {
+        Former::Local | Former::LocalMarked => StoreGetOptions::name("local"),
+        Former::Keyed => StoreGetOptions {
+            key_pair: Some(tracker.create_key_pair("no-name")),
+            ..Default::default()
+        },
+    };
+    let core = tracker.get(options).await.expect("former core");
+    let writer = hex_encode(core.key());
+    core.append(&blocks(&writer)).await.expect("append blocks");
+    if matches!(how, Former::LocalMarked) {
+        let key = *core.key();
+        core.set_user_data("autobee/local", Some(&key))
+            .await
+            .expect("mark the log");
+    }
+    core.close();
+    node.close().await.expect("close node");
+    media.lose_list();
+}
+
+/// The former channel listed the file that is otherwise only streamed cache.
+fn former_entries(media: &Media) -> Vec<Value> {
+    vec![
+        json!({ "type": "init" }),
+        entry("imdb:tt0000009", &media.streamed),
+    ]
+}
+
+async fn stops_both_cleanups(media: &Media, what: &str) {
+    let node = media.boot(None).await;
+    clean(&node, Cleanup::Automatic).await;
+    let error = clean(&node, Cleanup::ClearCache).await;
+    assert!(
+        error.is_some_and(|text| text.contains("deleted nothing")),
+        "{what}: Clear Cache says that it deleted nothing"
+    );
+    assert_eq!(media.left(&node).await, [ALL; 5], "{what}");
+    node.close().await.expect("close node");
+}
+
+/// The rebuild tells a log from media by the name that the store has for each core. A device
+/// that moves from the app's engine has the names that the app wrote. This test needs the app's
+/// installed modules beside this repository.
+#[tokio::test]
+async fn the_store_reads_the_core_names_that_the_app_wrote() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = std::process::Command::new("node")
+        .arg("tests/js/alias-store.mjs")
+        .arg(dir.path())
+        .env(
+            "PEARTUBE_APP",
+            std::env::var("PEARTUBE_APP").unwrap_or_else(|_| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../peartube")
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+        )
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "alias-store.mjs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let made: Value = serde_json::from_slice(&output.stdout).expect("the keys of the cores");
+    let store = Corestore::open(dir.path()).expect("open the app's store");
+    let names: Vec<(String, String)> = store
+        .storage()
+        .aliases()
+        .expect("read the names")
+        .into_iter()
+        .map(|(alias, discovery_key)| (alias.name, hex_encode(&discovery_key)))
+        .collect();
+    store.close().await;
+    for (name, label) in [("local", "local"), ("video:sample", "media")] {
+        let key = made[label].as_str().expect("a key").to_owned();
+        assert!(
+            names.contains(&(name.to_owned(), key)),
+            "the store names the core {name}: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_former_log_without_a_channel_name_gives_the_list_back() {
+    for how in BOTH {
+        let media = Media::new().await;
+        let entries = former_entries(&media);
+        write_former_core(&media, Former::Local, |_| {
+            entries.iter().map(log_block).collect()
+        })
+        .await;
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(
+            media.left(&node).await,
+            [ALL, ALL, ALL, 0, ALL],
+            "{how:?} keeps the file of the former channel and this device's own media"
+        );
+        node.close().await.expect("close node");
+        assert!(
+            media.listed().contains(&hex_encode(&media.streamed)),
+            "{how:?} leaves a list that names the file of the former channel"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_the_former_channel_removed_is_not_kept() {
+    for how in BOTH {
+        let media = Media::new().await;
+        let mut entries = former_entries(&media);
+        write_former_core(&media, Former::Local, |writer| {
+            let key = format!("imdb:tt0000009/{writer}/{}:0", hex_encode(&media.streamed));
+            entries.push(json!({ "type": "remove", "key": key }));
+            entries.iter().map(log_block).collect()
+        })
+        .await;
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(media.left(&node).await, EVIDENCE, "{how:?}");
+        node.close().await.expect("close node");
+    }
+}
+
+#[tokio::test]
+async fn a_former_log_that_cannot_be_read_stops_both_cleanups() {
+    let media = Media::new().await;
+    write_former_core(&media, Former::Local, |_| vec![vec![200u8; 200]; 2]).await;
+    stops_both_cleanups(&media, "a log that cannot be read").await;
+}
+
+#[tokio::test]
+async fn a_former_log_with_entries_of_an_unknown_kind_stops_both_cleanups() {
+    for how in [Former::Local, Former::LocalMarked] {
+        let media = Media::new().await;
+        write_former_core(&media, how, |_| {
+            [json!("unknown"), json!("kind")]
+                .iter()
+                .map(log_block)
+                .collect()
+        })
+        .await;
+        stops_both_cleanups(&media, &format!("{how:?}")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_core_of_this_device_without_any_name_stops_both_cleanups() {
+    let media = Media::new().await;
+    write_former_core(&media, Former::Keyed, |_| vec![vec![200u8; 200]; 2]).await;
+    stops_both_cleanups(&media, "a core without any name").await;
 }
 
 #[tokio::test]

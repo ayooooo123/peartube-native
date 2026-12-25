@@ -25,6 +25,15 @@ type Key = [u8; 32];
 pub(super) fn listed_by_this_device(store: &Store) -> Result<Vec<Key>, String> {
     let mut listed = HashMap::new();
     let mut removed = HashSet::new();
+    // The store records the name each core was made with. Media, views and the old Hyperbee have
+    // their own names. A log has the name `local`, or none when it was made from a key.
+    let other_cores: HashSet<Key> = store
+        .aliases()
+        .map_err(text)?
+        .into_iter()
+        .filter(|(alias, _)| alias.name != "local")
+        .map(|(_, discovery_key)| discovery_key)
+        .collect();
     for batch in store.cores().map_err(text)?.chunks(256) {
         let infos = store.get_infos(batch, INFO).map_err(text)?;
         for info in infos.into_iter().flatten() {
@@ -38,9 +47,16 @@ pub(super) fn listed_by_this_device(store: &Store) -> Result<Vec<Key>, String> {
             let Some(core) = store.resume_core(&info.discovery_key).map_err(text)? else {
                 continue;
             };
-            if is_channel_log(&core)? {
-                read_own_log(&core, &auth.key, length, &mut listed, &mut removed)?;
+            // Autobee names the channel on each log this device writes. PearTube 0.4.42 used one
+            // that did not.
+            let unnamed = !has_user_data(&core, "referrer")?;
+            if unnamed
+                && other_cores.contains(&info.discovery_key)
+                && !has_user_data(&core, "autobee/local")?
+            {
+                continue;
             }
+            read_own_log(&core, &auth.key, length, unnamed, &mut listed, &mut removed)?;
         }
     }
     listed.retain(|entry, _| !removed.contains(entry));
@@ -72,32 +88,35 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// Autobee puts one of these names on each log this device writes; a media file has neither.
-fn is_channel_log(core: &CoreStorage) -> Result<bool, String> {
-    for name in ["referrer", "autobee/local"] {
-        if core.get_user_data(name).map_err(text)?.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn has_user_data(core: &CoreStorage, name: &str) -> Result<bool, String> {
+    Ok(core.get_user_data(name).map_err(text)?.is_some())
 }
 
-/// Applies the entries that this device wrote to one channel log.
+/// Applies the entries that this device wrote to one channel log. An `unnamed` core counts as a
+/// log only if it starts with a channel entry. Another one may be a log that cannot be read, so
+/// the list cannot be known.
 fn read_own_log(
     core: &CoreStorage,
     key: &Key,
     length: u64,
+    unnamed: bool,
     listed: &mut HashMap<String, Key>,
     removed: &mut HashSet<String>,
 ) -> Result<(), String> {
     let writer = hex_encode(key);
     for index in 0..length {
         // A missing block came from another device with this key: this one keeps all that it writes.
-        let Some(block) = core.get_block(index).map_err(text)? else {
-            continue;
+        let op = match core.get_block(index).map_err(text)? {
+            Some(block) => autobee::encoding::decode_oplog(block)
+                .map_err(text)?
+                .value()
+                .and_then(decode_op),
+            None => None,
         };
-        let oplog = autobee::encoding::decode_oplog(block).map_err(text)?;
-        let Some(op) = oplog.value().and_then(decode_op) else {
+        let Some(op) = op else {
+            if unnamed && index == 0 {
+                return Err(format!("Core {writer} may be a channel log"));
+            }
             continue;
         };
         if op["type"] == "remove" {
