@@ -1761,9 +1761,10 @@ where
             .map(|s| s.trim().to_lowercase())
             .filter(|s| protocol::is_hex64(s))
             .or(settings_seed);
-        options.join = !found
-            && (master_seed.is_some() || options.mnemonic.is_some())
-            && options.tracker.is_none();
+        // An iPhone sends the words of "Create channel" without the channel key too: `create_node`
+        // tells it from a link by the `found` mark, and only for words that are new to the folder.
+        options.join =
+            (master_seed.is_some() || options.mnemonic.is_some()) && options.tracker.is_none();
         // A guest start stays a guest: the host chose it because node/ held no account.
         let names = (!request.keep_current_storage && !guest).then(|| {
             (
@@ -4756,6 +4757,46 @@ mod suspend_tests {
             "vault.enc must live in the single node directory"
         );
         host.shutdown();
+    }
+
+    /// App `test/create-keeps-words.test.js`: the iPhone sends "Create channel" as the words with the
+    /// `found` mark. New words found their channel. Words that linked this device found nothing.
+    #[test]
+    fn a_create_mark_founds_only_words_that_are_new_to_the_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let created = crate::mnemonic::derive_identity(words).expect("derive");
+        let start = |folder: &str, marks: &'static [bool]| {
+            let host = Arc::new(AppHost::spawn(None).expect("spawn"));
+            let folder = dir.path().join(folder).display().to_string();
+            let writer = done(&call(
+                &host,
+                Box::new(move |app| {
+                    Box::pin(async move {
+                        for found in marks {
+                            app.start(StartRequest {
+                                storage_dir: Some(folder.clone()),
+                                settings: json!({
+                                    "mnemonic": words,
+                                    "found": found,
+                                    "lanDiscovery": false,
+                                    "bootstrap": ["127.0.0.1:9"],
+                                }),
+                                ..StartRequest::default()
+                            })
+                            .await?;
+                        }
+                        let node = app.node().ok_or("missing node")?;
+                        Ok(node.status().await.writer)
+                    })
+                }),
+            ))
+            .expect("start");
+            host.shutdown();
+            writer
+        };
+        assert_eq!(start("created", &[true]), created.channel_key);
+        assert_ne!(start("linked", &[false, true]), created.channel_key);
     }
 
     /// `keepCurrentStorage: true` preserves the prior active storage directory even when a
