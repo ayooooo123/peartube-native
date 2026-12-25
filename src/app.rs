@@ -226,6 +226,8 @@ pub struct StartRequest {
     pub settings: Value,
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
+    /// The person asked to restore or link the account of this start; else the saved one stays.
+    pub replace_account: bool,
     pub use_receiver_key: Option<Value>,
     /// A throwaway channel that saves no seed (a TV before it links).
     pub guest: Option<Value>,
@@ -358,6 +360,10 @@ impl Default for MigrateLocalLibraryRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct GenerateRecoveryPhraseRequest {
     pub word_count: Option<usize>,
+    /// The folder that Create will start in. Words that it would refuse are not made, unless the
+    /// person was asked and `replace_account` says so.
+    pub storage_dir: Option<String>,
+    pub replace_account: bool,
 }
 
 /// `claimDevice`.
@@ -1796,6 +1802,7 @@ where
             "bestEffortVaultKey": best_effort_vault_key,
             "join": options.join,
             "found": found,
+            "replaceAccount": request.replace_account,
             "guest": guest,
             "sources": options.sources,
             "relayThrough": options.relay_through,
@@ -2537,6 +2544,12 @@ where
         &self,
         request: GenerateRecoveryPhraseRequest,
     ) -> Result<RecoveryPhrase, String> {
+        if let Some(dir) = request.storage_dir.as_deref().filter(|d| !d.is_empty())
+            && !request.replace_account
+        {
+            crate::identity::assert_room_for_new_account(std::path::Path::new(dir))
+                .map_err(|error| error.to_string())?;
+        }
         let (mnemonic, channel_key, account_key) =
             crate::mnemonic::generate_recovery_phrase(request.word_count.unwrap_or(12));
         Ok(RecoveryPhrase {
@@ -2999,6 +3012,8 @@ pub(crate) fn idle_status() -> Status {
         up_bps: zero(),
     };
     Status {
+        settings_account: String::new(),
+        account_channel: String::new(),
         guest: false,
         tracker: String::new(),
         channel: String::new(),

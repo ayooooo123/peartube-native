@@ -17,6 +17,7 @@ use autobee::types::Key;
 use autobee::updates::Changes;
 use bytes::Bytes;
 use corestore::{Corestore, GetOptions as StoreGetOptions};
+use futures_util::future::BoxFuture;
 use hyperbee::{Bee, RangeOptions};
 use hypercore::core::Session;
 use hypercore::crypto::KeyPair;
@@ -99,6 +100,8 @@ pub trait AppendAuthority: Send + Sync {
     fn owner_public_key(&self) -> Option<String>;
     /// `ctx.identity.idVault.signClaim(primaryKey, writerHex)`.
     fn sign_claim(&self, channel: &str, writer: &str) -> Option<String>;
+    /// `ctx.identity.markAccountUsed()`: before a record reaches the log.
+    fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>>;
     /// `ctx.identity.epochAccess(epoch)`: `(epochKey, accessUri)` when this device manages epoch keys.
     fn epoch_access(&self, _epoch: u64) -> Option<(String, String)> {
         None
@@ -1213,6 +1216,12 @@ impl Channel {
             }
         }
 
+        // The `init` record only founds the channel, at the open that made the account.
+        if op_type != "init"
+            && let Some(authority) = &authority
+        {
+            authority.mark_account_used().await.map_err(ChannelError)?;
+        }
         self.use_primary.store(true, Ordering::Release);
         match op_type {
             "announce" | "source" => self.mark_has_entries(),
@@ -1875,6 +1884,10 @@ mod tests {
 
         fn sign_claim(&self, channel: &str, writer: &str) -> Option<String> {
             Some(self.0.sign_claim(channel, writer))
+        }
+
+        fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
         }
     }
 

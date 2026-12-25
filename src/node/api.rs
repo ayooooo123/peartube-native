@@ -71,6 +71,12 @@ pub struct Status {
     pub tracker: String,
     pub channel: String,
     pub writer: String,
+    /// What the words in the settings are to the saved account; empty without words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub settings_account: String,
+    /// The saved account's own channel; a follower has another one open.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_channel: String,
     pub writable: bool,
     pub blobs: String,
     pub blob_bytes: u64,
@@ -333,6 +339,15 @@ pub struct Identity {
     pub vault_configured: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_locked: Option<bool>,
+    /// The channels of the earlier accounts whose seeds this device keeps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_accounts: Vec<String>,
+    /// As in [`Status::settings_account`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub settings_account: String,
+    /// As in [`Status::account_channel`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_channel: String,
     pub writers: Vec<Writer>,
     pub epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
