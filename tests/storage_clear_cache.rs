@@ -1956,29 +1956,6 @@ async fn a_list_that_cannot_be_written_does_not_stop_cleanup_or_lose_a_save() {
         node.close().await.expect("close node");
     }
 
-    // The same first update with a list that can be written: the save is on disk when the call
-    // returns, and the file stays after a restart.
-    for how in BOTH {
-        let media = Media::new().await;
-        let node = media.boot(None).await;
-        node.keep_copy(&hex_encode(&media.streamed), true)
-            .expect("save the copy");
-        let list = std::fs::read_to_string(media.dir.path().join(LIST)).unwrap_or_default();
-        assert!(
-            list.contains(&hex_encode(&media.streamed)),
-            "{how:?}: the list names the save when the call returns: {list:?}"
-        );
-        node.close().await.expect("close node");
-        let node = media.boot(None).await;
-        assert_eq!(clean(&node, how).await, None, "{how:?}");
-        assert_eq!(
-            media.left(&node).await,
-            [ALL, ALL, ALL, 0, ALL],
-            "{how:?}: the save stays after a restart"
-        );
-        node.close().await.expect("close node");
-    }
-
     // 3. A folder is in the place of `kept-copies.json` itself: it cannot be read or written.
     // That is a trace of a list, so cleanup stops. The save goes to `kept-copies.json.bak`, and
     // it is there after a restart.
@@ -2035,7 +2012,44 @@ async fn an_own_log_that_cannot_be_read_stops_every_cleanup() {
         "Clear Cache says that it deleted nothing"
     );
     assert_eq!(media.left(&node).await, [ALL; 5]);
+
+    // A save is still accepted, as in the app, and the second copy names it after a restart.
+    node.keep_copy(&hex_encode(&media.streamed), true)
+        .expect("save the copy");
     node.close().await.expect("close node");
+    let node = media.boot(None).await;
+    assert!(
+        backup_list(&media).contains(&hex_encode(&media.streamed)),
+        "the second copy names the save"
+    );
+    refuses_cleanup(&media, &node, "after the save").await;
+    node.close().await.expect("close node");
+}
+
+/// A first update without a list, in its first moments: the save is on disk when the call
+/// returns, and the file stays after a restart.
+#[tokio::test]
+async fn a_save_in_the_first_moments_of_a_first_update_is_named_at_once() {
+    for how in BOTH {
+        let media = Media::new().await;
+        let node = media.boot(None).await;
+        node.keep_copy(&hex_encode(&media.streamed), true)
+            .expect("save the copy");
+        let list = std::fs::read_to_string(media.dir.path().join(LIST)).unwrap_or_default();
+        assert!(
+            list.contains(&hex_encode(&media.streamed)),
+            "{how:?}: the list names the save when the call returns: {list:?}"
+        );
+        node.close().await.expect("close node");
+        let node = media.boot(None).await;
+        assert_eq!(clean(&node, how).await, None, "{how:?}");
+        assert_eq!(
+            media.left(&node).await,
+            [ALL, ALL, ALL, 0, ALL],
+            "{how:?}: the save stays after a restart"
+        );
+        node.close().await.expect("close node");
+    }
 }
 
 // App test `former-channel-log` (#1076): the channel log of PearTube 0.4.42 does not name its

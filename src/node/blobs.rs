@@ -1014,15 +1014,21 @@ where
         // task. That happens once for a store, and a second rebuild changes nothing.
         if self.kept_needs_rebuild() {
             let found = kept::found_copies(self.inner.store.store(), &self.inner.storage);
-            let mut found = found.map_err(|error| {
-                warn("saved files list not rebuilt", &error);
-                std::io::Error::other(BlobsError::KeptUnknown.to_string())
-            })?;
             if self.inner.host.closing() {
                 return Err(std::io::Error::other(BlobsError::Closing.to_string()));
             }
-            found.retain(|key| !self.is_owned_blob(key));
-            lock(&self.inner.kept).settle(found);
+            match found {
+                Ok(mut found) => {
+                    found.retain(|key| !self.is_owned_blob(key));
+                    // One lock for both steps: no cleanup sees the list without this change.
+                    let mut kept = lock(&self.inner.kept);
+                    kept.settle(found);
+                    return kept.set(key, on);
+                }
+                // As in the app, the change is still saved: the list stays lost, and its second
+                // copy names the change.
+                Err(error) => warn("saved files list not rebuilt", &error),
+            }
         }
         lock(&self.inner.kept).set(key, on)
     }

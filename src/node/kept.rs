@@ -284,8 +284,8 @@ impl KeptCopies {
 
     /// Persists first, then changes memory: a failed write leaves both as they were.
     ///
-    /// Before the rebuild of a list without a trace, only memory changes: a second copy written
-    /// then, without a list, would read as a lost list at the next start. `settle` writes the change.
+    /// A lost list is written to the second copy only, also when its rebuild failed: the next
+    /// start then finds a trace and looks for the other names again.
     pub(super) fn set(&mut self, key: Key, on: bool) -> io::Result<()> {
         if self.needs_rebuild() {
             if on {
@@ -303,12 +303,12 @@ impl KeptCopies {
         } else {
             next.retain(|kept| *kept != key);
         }
-        if self.damaged {
-            if !self.stored {
+        if self.lost {
+            if self.damaged && !self.stored {
                 self.store_lost()?;
             }
             self.backup.write(&next)?;
-        } else if !self.lost {
+        } else {
             self.write(&next)?;
         }
         self.keys = next;
@@ -708,17 +708,38 @@ mod tests {
         let dir = tempfile::tempdir().expect("test step");
         let mut kept = KeptCopies::load(dir.path(), false);
         assert!(kept.is_lost() && kept.needs_rebuild());
-        // Before the rebuild no file is written: a second copy alone would be a trace.
+        assert_eq!(std::fs::read_dir(dir.path()).expect("test step").count(), 0);
+        // The rebuild comes first, then the changes: each one is written at once.
+        kept.settle([B]);
+        assert!(!kept.is_lost() && !kept.needs_rebuild());
         kept.set(A, true).expect("test step");
         kept.set(B, false).expect("test step");
-        assert_eq!(std::fs::read_dir(dir.path()).expect("test step").count(), 0);
-
-        kept.settle([B]);
-        assert!(!kept.is_lost());
         for name in [LIST, BACKUP] {
             assert_eq!(read(dir.path(), name), Some(list(&[A])), "{name}");
         }
         assert_eq!(read(dir.path(), MARKER), None);
+        assert!(set_aside(dir.path()).is_empty());
+        let keys = starts_as_an_ordinary_store(dir.path(), &[], "after the rebuild");
+        assert_eq!(keys, [A]);
+    }
+
+    #[test]
+    fn a_change_before_the_rebuild_goes_to_the_second_copy_and_the_list_stays_lost() {
+        let dir = tempfile::tempdir().expect("test step");
+        let mut kept = KeptCopies::load(dir.path(), false);
+        assert!(kept.is_lost() && kept.needs_rebuild());
+        // The rebuild did not work. The second copy alone is a trace for the next start.
+        kept.set(A, true).expect("test step");
+        assert!(kept.is_lost() && kept.contains(&A));
+        assert_eq!(read(dir.path(), BACKUP), Some(list(&[A])));
+        assert_eq!(read(dir.path(), LIST), None);
+
+        for start in ["second start", "third start"] {
+            let kept = KeptCopies::load(dir.path(), false);
+            assert!(kept.is_lost() && kept.contains(&A), "{start}");
+            assert_eq!(read(dir.path(), LIST), None, "{start}");
+            assert_eq!(read(dir.path(), BACKUP), Some(list(&[A])), "{start}");
+        }
     }
 
     #[test]
