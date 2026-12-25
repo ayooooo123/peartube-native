@@ -174,6 +174,8 @@ pub struct ExternalConfig {
     pub torrent: TorrentConfig,
     pub home_relay: HomeRelayConfig,
     pub ranking: RankingConfig,
+    #[serde(default)]
+    pub cleared_fields: Vec<String>,
     pub updated_at: u64,
 }
 
@@ -192,6 +194,7 @@ impl Default for ExternalConfig {
             torrent: TorrentConfig::default(),
             home_relay: HomeRelayConfig::default(),
             ranking: RankingConfig::default(),
+            cleared_fields: Vec::new(),
             updated_at: 0,
         }
     }
@@ -898,6 +901,104 @@ fn explicit_clear_flag(
     obj.get(legacy_key).map(|v| js_bool(Some(v)))
 }
 
+/// Settings that stay empty until a person fills them in, with whether each is empty now.
+/// `cleared_fields` names those that a person emptied again, so a synced record from a device that
+/// never had a value clears nothing.
+fn filled_fields(cfg: &ExternalConfig) -> [(&'static str, bool); 9] {
+    [
+        ("tmdbApiKey", cfg.tmdb_api_key.is_empty()),
+        ("usenet.servers", cfg.usenet.servers.is_empty()),
+        ("usenet.bridge.url", cfg.usenet.bridge.url.is_empty()),
+        ("usenet.bridge.apiKey", cfg.usenet.bridge.api_key.is_empty()),
+        ("torrent.engineUrl", cfg.torrent.engine_url.is_empty()),
+        ("homeRelay.url", cfg.home_relay.url.is_empty()),
+        ("homeRelay.apiToken", cfg.home_relay.api_token.is_empty()),
+        (
+            "ranking.preferredTerms",
+            cfg.ranking.preferred_terms.is_empty(),
+        ),
+        (
+            "ranking.excludedTerms",
+            cfg.ranking.excluded_terms.is_empty(),
+        ),
+    ]
+}
+
+fn list_cleared_fields(
+    next: &ExternalConfig,
+    cur: &ExternalConfig,
+    is_marked: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    filled_fields(next)
+        .into_iter()
+        .zip(filled_fields(cur))
+        .filter(|((field, empty), (_, was_empty))| *empty && (!was_empty || is_marked(field)))
+        .map(|((field, _), _)| field.to_owned())
+        .collect()
+}
+
+fn names_cleared_field(record: &serde_json::Map<String, Value>, field: &str) -> bool {
+    record
+        .get("clearedFields")
+        .and_then(Value::as_array)
+        .is_some_and(|fields| fields.iter().any(|name| name == field))
+}
+
+fn keep_filled_fields(
+    next: &mut ExternalConfig,
+    state: &ExternalConfig,
+    remote_cleared: impl Fn(&str) -> bool,
+) {
+    let kept: Vec<&str> = filled_fields(next)
+        .into_iter()
+        .zip(filled_fields(state))
+        .filter(|((field, empty), (_, local_empty))| {
+            *empty && !local_empty && !remote_cleared(field)
+        })
+        .map(|((field, _), _)| field)
+        .collect();
+    let keep = |field: &str| kept.contains(&field);
+    if keep("tmdbApiKey") {
+        next.tmdb_api_key.clone_from(&state.tmdb_api_key);
+    }
+    if keep("usenet.servers") {
+        next.usenet.servers.clone_from(&state.usenet.servers);
+    }
+    if keep("torrent.engineUrl") {
+        next.torrent
+            .engine_url
+            .clone_from(&state.torrent.engine_url);
+    }
+    if keep("ranking.preferredTerms") {
+        next.ranking
+            .preferred_terms
+            .clone_from(&state.ranking.preferred_terms);
+    }
+    if keep("ranking.excludedTerms") {
+        next.ranking
+            .excluded_terms
+            .clone_from(&state.ranking.excluded_terms);
+    }
+    // The on switch belongs to its address, and a secret is only kept for the address it was entered for.
+    let (bridge, local_bridge) = (&mut next.usenet.bridge, &state.usenet.bridge);
+    if keep("usenet.bridge.url") {
+        bridge.enabled = local_bridge.enabled;
+        bridge.bridge_type.clone_from(&local_bridge.bridge_type);
+        bridge.url.clone_from(&local_bridge.url);
+    }
+    if keep("usenet.bridge.apiKey") && bridge.url == local_bridge.url {
+        bridge.api_key.clone_from(&local_bridge.api_key);
+    }
+    let (relay, local_relay) = (&mut next.home_relay, &state.home_relay);
+    if keep("homeRelay.url") {
+        relay.enabled = local_relay.enabled;
+        relay.url.clone_from(&local_relay.url);
+    }
+    if keep("homeRelay.apiToken") && relay.url == local_relay.url {
+        relay.api_token.clone_from(&local_relay.api_token);
+    }
+}
+
 fn merge_update(
     cur: &ExternalConfig,
     patch: &Value,
@@ -976,6 +1077,13 @@ fn merge_update(
     if let Some(v) = obj.get("ranking") {
         next.ranking = normalize_ranking(v, &cur.ranking);
     }
+    next.cleared_fields = list_cleared_fields(&next, cur, |field| {
+        if explicit_update {
+            cur.cleared_fields.iter().any(|name| name == field)
+        } else {
+            names_cleared_field(obj, field)
+        }
+    });
     next.updated_at = value_as_u64_positive(obj.get("updatedAt")).unwrap_or_else(now_ms);
     let _ = utf16_len;
     Ok(next)
@@ -1867,7 +1975,19 @@ impl ExternalStore {
         if remote_at > 0 && guard.updated_at > 0 && remote_at <= guard.updated_at {
             return false;
         }
-        let Ok(mut next) = merge_update(&ExternalConfig::default(), remote, false) else {
+        // A setting that the record does not have keeps its value here. Lists and secrets start
+        // empty, so that the rules below decide about them.
+        let mut base = ExternalConfig {
+            debrid: Vec::new(),
+            debrid_cleared: false,
+            indexers: Vec::new(),
+            indexers_cleared: false,
+            ..guard.clone()
+        };
+        base.usenet.servers.clear();
+        base.usenet.bridge.api_key.clear();
+        base.home_relay.api_token.clear();
+        let Ok(mut next) = merge_update(&base, remote, false) else {
             return false;
         };
         // Destructive clears require a valid strictly newer timestamp (`remote_at > 0 && remote_at > local_at`).
@@ -1898,6 +2018,12 @@ impl ExternalStore {
             next.indexers_cleared =
                 allow_clear_indexers || (guard.indexers.is_empty() && guard.indexers_cleared);
         }
+        let remote_cleared =
+            |field: &str| has_newer_timestamp && names_cleared_field(remote_obj, field);
+        keep_filled_fields(&mut next, &guard, remote_cleared);
+        next.cleared_fields = list_cleared_fields(&next, &next, |field| {
+            guard.cleared_fields.iter().any(|name| name == field) || remote_cleared(field)
+        });
         if next == *guard {
             return false;
         }

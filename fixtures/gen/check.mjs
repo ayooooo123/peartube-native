@@ -67,6 +67,16 @@ if (!readFileSync(join(APP, schema)).equals(readFileSync(join(root, schema)))) {
   process.exit(1)
 }
 
+// The Rust store runs the app's own cases for a synced provider record.
+const syncRecord = 'external-sync-record.json'
+const appSyncRecord = join(APP, 'test/fixtures', syncRecord)
+if (!existsSync(appSyncRecord)) {
+  console.log(`note: the app at JS_REF does not have test/fixtures/${syncRecord} yet; not compared`)
+} else if (!readFileSync(appSyncRecord).equals(readFileSync(join(fixtures, syncRecord)))) {
+  console.error(`DIFF fixtures/${syncRecord}: differs from the app's test/fixtures/${syncRecord}`)
+  process.exit(1)
+}
+
 const uncovered = readdirSync(fixtures)
   .filter(name => name.endsWith('-reference.json'))
   .filter(name => !sources.some(source => source.file === name))
