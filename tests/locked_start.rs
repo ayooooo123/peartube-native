@@ -60,22 +60,6 @@ const VAULT_KEY: &str = "abababababababababababababababababababababababababababa
 /// A bootstrap address with no DHT behind it: the node runs offline.
 const OFFLINE: &str = "127.0.0.1:9";
 const WAIT: Duration = Duration::from_secs(120);
-const POLL: Duration = Duration::from_millis(50);
-
-macro_rules! wait_until {
-    ($label:expr, $cond:expr) => {
-        tokio::time::timeout(WAIT, async {
-            while !$cond {
-                tokio::time::sleep(POLL).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            let label = $label;
-            panic!("timed out waiting for {label}")
-        })
-    };
-}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -149,14 +133,6 @@ async fn items(node: &CoreNode) -> Vec<String> {
     let mut ids: Vec<String> = found.into_iter().map(|entry| entry.id).collect();
     ids.sort();
     ids
-}
-
-async fn listed(node: &CoreNode, id: &str) -> bool {
-    items(node).await.iter().any(|listed| listed == id)
-}
-
-async fn wait_listed(node: &CoreNode, id: &str) {
-    wait_until!(format!("{id} is listed"), listed(node, id).await);
 }
 
 /// Publishes one public item on `node`: the engine builds the `announce` record itself.
@@ -409,21 +385,6 @@ async fn testnet(udx: &libudx::UdxRuntime) -> Value {
     // The handle and task live for the test.
     std::mem::forget((task, handle));
     json!([format!("127.0.0.1:{port}")])
-}
-
-/// A follower of `channel`, on the same testnet as `seeder`, connects to it and reads the entry
-/// `id` it published.
-async fn follower_reads(seeder: &CoreNode, bootstrap: &Value, channel: &str, id: &str) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let follower = open_with(dir.path(), json!({ "tracker": channel }), bootstrap).await;
-    assert_eq!(
-        follower.status_value().await.channel,
-        channel,
-        "the follower follows the channel"
-    );
-    follower.join_peer(&seeder.peer_key(), false).await;
-    wait_listed(&follower, id).await;
-    close(follower).await;
 }
 
 /// The whole chain of a link: the locked start, the unlock, the restarts, a publish, and a
