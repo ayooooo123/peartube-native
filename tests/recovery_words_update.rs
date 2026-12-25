@@ -154,7 +154,7 @@ fn a_0_5_0_folder_opens_as_the_same_account_with_the_same_titles_and_words() {
     for start in ["first start", "restart"] {
         let (tx, lines) = mpsc::channel();
         let backend = Backend::spawn(json!({ "apiPort": 0 }), move |line| {
-            let _ = tx.send(line);
+            tx.send(line).expect("the test reads until shutdown");
         })
         .expect("backend");
         call(
