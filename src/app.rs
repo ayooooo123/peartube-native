@@ -400,8 +400,8 @@ pub struct PinRequest {
     pub on: Option<Value>,
 }
 
-/// `reclaimLegacyStorage`: migrates owned media out of pre-unification store folders and deletes
-/// finished folders.
+/// `reclaimLegacyStorage`: copies owned media out of pre-unification store folders. The folders
+/// stay.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReclaimLegacyStorageRequest {
@@ -1939,7 +1939,7 @@ where
                         }
                         res.dirs
                             .into_iter()
-                            .filter(|dir| dir.marked)
+                            .filter(|dir| dir.complete)
                             .map(|dir| dir.dir)
                             .collect()
                     }
@@ -2693,26 +2693,24 @@ where
         async move { Ok(Box::pin(node?.storage_breakdown(opts)).await) }
     }
 
-    /// `reclaimLegacyStorage`: copies owned media from legacy folders and deletes finished folders.
+    /// `reclaimLegacyStorage`: copies owned media from legacy folders. The folders stay.
     pub fn reclaim_legacy_storage(
         &self,
         request: ReclaimLegacyStorageRequest,
     ) -> impl Future<Output = Result<ReclaimLegacyStorageResult, String>> + Send + 'static {
         let node = self.current();
-        let protect_dirs = self.cast_storage.clone().into_iter().collect::<Vec<_>>();
         let api = lock(&self.shared.api).clone();
         let outbox = self.outbox();
         async move {
             let res = Box::pin(node?.reclaim_legacy_storage(
                 request.legacy_dirs,
-                protect_dirs,
                 Some(Arc::new(move |dir| {
                     api.as_ref()
                         .is_some_and(|api| api.import_legacy_follows(dir))
                 })),
             ))
             .await?;
-            if res.migrated > 0 || res.removed > 0 {
+            if res.migrated > 0 {
                 outbox.update();
             }
             Ok(res)
