@@ -2077,12 +2077,11 @@ mod tests {
         let found = select_namespace(&store, "", None, &target)
             .await
             .expect("empty store");
-        assert_eq!(
-            found.local_hex, legacy_local,
-            "an empty legacy namespace takes it"
-        );
+        let local = found.local_hex.clone();
+        let has_local = found.has_local;
+        assert_eq!(local, legacy_local, "an empty legacy namespace takes it");
+        assert!(!has_local);
         assert!(found.legacy);
-        assert!(!found.has_local);
 
         let other = store
             .namespace("account")
@@ -2098,12 +2097,11 @@ mod tests {
         let found = select_namespace(&store, "", None, &target)
             .await
             .expect("held legacy namespace");
-        assert_eq!(
-            found.local_hex, own_local,
-            "a held legacy namespace is left alone"
-        );
+        let local = found.local_hex.clone();
+        let has_local = found.has_local;
+        assert_eq!(local, own_local, "a held legacy namespace is left alone");
+        assert!(!has_local);
         assert!(!found.legacy);
-        assert!(!found.has_local);
 
         let dir = tempfile::tempdir().expect("dir");
         let store = Corestore::open(dir.path()).expect("store");
@@ -2112,8 +2110,9 @@ mod tests {
         let found = select_namespace(&store, &founded, Some(vault_channel.as_str()), &target)
             .await
             .expect("other founder");
+        let local = found.local_hex.clone();
         assert_eq!(
-            found.local_hex, own_local,
+            local, own_local,
             "another founder's legacy namespace is left alone"
         );
     }
