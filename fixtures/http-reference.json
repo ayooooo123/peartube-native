@@ -637,7 +637,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"wordsBackup\":\"needed\",\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "POST",
@@ -651,7 +651,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"granted\":true,\"writer\":\"wr\",\"role\":\"owner\",\"alias\":\"\",\"channel\":\"chan\",\"founded\":\"chan\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"granted\":true,\"writer\":\"wr\",\"role\":\"owner\",\"alias\":\"\",\"channel\":\"chan\",\"founded\":\"chan\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"wordsBackup\":\"needed\",\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "DELETE",
@@ -665,7 +665,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"revoked\":true,\"writer\":\"wr\",\"purgeEntries\":true,\"channel\":\"chan\",\"founded\":\"chan\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"revoked\":true,\"writer\":\"wr\",\"purgeEntries\":true,\"channel\":\"chan\",\"founded\":\"chan\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"wordsBackup\":\"needed\",\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "POST",
@@ -679,7 +679,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"epoch\":1,\"epochKey\":\"ek\",\"accessUri\":\"pear://access\",\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}]}"
+          "body": "{\"epoch\":1,\"epochKey\":\"ek\",\"accessUri\":\"pear://access\",\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"wordsBackup\":\"needed\",\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}]}"
         },
         {
           "method": "POST",
@@ -693,7 +693,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"claimed\":true,\"reopenNeeded\":false,\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"claimed\":true,\"reopenNeeded\":false,\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"wordsBackup\":\"needed\",\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "GET",

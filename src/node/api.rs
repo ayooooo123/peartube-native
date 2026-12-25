@@ -6,6 +6,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
+pub use crate::identity::WordsBackup;
 pub use crate::node::account::{
     AccountClaimResult, AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus,
 };
@@ -329,6 +330,7 @@ pub struct Identity {
     pub writable: bool,
     pub guest: bool,
     pub mnemonic_set: bool,
+    pub words_backup: WordsBackup,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_configured: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,6 +595,13 @@ impl PartialEq<&str> for CodedError {
     fn eq(&self, other: &&str) -> bool {
         self.message == *other
     }
+}
+
+/// `confirmRecoveryWords()`: the backup state after the words are erased.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WordsConfirmed {
+    pub words_backup: WordsBackup,
 }
 
 /// `ensureVault()`: the vault this device now keeps, and whether the node must reopen on it.

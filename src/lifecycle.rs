@@ -241,6 +241,13 @@ where
             request(params, app, |app, request| app.identity(request)),
         ),
         "ensureVault" => beside(method, Ok(boxed(app, |app| app.ensure_vault()))),
+        "recoveryWords" => beside(method, Ok(boxed(app, |app| app.recovery_words()))),
+        "confirmRecoveryWords" => beside(
+            method,
+            request(params, app, |app, request| {
+                app.confirm_recovery_words(request)
+            }),
+        ),
         "vaultStatus" => beside(method, Ok(boxed(app, |app| app.vault_status()))),
         "vaultLock" => beside(method, Ok(boxed(app, |app| app.vault_lock()))),
         "vaultAddSlot" => beside(method, Ok(boxed(app, |app| app.vault_add_slot(params)))),

@@ -46,6 +46,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": false,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [
@@ -92,6 +93,7 @@
             "writable": false,
             "guest": false,
             "mnemonicSet": false,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -125,6 +127,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": false,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -163,6 +166,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -180,6 +184,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -195,7 +200,7 @@
           "ok": []
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {}\n}\n",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"<sealed>\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -206,12 +211,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -242,6 +249,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -260,12 +268,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -296,6 +306,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -314,12 +325,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
       }
     },
     {
@@ -453,6 +466,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": false,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -475,12 +489,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": false,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -529,6 +545,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": false,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -537,7 +554,8 @@
         "accessKeys": {
           "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-        }
+        },
+        "words": null
       }
     },
     {
@@ -591,6 +609,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -611,6 +630,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -618,7 +638,8 @@
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:1:5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -645,6 +666,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -665,6 +687,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -672,7 +695,8 @@
           "epochKey": "327f5961e828c865d53ef17221fea8f7d12c8e7c2fb3c64d590dd3f2048b1f95",
           "accessUri": "peartube://access/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3:327f5961e828c865d53ef17221fea8f7d12c8e7c2fb3c64d590dd3f2048b1f95"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -695,6 +719,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -714,6 +739,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -734,6 +760,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -741,7 +768,8 @@
           "epochKey": "94ebe4da19e82595202b4a37c875fc2135f66a34544f67d09d93d6109d5d5a60",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:4:94ebe4da19e82595202b4a37c875fc2135f66a34544f67d09d93d6109d5d5a60"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -766,6 +794,7 @@
             "writable": false,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -784,12 +813,14 @@
           "writable": false,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 2
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -811,6 +842,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -833,12 +865,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -869,6 +903,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -891,12 +926,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -928,12 +965,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -1010,6 +1049,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -1042,6 +1082,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1049,7 +1090,8 @@
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:1:5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -1086,6 +1128,7 @@
             "writable": false,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -1116,6 +1159,7 @@
           "writable": false,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1123,7 +1167,8 @@
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:1:5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -1159,7 +1204,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {}\n}\n",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9\",\n    \"sealedWords\": \"<sealed>\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1170,12 +1215,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -1254,6 +1301,7 @@
           "writable": false,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1261,7 +1309,8 @@
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:1:5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -1305,6 +1354,7 @@
             "writable": false,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -1339,6 +1389,7 @@
           "writable": false,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1346,7 +1397,8 @@
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:1:5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -1403,6 +1455,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -1432,6 +1485,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1439,7 +1493,8 @@
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:1:5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -1478,6 +1533,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -1511,6 +1567,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1518,7 +1575,8 @@
           "epochKey": "ad3656d33baf6c74883f558088e5565ee08cfa775a91b21c97be74e61f23fe60",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:5:ad3656d33baf6c74883f558088e5565ee08cfa775a91b21c97be74e61f23fe60"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -1560,6 +1618,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": false,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1567,7 +1626,8 @@
         },
         "accessKeys": {
           "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:2": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
-        }
+        },
+        "words": null
       }
     },
     {
@@ -1609,6 +1669,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": false,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1616,7 +1677,8 @@
         },
         "accessKeys": {
           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-        }
+        },
+        "words": null
       }
     },
     {
@@ -1664,6 +1726,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": false,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1672,7 +1735,8 @@
         "accessKeys": {
           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
-        }
+        },
+        "words": null
       }
     },
     {
@@ -1871,7 +1935,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}\n",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  },\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"<sealed>\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1882,6 +1946,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1890,7 +1955,8 @@
         "accessKeys": {
           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
           "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
-        }
+        },
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -1930,6 +1996,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": false,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -1937,7 +2004,8 @@
         },
         "accessKeys": {
           "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:7": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        }
+        },
+        "words": null
       }
     },
     {
@@ -1962,7 +2030,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {}\n}\n",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"<sealed>\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1973,12 +2041,253 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+      }
+    },
+    {
+      "name": "saved phrase: words shown, then erased by a confirmed backup",
+      "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "mnemonic": null,
+      "masterSeed": null,
+      "channel": {
+        "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "steps": [
+        {
+          "op": "save",
+          "ok": null
+        },
+        {
+          "op": "recoveryWords",
+          "ok": {
+            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "channelKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
+            "accountKey": "7b762e5c18f6851383328bfc0a610f1a65eeee221d4552cd626049bfde22549e"
+          }
+        },
+        {
+          "op": "confirmRecoveryWords",
+          "phrase": "legal winner thank year wave sausage worth useful legal winner thank yellow",
+          "err": "These recovery words are not for this account"
+        },
+        {
+          "op": "confirmRecoveryWords",
+          "phrase": "",
+          "err": "These recovery words are not for this account"
+        },
+        {
+          "op": "identity",
+          "ok": {
+            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "founded": "",
+            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "role": null,
+            "writable": true,
+            "guest": false,
+            "mnemonicSet": true,
+            "wordsBackup": "needed",
+            "vaultConfigured": false,
+            "vaultLocked": false,
+            "writers": [],
+            "epoch": 1
+          }
+        },
+        {
+          "op": "confirmRecoveryWords",
+          "phrase": "  ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABOUT ",
+          "ok": {
+            "wordsBackup": "confirmed"
+          }
+        },
+        {
+          "op": "recoveryWords",
+          "err": "This device holds no recovery words for this account"
+        },
+        {
+          "op": "identity",
+          "ok": {
+            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "founded": "",
+            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "role": null,
+            "writable": true,
+            "guest": false,
+            "mnemonicSet": true,
+            "wordsBackup": "confirmed",
+            "vaultConfigured": false,
+            "vaultLocked": false,
+            "writers": [],
+            "epoch": 1
+          }
+        }
+      ],
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"\"\n  }\n}\n",
+      "finalMode": "600",
+      "reloadedView": {
+        "view": {
+          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "founded": "",
+          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "role": null,
+          "writable": true,
+          "guest": false,
+          "mnemonicSet": true,
+          "wordsBackup": "confirmed",
+          "vaultConfigured": false,
+          "vaultLocked": false,
+          "writers": [],
+          "epoch": 1
+        },
+        "accessKeys": {},
+        "words": null
+      }
+    },
+    {
+      "name": "seed-only account holds no words, and its owner can still confirm them",
+      "initial": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "mnemonic": null,
+      "masterSeed": null,
+      "channel": {
+        "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "steps": [
+        {
+          "op": "recoveryWords",
+          "err": "This device holds no recovery words for this account"
+        },
+        {
+          "op": "identity",
+          "ok": {
+            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "founded": "",
+            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "role": null,
+            "writable": true,
+            "guest": false,
+            "mnemonicSet": true,
+            "wordsBackup": "unknown",
+            "vaultConfigured": false,
+            "vaultLocked": false,
+            "writers": [],
+            "epoch": 1
+          }
+        },
+        {
+          "op": "confirmRecoveryWords",
+          "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "ok": {
+            "wordsBackup": "confirmed"
+          }
+        },
+        {
+          "op": "identity",
+          "ok": {
+            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "founded": "",
+            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "role": null,
+            "writable": true,
+            "guest": false,
+            "mnemonicSet": true,
+            "wordsBackup": "confirmed",
+            "vaultConfigured": false,
+            "vaultLocked": false,
+            "writers": [],
+            "epoch": 1
+          }
+        }
+      ],
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"\"\n  }\n}\n",
+      "finalMode": "600",
+      "reloadedView": {
+        "view": {
+          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "founded": "",
+          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "role": null,
+          "writable": true,
+          "guest": false,
+          "mnemonicSet": true,
+          "wordsBackup": "confirmed",
+          "vaultConfigured": false,
+          "vaultLocked": false,
+          "writers": [],
+          "epoch": 1
+        },
+        "accessKeys": {},
+        "words": null
+      }
+    },
+    {
+      "name": "words of one account are not shown for another",
+      "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "mnemonic": null,
+      "masterSeed": null,
+      "channel": {
+        "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "steps": [
+        {
+          "op": "save",
+          "ok": null
+        },
+        {
+          "op": "claim",
+          "phrase": "legal winner thank year wave sausage worth useful legal winner thank yellow",
+          "ok": {
+            "claimed": false,
+            "reopenNeeded": true,
+            "channel": "45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9"
+          }
+        },
+        {
+          "op": "recoveryWords",
+          "err": "This device holds no recovery words for this account"
+        },
+        {
+          "op": "identity",
+          "ok": {
+            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "founded": "",
+            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "role": null,
+            "writable": true,
+            "guest": false,
+            "mnemonicSet": true,
+            "wordsBackup": "unknown",
+            "vaultConfigured": false,
+            "vaultLocked": false,
+            "writers": [],
+            "epoch": 1
+          }
+        }
+      ],
+      "finalFile": "{\n  \"masterSeed\": \"bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"<sealed>\"\n  }\n}\n",
+      "finalMode": "600",
+      "reloadedView": {
+        "view": {
+          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "founded": "",
+          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "role": null,
+          "writable": true,
+          "guest": false,
+          "mnemonicSet": true,
+          "wordsBackup": "unknown",
+          "vaultConfigured": false,
+          "vaultLocked": false,
+          "writers": [],
+          "epoch": 1
+        },
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -2009,6 +2318,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -2022,7 +2332,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n  \"formerFounded\": [],\n  \"accessKeys\": {}\n}\n",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"<sealed>\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2033,6 +2343,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -2040,7 +2351,8 @@
           "epochKey": "aebfc88176259cc5c302daa63f16b774d8fb4b64534a7d1f495013d566e6d0db",
           "accessUri": "peartube://access/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1:aebfc88176259cc5c302daa63f16b774d8fb4b64534a7d1f495013d566e6d0db"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     },
     {
@@ -2077,6 +2389,7 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -2084,7 +2397,8 @@
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:1:5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -2110,6 +2424,7 @@
             "writable": true,
             "guest": false,
             "mnemonicSet": false,
+            "wordsBackup": "unknown",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -2132,12 +2447,14 @@
           "writable": true,
           "guest": false,
           "mnemonicSet": false,
+          "wordsBackup": "unknown",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": null
       }
     },
     {
@@ -2163,6 +2480,7 @@
             "writable": false,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -2186,6 +2504,7 @@
             "writable": false,
             "guest": false,
             "mnemonicSet": true,
+            "wordsBackup": "needed",
             "vaultConfigured": false,
             "vaultLocked": false,
             "writers": [],
@@ -2195,7 +2514,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"formerFounded\": [],\n  \"accessKeys\": {}\n}\n",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n    \"sealedWords\": \"<sealed>\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2206,6 +2525,7 @@
           "writable": false,
           "guest": false,
           "mnemonicSet": true,
+          "wordsBackup": "needed",
           "vaultConfigured": false,
           "vaultLocked": false,
           "writers": [],
@@ -2213,7 +2533,8 @@
           "epochKey": "ff565177b2ae462491f533ba6504de5504a24e8863a273a4f2460ca3fabbecc7",
           "accessUri": "peartube://access/e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395:9:ff565177b2ae462491f533ba6504de5504a24e8863a273a4f2460ca3fabbecc7"
         },
-        "accessKeys": {}
+        "accessKeys": {},
+        "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
       }
     }
   ]

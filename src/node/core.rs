@@ -46,6 +46,21 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// A refusal to show or erase the recovery words, with the app's `code` and `status`.
+fn words_error(error: crate::identity::IdentityError) -> CodedError {
+    if error.message() == "vault_locked" {
+        return CodedError::vault_locked();
+    }
+    CodedError {
+        code: error.code().map(str::to_owned),
+        status: match error.code() {
+            Some("no_recovery_words") => 404,
+            _ => 400,
+        },
+        message: error.message().to_owned(),
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3860,6 +3875,33 @@ impl Node for CoreNode {
             account_key,
             owner_public_key,
             reopen_needed,
+        })
+    }
+
+    async fn recovery_words(&self) -> Result<RecoveryPhrase, CodedError> {
+        let guard = self.inner.identity.lock().await;
+        let identity = guard
+            .as_ref()
+            .ok_or_else(|| CodedError::new("Identity unavailable"))?;
+        let (mnemonic, vault) = identity.recovery_words().map_err(words_error)?;
+        Ok(RecoveryPhrase {
+            mnemonic,
+            channel_key: vault.channel_key.clone(),
+            account_key: vault.account_key.clone(),
+        })
+    }
+
+    async fn confirm_recovery_words(&self, mnemonic: &str) -> Result<WordsConfirmed, CodedError> {
+        let mut guard = self.inner.identity.lock().await;
+        let identity = guard
+            .as_mut()
+            .ok_or_else(|| CodedError::new("Identity unavailable"))?;
+        identity
+            .confirm_recovery_words(mnemonic)
+            .map_err(words_error)?;
+        self.inner.refresh_from(identity);
+        Ok(WordsConfirmed {
+            words_backup: identity.words_backup(),
         })
     }
 

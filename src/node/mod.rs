@@ -287,6 +287,19 @@ pub trait Node: Send + Sync + 'static {
     fn ensure_vault(&self) -> impl Future<Output = Result<EnsuredVault, CodedError>> + Send {
         async { Err(CodedError::new("Vault is not available")) }
     }
+    /// `node.recoveryWords()`: the 12 words this device still keeps for its account.
+    fn recovery_words(&self) -> impl Future<Output = Result<RecoveryPhrase, CodedError>> + Send {
+        async { Err(CodedError::new("Vault is not available")) }
+    }
+
+    /// `node.confirmRecoveryWords({ mnemonic })`: erases them once the person gives them back.
+    fn confirm_recovery_words(
+        &self,
+        _mnemonic: &str,
+    ) -> impl Future<Output = Result<WordsConfirmed, CodedError>> + Send {
+        async { Err(CodedError::new("Vault is not available")) }
+    }
+
     fn vault_status(&self) -> impl Future<Output = VaultStatus> + Send {
         async {
             VaultStatus {

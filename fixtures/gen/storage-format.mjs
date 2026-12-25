@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { APP, load, outFile } from './app.mjs'
 
 const { createIdentity } = await load('src/node/identity.js')
+const { mnemonicToMasterSeed } = await load('src/mnemonic.js')
 const { decryptVaultPayload } = await load('src/vault.js')
 const table = JSON.parse(readFileSync(join(APP, 'test/fixtures/storage-format.json'), 'utf8'))
 const HEX64 = /^[0-9a-f]{64}$/
@@ -58,7 +59,15 @@ async function mismatch (c) {
         id.unlockVault({ rawKeyHex: c.enrollKey })
       }
       id.saveIdentity()
-      const saved = readJson(dir, 'identity.json')
+      const { recovery, ...saved } = readJson(dir, 'identity.json')
+      if (expect.recoveryWords) {
+        // A seal differs on each write, so a second engine opens it from the file.
+        const words = createIdentity({ storage: dir, vaultKey: c.vaultKey || null }).recoveryWords().mnemonic
+        const own = expect.recoveryWords === 'minted'
+          ? mnemonicToMasterSeed(words).toString('hex') === saved.masterSeed
+          : words === expect.recoveryWords
+        if (!own || recovery.channelKey !== vault.channelKey) return 'other recovery words'
+      } else if (!same(recovery, expect.recovery)) return `recovery is ${JSON.stringify(recovery)}`
       const minted = expect.channelKey === 'minted'
       if (minted ? !HEX64.test(vault.channelKey) : vault.channelKey !== expect.channelKey) return 'another channel key'
       if (minted && !HEX64.test(saved.masterSeed)) return 'no minted seed'

@@ -9,7 +9,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use peartube_native::identity::{Channel, Identity, IdentityContext};
+use peartube_native::identity::{Channel, Identity, IdentityContext, WordsBackup};
+use peartube_native::mnemonic::{derive_identity, seal_for_public_key};
 use serde_json::{Map, Value, json};
 
 const FIXTURES: &str = include_str!("../fixtures/identity-reference.json");
@@ -218,6 +219,20 @@ fn run_step(
                 "masterSeed": vault.master_seed_hex(),
             }))
         }
+        "recoveryWords" => identity
+            .recovery_words()
+            .map(|(mnemonic, vault)| {
+                json!({
+                    "mnemonic": mnemonic,
+                    "channelKey": vault.channel_key,
+                    "accountKey": vault.account_key,
+                })
+            })
+            .map_err(|error| error.message().to_owned()),
+        "confirmRecoveryWords" => identity
+            .confirm_recovery_words(step["phrase"].as_str().expect("phrase"))
+            .map(|()| json!({ "wordsBackup": identity.words_backup() }))
+            .map_err(|error| error.message().to_owned()),
         "save" => identity
             .save_identity()
             .map(|()| Value::Null)
@@ -244,6 +259,18 @@ fn run_step(
     }
 }
 
+/// `identity.json` with its seal replaced as the generator does: a seal differs on each write.
+fn without_seal(file: &str) -> String {
+    const KEY: &str = "\"sealedWords\": \"";
+    match file.split_once(KEY) {
+        Some((head, tail)) if !tail.starts_with('"') => {
+            let (_, rest) = tail.split_once('"').expect("closed string");
+            format!("{head}{KEY}<sealed>\"{rest}")
+        }
+        _ => file.to_owned(),
+    }
+}
+
 /// A restart reads the file Rust wrote: the same view the app gets from its own file.
 fn reloaded(dir: &Path, case: &Value) -> Value {
     let (opened, _) = open(dir, case);
@@ -252,6 +279,8 @@ fn reloaded(dir: &Path, case: &Value) -> Value {
     json!({
         "view": view,
         "accessKeys": Value::Object(identity.access_keys().clone()),
+        "words": (view["wordsBackup"] == "needed")
+            .then(|| identity.recovery_words().expect("recovery words").0),
     })
 }
 
@@ -298,7 +327,7 @@ fn identity_files_match_byte_for_byte() {
         match case["finalFile"].as_str() {
             Some(expected) => {
                 assert_eq!(
-                    fs::read_to_string(&file).expect("written identity.json"),
+                    without_seal(&fs::read_to_string(&file).expect("written identity.json")),
                     expected,
                     "case {index} {name}: file"
                 );
@@ -383,7 +412,6 @@ fn rust_written_identity_files_load_in_js() {
 
 #[test]
 fn master_seed_only_storage_and_legacy_vault_migration() {
-    use peartube_native::mnemonic::derive_identity;
     use peartube_native::vault::{VaultManager, VaultMetadata};
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -484,4 +512,62 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         .expect("decrypt migrated vault");
     assert_eq!(decrypted["masterSeed"], expected_seed);
     assert!(decrypted.get("mnemonic").is_none());
+
+    // The words left the payload sealed: a locked vault says they need a backup and gives nothing.
+    let (words, _) = vid.recovery_words().expect("words of the legacy vault");
+    assert_eq!(words, PHRASE);
+    vid.lock_vault();
+    assert_eq!(vid.words_backup(), WordsBackup::Needed);
+    assert_eq!(vid.recovery_words().unwrap_err().message(), "vault_locked");
+    assert_eq!(
+        vid.confirm_recovery_words(PHRASE).unwrap_err().message(),
+        "vault_locked"
+    );
+}
+
+const WORDS: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+/// Opens the account of [`WORDS`] from an `identity.json` in `dir` that holds `sealed` for it.
+fn open_with_sealed(dir: &Path, sealed: &str) -> Identity<MockChannel> {
+    let own = derive_identity(WORDS).expect("derive");
+    let seal = seal_for_public_key(sealed.as_bytes(), &own.seal_public_key_hex).expect("seal");
+    let file = json!({
+        "masterSeed": own.master_seed_hex(),
+        "recovery": { "channelKey": own.channel_key, "sealedWords": seal },
+    });
+    fs::write(dir.join("identity.json"), file.to_string()).expect("identity.json");
+    Identity::new(IdentityContext {
+        storage: dir.to_path_buf(),
+        mnemonic: None,
+        master_seed: None,
+        vault_key: None,
+        best_effort_vault_key: false,
+        guest: false,
+        channel: MockChannel::from_config(&json!({ "primaryKey": own.channel_key })),
+    })
+    .expect("open")
+}
+
+#[test]
+fn words_another_program_sealed_to_this_account_are_not_shown() {
+    const OTHER: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    for (sealed, shown) in [(WORDS, true), (OTHER, false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = open_with_sealed(dir.path(), sealed);
+        assert_eq!(id.recovery_words().is_ok(), shown, "{sealed}");
+    }
+}
+
+#[test]
+fn a_confirm_that_cannot_be_saved_keeps_the_words() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut id = open_with_sealed(dir.path(), WORDS);
+    // A folder in the place of the file: every save fails, also for root.
+    let file = dir.path().join("identity.json");
+    fs::rename(&file, dir.path().join("kept")).expect("move the file away");
+    fs::create_dir(&file).expect("block the path");
+    id.confirm_recovery_words(WORDS)
+        .expect_err("the save must fail");
+    assert_eq!(id.words_backup(), WordsBackup::Needed);
+    assert_eq!(id.recovery_words().expect("words").0, WORDS);
 }

@@ -32,7 +32,7 @@ use crate::node::api::{
     PinResult, PublicVaultSlot, ReceiverStart, Reciprocity, ReclaimLegacyStorageResult,
     RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec, StagedCopiesResult, Status,
     StorageBreakdownOptions, Swarm, VaultRemoveSlotResult, VaultSealPendingResult,
-    VaultSetupResult, VaultStatus, VaultUnlockResult,
+    VaultSetupResult, VaultStatus, VaultUnlockResult, WordsConfirmed,
 };
 use crate::protocol::{self, ParsedUri};
 use crate::suspend::{Lifecycle, Parker, Suspension};
@@ -358,6 +358,13 @@ impl Default for MigrateLocalLibraryRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct GenerateRecoveryPhraseRequest {
     pub word_count: Option<usize>,
+}
+
+/// `confirmRecoveryWords`.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ConfirmRecoveryWordsRequest {
+    pub mnemonic: String,
 }
 
 /// `claimDevice`.
@@ -2255,6 +2262,30 @@ where
         let outbox = self.outbox();
         async move {
             let res = Box::pin(node?.ensure_vault()).await.map_err(String::from)?;
+            outbox.update();
+            Ok(res)
+        }
+    }
+
+    /// `recoveryWords`: the 12 words this device still keeps, for one screen to show.
+    pub fn recovery_words(
+        &self,
+    ) -> impl Future<Output = Result<RecoveryPhrase, String>> + Send + 'static {
+        let node = self.current();
+        async move { Box::pin(node?.recovery_words()).await.map_err(String::from) }
+    }
+
+    /// `confirmRecoveryWords`: erases those words once the person gives them back.
+    pub fn confirm_recovery_words(
+        &self,
+        request: ConfirmRecoveryWordsRequest,
+    ) -> impl Future<Output = Result<WordsConfirmed, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.confirm_recovery_words(&request.mnemonic))
+                .await
+                .map_err(String::from)?;
             outbox.update();
             Ok(res)
         }
@@ -5093,6 +5124,8 @@ mod suspend_tests {
                         "remove",
                         "identity",
                         "ensureVault",
+                        "recoveryWords",
+                        "confirmRecoveryWords",
                         "vaultStatus",
                         "vaultSetup",
                         "vaultUnlock",

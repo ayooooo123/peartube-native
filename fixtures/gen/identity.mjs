@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { load, outFile } from './app.mjs'
 
 const { createIdentity } = await load('src/node/identity.js')
-const { deriveIdentity, formatAccessUri } = await load('src/mnemonic.js')
+const { deriveIdentity, formatAccessUri, mnemonicToMasterSeed } = await load('src/mnemonic.js')
 const { cleanText } = await load('src/protocol.js')
 
 // The slice of ctx.channel identity.js reads, with the appended ops recorded.
@@ -34,6 +34,13 @@ function channelOf (config = {}) {
   }
 }
 
+/** What a restart gets from the file, the words that its seal holds included. */
+async function restartView (id) {
+  const view = await id.identity()
+  const words = view.wordsBackup === 'needed' ? id.recoveryWords().mnemonic : null
+  return { view, accessKeys: Object.fromEntries(id.accessKeys), words }
+}
+
 function open (storage, mnemonic, channel, masterSeed = null) {
   const id = createIdentity({ storage, mnemonic, masterSeed, onUpdate () {} })
   async function finalizeClaim (nextVault, alias = '') {
@@ -49,6 +56,8 @@ function open (storage, mnemonic, channel, masterSeed = null) {
   return {
     get idVault () { return id.idVault },
     ensureVault: () => id.ensureVault(),
+    recoveryWords: () => id.recoveryWords(),
+    confirmRecoveryWords: req => id.confirmRecoveryWords(req),
     foundedKey: () => id.foundedKey(),
     markFounded: key => id.markFounded(key),
     accessKeys: id.accessKeys,
@@ -91,7 +100,7 @@ if (process.argv[2] === 'verify') {
   let failed = 0
   for (const entry of cases) {
     const id = open(entry.dir, entry.mnemonic, channelOf(entry.channel), entry.masterSeed ?? null)
-    const value = { view: await id.identity(), accessKeys: Object.fromEntries(id.accessKeys) }
+    const value = await restartView(id)
     if (JSON.stringify(value) !== JSON.stringify(entry.value)) {
       failed++
       console.error('mismatch', entry.dir)
@@ -131,6 +140,8 @@ async function runStep (id, mock, step) {
       const vault = id.ensureVault()
       return { channelKey: vault.channelKey, ownerPublicKey: vault.ownerPublicKey, masterSeed: vault.masterSeedHex() }
     }
+    case 'recoveryWords': return id.recoveryWords()
+    case 'confirmRecoveryWords': return id.confirmRecoveryWords({ mnemonic: step.phrase })
     case 'save': id.saveIdentity(); return null
     case 'foundedKey': return id.foundedKey()
     case 'markFounded': id.markFounded(step.key); return null
@@ -173,13 +184,11 @@ async function fileCase (name, { initial = null, mnemonic = null, masterSeed = n
   }
   const file = join(dir, 'identity.json')
   if (existsSync(file)) {
-    entry.finalFile = readFileSync(file, 'utf8')
+    // A seal differs on each write; the `recoveryWords` steps and the reloaded view show what it holds.
+    entry.finalFile = readFileSync(file, 'utf8').replace(/("sealedWords": ")[0-9a-f]+"/, '$1<sealed>"')
     entry.finalMode = (statSync(file).mode & 0o777).toString(8)
     const restarted = open(dir, mnemonic, channelOf(channel), masterSeed)
-    entry.reloadedView = {
-      view: await restarted.identity(),
-      accessKeys: Object.fromEntries(restarted.accessKeys)
-    }
+    entry.reloadedView = await restartView(restarted)
   }
   files.push(entry)
   rmSync(dir, { recursive: true })
@@ -553,6 +562,43 @@ await fileCase('ensure vault returns the saved one', {
   initial: JSON.stringify({ mnemonic: MN12, founded: '', accessKeys: {} }, null, 2),
   channel: { primaryKey: K },
   steps: [{ op: 'ensureVault' }, { op: 'save' }]
+})
+
+await fileCase('saved phrase: words shown, then erased by a confirmed backup', {
+  initial: JSON.stringify({ mnemonic: MN12, founded: '', accessKeys: {} }, null, 2),
+  channel: { primaryKey: K },
+  steps: [
+    { op: 'save' },
+    { op: 'recoveryWords' },
+    { op: 'confirmRecoveryWords', phrase: MN_OTHER },
+    { op: 'confirmRecoveryWords', phrase: '' },
+    { op: 'identity' },
+    { op: 'confirmRecoveryWords', phrase: `  ${MN12.toUpperCase()} ` },
+    { op: 'recoveryWords' },
+    { op: 'identity' }
+  ]
+})
+
+await fileCase('seed-only account holds no words, and its owner can still confirm them', {
+  initial: JSON.stringify({ masterSeed: mnemonicToMasterSeed(MN12).toString('hex'), founded: '', accessKeys: {} }, null, 2),
+  channel: { primaryKey: K },
+  steps: [
+    { op: 'recoveryWords' },
+    { op: 'identity' },
+    { op: 'confirmRecoveryWords', phrase: MN12 },
+    { op: 'identity' }
+  ]
+})
+
+await fileCase('words of one account are not shown for another', {
+  initial: JSON.stringify({ mnemonic: MN12, founded: '', accessKeys: {} }, null, 2),
+  channel: { primaryKey: K },
+  steps: [
+    { op: 'save' },
+    { op: 'claim', phrase: MN_OTHER },
+    { op: 'recoveryWords' },
+    { op: 'identity' }
+  ]
 })
 
 await fileCase('mark founded', {

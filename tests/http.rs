@@ -384,6 +384,7 @@ fn identity(_reveal: bool) -> Identity {
         writable: true,
         guest: false,
         mnemonic_set: true,
+        words_backup: WordsBackup::Needed,
         vault_configured: None,
         vault_locked: None,
         writers: vec![Writer {
