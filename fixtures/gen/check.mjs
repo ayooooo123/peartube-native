@@ -67,6 +67,16 @@ if (!readFileSync(join(APP, schema)).equals(readFileSync(join(root, schema)))) {
   process.exit(1)
 }
 
+// The Rust account queue runs the app's own cases.
+const queueCases = 'account-queue.json'
+const appQueueCases = join(APP, 'test/fixtures', queueCases)
+if (!existsSync(appQueueCases)) {
+  console.log(`note: the app at JS_REF does not have test/fixtures/${queueCases} yet; not compared`)
+} else if (!readFileSync(appQueueCases).equals(readFileSync(join(fixtures, queueCases)))) {
+  console.error(`DIFF fixtures/${queueCases}: differs from the app's test/fixtures/${queueCases}`)
+  process.exit(1)
+}
+
 const uncovered = readdirSync(fixtures)
   .filter(name => name.endsWith('-reference.json'))
   .filter(name => !sources.some(source => source.file === name))
