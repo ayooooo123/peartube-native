@@ -52,7 +52,7 @@ async fn publish(node: &CoreNode, id: &str) {
         expected_size: None,
         extra: serde_json::Map::new(),
     };
-    node.publish(meta, NodeSource::bytes(&[7; 9000]))
+    node.publish(meta, NodeSource::bytes([7; 9000]))
         .await
         .expect("publish");
 }
