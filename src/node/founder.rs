@@ -89,11 +89,30 @@ async fn signs_or_repair(
     unproven: impl Future<Output = Result<bool, String>> + Send,
 ) -> Result<bool, String> {
     // `storeSignsGenesis` in `src/node/founder.js`: only a record that names the genesis core itself
-    // lets this store found the base. A missing record, or one that names another log, decides
-    // nothing here, and the JS twin writes nothing in that case either.
+    // lets this store found the base. A record that names another log decides nothing here, and the
+    // JS twin writes nothing then either.
     match genesis.user_data(LOCAL).map_err(text)? {
         Some(local) if local[..] == key[..] => {}
-        _ => return Ok(false),
+        Some(_) => return Ok(false),
+        // No record. The JS corestore keeps no signer for a log that a faulty start opened by key,
+        // so its Autobee falls back to an own log; ours keeps the signer, and Autobee would take
+        // that writable genesis core as this store's local writer. Record the own log that refers to
+        // this base instead, as the repair below does, and decide nothing: the JS writes nothing
+        // here, and a store with no own log of its own keeps the core Autobee would have taken.
+        None => {
+            if genesis.writable() {
+                let joined = joined_log(store, namespaces, key).await?;
+                if let Some(own) = joined {
+                    genesis
+                        .set_user_data(LOCAL, Some(&own))
+                        .await
+                        .map_err(text)?;
+                    // `logger.event('warn', 'channel', 'own log restored', { joined: true })`.
+                    eprintln!("channel own log restored: joined=true");
+                }
+            }
+            return Ok(false);
+        }
     }
     if genesis.user_data(CREATED).map_err(text)?.is_some() {
         return Ok(true);
@@ -347,8 +366,7 @@ mod tests {
         }
     }
 
-    /// A record is what the JS twin repairs. Without one the store founds nothing here, and the port
-    /// writes no record the JS twin would not write.
+    /// A record is what the JS twin repairs, and without one the store founds nothing here.
     #[tokio::test]
     async fn a_saved_key_pair_without_a_record_proves_nothing() {
         let (_dir, store) = store();
@@ -365,6 +383,19 @@ mod tests {
             .close();
         assert_eq!(signs(&store, followed).await, Ok(false));
         assert_eq!(record(&store, followed).await, None);
+    }
+
+    /// The signer this port keeps for a base a faulty start opened by key would make Autobee take
+    /// that core as the local writer; the own log that refers to the base is recorded instead. The
+    /// store still signs nothing.
+    #[tokio::test]
+    async fn a_saved_key_pair_without_a_record_keeps_the_joined_own_log() {
+        let (_dir, store) = store();
+        let key = genesis(&store, 1).await;
+        let own = joined(&store, &format!("channel:{}", hex_encode(&key)), key, 1).await;
+        assert_eq!(signs(&store, key).await, Ok(false));
+        assert_eq!(record(&store, key).await, Some(own.to_vec()));
+        assert_eq!(signs(&store, key).await, Ok(false));
     }
 
     #[tokio::test]
