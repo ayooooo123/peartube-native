@@ -89,7 +89,8 @@ async fn other_process() {
         let node = open(&dir.join("node"), false).await.expect("open node/");
         println!("held");
         let old = old_of(&dir).display().to_string();
-        let _ = node.reclaim_legacy_storage(vec![old], None).await;
+        let copied = node.reclaim_legacy_storage(vec![old], None).await;
+        copied.expect("copy");
         node.close().await.expect("close");
         return;
     }
@@ -172,7 +173,9 @@ async fn copy(root: &Path) -> Vec<&'static str> {
     let node = open(&root.join("node"), false).await.expect("open node/");
     let old = old_of(root).display().to_string();
     // An old folder that is in use or not whole reports an error and waits for a later start.
-    let _ = node.reclaim_legacy_storage(vec![old], None).await;
+    if let Err(error) = node.reclaim_legacy_storage(vec![old], None).await {
+        eprintln!("copy: {error}");
+    }
     let found = titles(&node).await;
     node.close().await.expect("close");
     found
