@@ -4,7 +4,7 @@
 //! Never attached to public `store.replicate(conn)`; replicates ONLY over peers that mutually
 //! authenticate with `accountAuthKey` over `peartube/account-auth/v1`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -25,9 +25,8 @@ use zeroize::Zeroize;
 use super::network::{ConnectionHandle, Network};
 use crate::account_apply::{
     AccountApply, SlotViewRecord, account_topic, compute_account_auth_mac, decrypt_account_value,
-    derive_account_slot_key, encrypt_account_value,
 };
-use crate::app_settings::js_number;
+use crate::account_queue::{WaitingRows, entry_time};
 use crate::control_channel::{
     Control, ControlHandlers, OpenHandler, RequestHandler, ServeHandle, Spec, open_channel,
     serve_channel,
@@ -36,16 +35,19 @@ use crate::control_protocol::Body;
 use crate::mnemonic::Identity as VaultIdentity;
 use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64};
 use crate::traffic::Connection as _;
-use crate::vault::SealedPending;
+use crate::vault::{SealedPending, VaultSealPendingResult};
 use crate::wire::peartube::{
     AccountAuthAck, AccountAuthChallenge, AccountAuthConfirm, AccountAuthHello,
 };
+
+mod write;
 
 const APPLIED_TIMEOUT: Duration = Duration::from_secs(1);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_POLL: Duration = Duration::from_millis(250);
 /// `appendOp`: the longest wait for an appended op to reach this device's log.
 const WRITE_LIMIT: Duration = Duration::from_secs(15);
+const NOT_DURABLE: &str = "Timed out waiting for account write to index";
 const ACCOUNT_LAN_TOPIC_ID: &str = "account:sync";
 
 static ACCOUNT_AUTH_SPEC: Spec = Spec {
@@ -79,21 +81,6 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-fn json_u64(value: Option<&Value>) -> Option<u64> {
-    let v = value?;
-    match v {
-        Value::Number(n) => n
-            .as_f64()
-            .filter(|f| f.is_finite() && *f >= 0.0)
-            .map(|f| f.floor() as u64),
-        Value::String(s) => {
-            let n = js_number(s);
-            (n.is_finite() && n >= 0.0).then_some(n.floor() as u64)
-        }
-        _ => None,
-    }
 }
 
 /// `openUnlocked`'s namespace: the legacy `account` namespace while its `local` core belongs to
@@ -180,11 +167,19 @@ pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String)
     Ok((local_hex, has_local, ref_hex))
 }
 
-/// What a put or a delete wrote.
-struct Written {
-    slot_key: String,
+/// One decrypted record of the account view.
+struct AccountRecord {
+    value: Value,
     rev: u64,
     ts: u64,
+    writer: String,
+}
+
+/// The decrypted records and the deletes of the account view, by logical key.
+#[derive(Default)]
+struct AccountMaps {
+    records: BTreeMap<String, AccountRecord>,
+    tombstones: Map<String, Value>,
 }
 
 /// `accountSyncStatus()` reply shape.
@@ -200,25 +195,32 @@ pub struct AccountSyncStatus {
     pub last_sync_at: u64,
 }
 
-/// `accountPut()` reply shape.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountPutResult {
+/// `accountPut()` and `accountDelete()` reply shape. A stored write has `slot_key`, `rev` and `ts`;
+/// one that waits for the account is `queued`; one that changes nothing is `skipped`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AccountWriteResult {
     pub key: String,
-    pub slot_key: String,
-    pub rev: u64,
-    pub ts: u64,
-}
-
-/// `accountDelete()` reply shape.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountDeleteResult {
-    pub key: String,
-    pub slot_key: String,
-    pub rev: u64,
-    pub ts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rev: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_count: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `accountClaimDevice()` reply shape.
@@ -233,6 +235,14 @@ pub struct AccountClaimResult {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountState {
+    /// Watch rows up to this time are cleared, and rows with exactly a time in the list.
+    #[serde(default)]
+    pub watch_cleared_at: u64,
+    #[serde(default)]
+    pub watch_cleared_times: Vec<u64>,
+    /// A clear made here still waits for the account.
+    #[serde(default)]
+    pub watch_clear_waiting: bool,
     pub sources: Vec<Value>,
     #[serde(default)]
     pub meta_sources: Vec<Value>,
@@ -289,6 +299,15 @@ pub trait AccountHost: Send + Sync + 'static {
     fn sealed_pending(&self) -> BoxFuture<'static, Vec<SealedPending>>;
     /// `clearSealedPending(lines)`.
     fn clear_sealed_pending(&self, lines: Vec<String>) -> BoxFuture<'static, ()>;
+    /// `sealPending(record)`: the record is on disk when this returns.
+    fn seal_pending(
+        &self,
+        record: Value,
+    ) -> BoxFuture<'static, Result<VaultSealPendingResult, String>>;
+    /// The number of lines in the sealed queue.
+    fn pending_count(&self) -> BoxFuture<'static, usize>;
+    /// The seal key of the identity, also while its vault is locked; empty without one.
+    fn seal_public_key(&self) -> BoxFuture<'static, String>;
 }
 
 /// `scheduleFlush`: one flush of the sealed queue at a time; a request during it runs it again.
@@ -345,6 +364,12 @@ pub struct AccountSync {
     state: Mutex<State>,
     last_sync_at: AtomicU64,
     flush: Mutex<Flush>,
+    /// Counts the rows put in the sealed queue here, so a flush sees one that came during it.
+    queue_changes: AtomicU64,
+    /// Each write that a flush sent.
+    sent: tokio::sync::broadcast::Sender<AccountWriteResult>,
+    /// `watch-cleared.json` once it was read.
+    saved_clear: Mutex<Option<write::SavedClear>>,
     /// Monotonic account session generation and provisional flag: suppresses account change
     /// notifications and rejects stale/provisional provider-config sync until pairing commits or
     /// rolls back.
@@ -362,15 +387,33 @@ async fn applied(bee: &Autobee) {
     let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
 }
 
-fn group_account_records(
-    decrypted: Vec<(String, Value, u64, u64, String)>,
-    tombstones: Map<String, Value>,
-) -> AccountState {
+/// `waiting` holds what the history clears remove.
+fn group_account_records(maps: AccountMaps, waiting: &WaitingRows) -> AccountState {
+    let AccountMaps {
+        records,
+        tombstones,
+    } = maps;
     let mut out = AccountState {
+        watch_cleared_at: waiting.clear.cleared_at,
+        watch_cleared_times: waiting.clear.times.clone(),
+        watch_clear_waiting: waiting.clear_waiting,
         tombstones,
         ..AccountState::default()
     };
-    for (k, v, rev, ts, writer) in decrypted {
+    for (k, rec) in records {
+        let AccountRecord {
+            value: v,
+            rev,
+            ts,
+            writer,
+        } = rec;
+        let watched_at = entry_time(&k, Some(&v), ts);
+        if k.starts_with("watch:") && waiting.clear.removes(watched_at) {
+            // An older copy of this row on the device goes too.
+            out.tombstones
+                .insert(k, json!({ "rev": rev, "ts": watched_at, "writer": writer }));
+            continue;
+        }
         out.raw.insert(
             k.clone(),
             json!({
@@ -426,6 +469,9 @@ impl AccountSync {
             state: Mutex::new(State::default()),
             last_sync_at: AtomicU64::new(0),
             flush: Mutex::new(Flush::Idle),
+            queue_changes: AtomicU64::new(0),
+            sent: tokio::sync::broadcast::channel(64).0,
+            saved_clear: Mutex::new(None),
             epoch: Mutex::new(AccountEpoch {
                 generation: 1,
                 provisional_owner: None,
@@ -1475,7 +1521,7 @@ impl AccountSync {
                 return Err("Account sync closed before write was durable".to_owned());
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("Timed out waiting for account write to index".to_owned());
+                return Err(NOT_DURABLE.to_owned());
             }
             tokio::time::sleep(WRITE_POLL).await;
             let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
@@ -1485,140 +1531,25 @@ impl AccountSync {
         Ok(())
     }
 
-    /// `readCurrentRev(bee, slotKey)`: read from the Autobee that the write checked.
-    async fn read_current_rev(bee: &Autobee, slot_key: &str) -> u64 {
-        applied(bee).await;
-        let path = format!("a/{slot_key}");
-        let Ok(Some(entry)) = bee.view.view().get(path.as_bytes()).await else {
-            return 0;
-        };
-        serde_json::from_slice::<SlotViewRecord>(&entry.value)
-            .map(|rec| rec.rev)
-            .unwrap_or(0)
+    /// Stores the entry, or queues it when the account cannot take it yet.
+    pub async fn put(&self, logical_key: &str, value: Value) -> Result<AccountWriteResult, String> {
+        self.write(logical_key, Some(value), None).await
     }
 
-    /// Encrypts and appends a `set` op (`rev = cur + 1`).
-    pub async fn put(&self, logical_key: &str, value: Value) -> Result<AccountPutResult, String> {
-        self.put_with_generation(logical_key, value, None).await
-    }
-
-    /// Encrypts and appends a `set` op bound to a committed session generation.
+    /// [`Self::put`] bound to a committed session generation.
     pub async fn put_committed(
         &self,
         expected_gen: u64,
         logical_key: &str,
         value: Value,
-    ) -> Result<AccountPutResult, String> {
-        self.put_with_generation(logical_key, value, Some(expected_gen))
+    ) -> Result<AccountWriteResult, String> {
+        self.write(logical_key, Some(value), Some(expected_gen))
             .await
     }
 
-    async fn put_with_generation(
-        &self,
-        logical_key: &str,
-        value: Value,
-        expected_gen: Option<u64>,
-    ) -> Result<AccountPutResult, String> {
-        let written = self.write(logical_key, Some(&value), expected_gen).await?;
-        Ok(AccountPutResult {
-            key: logical_key.to_owned(),
-            slot_key: written.slot_key,
-            rev: written.rev,
-            ts: written.ts,
-        })
-    }
-
-    /// Encrypts and appends a deletion tombstone `set` op (`d: true`, `rev = cur + 1`).
-    pub async fn del(&self, logical_key: &str) -> Result<AccountDeleteResult, String> {
-        let written = self.write(logical_key, None, None).await?;
-        Ok(AccountDeleteResult {
-            key: logical_key.to_owned(),
-            slot_key: written.slot_key,
-            rev: written.rev,
-            ts: written.ts,
-            deleted: true,
-        })
-    }
-
-    /// `write(logicalKey, value, deleted)`: a put (`value`) or a tombstone (`None`). The write
-    /// belongs to the identity that is current when it starts; a close, a lock or a replaced
-    /// identity that lands during the open wait or the version read refuses it before any op is
-    /// appended.
-    async fn write(
-        &self,
-        logical_key: &str,
-        value: Option<&Value>,
-        expected_gen: Option<u64>,
-    ) -> Result<Written, String> {
-        if self.host.closing() {
-            return Err("Node closing".to_owned());
-        }
-        self.check_generation(expected_gen)?;
-        if self.host.is_vault_locked() {
-            return Err("Vault is locked".to_owned());
-        }
-        let Some(mut id_vault) = self.host.vault() else {
-            return Err("Vault is locked".to_owned());
-        };
-        let result = self
-            .write_as(&id_vault, logical_key, value, expected_gen)
-            .await;
-        id_vault.zeroize();
-        result
-    }
-
-    async fn write_as(
-        &self,
-        id_vault: &VaultIdentity,
-        logical_key: &str,
-        value: Option<&Value>,
-        expected_gen: Option<u64>,
-    ) -> Result<Written, String> {
-        self.open().await?;
-        let (bee, acc_key) = {
-            let st = lock(&self.state);
-            (st.bee.clone(), st.account_key.clone())
-        };
-        let ensure_open = || -> Result<Arc<Autobee>, String> {
-            if self.host.closing() {
-                return Err("Node closing".to_owned());
-            }
-            let current_bee = lock(&self.state).bee.clone();
-            let current = (!self.host.is_vault_locked())
-                .then(|| self.host.vault())
-                .flatten();
-            let same_bee = matches!((&bee, &current_bee), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
-            let Some(mut current) = current.filter(|_| same_bee) else {
-                return Err("Account sync unavailable while locked or suspended".to_owned());
-            };
-            let same_owner = current.account_key == id_vault.account_key;
-            current.zeroize();
-            if !same_owner {
-                return Err("Account changed during the write".to_owned());
-            }
-            self.check_generation(expected_gen)?;
-            Ok(current_bee.expect("checked above"))
-        };
-        let bee = ensure_open()?;
-        let slot_key = derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
-            .map_err(|err| err.to_string())?;
-        let rev = Self::read_current_rev(&bee, &slot_key).await + 1;
-        ensure_open()?;
-        let ts = now_ms();
-        let op = encrypt_account_value(
-            &id_vault.account_encryption_key,
-            &acc_key,
-            logical_key,
-            value.is_none(),
-            value,
-            rev,
-            ts,
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-        let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-        self.append_op_with_generation(op_val, expected_gen).await?;
-        Ok(Written { slot_key, rev, ts })
+    /// Deletes the entry (`d: true`), or queues the delete.
+    pub async fn del(&self, logical_key: &str) -> Result<AccountWriteResult, String> {
+        self.write(logical_key, None, None).await
     }
 
     /// Hex public key of this device's local Account Sync writer core, if open.
@@ -1710,6 +1641,13 @@ impl AccountSync {
         &self,
         expected_gen: Option<u64>,
     ) -> Result<AccountState, String> {
+        let (maps, waiting) = self.read_account(expected_gen).await?;
+        self.check_generation(expected_gen)?;
+        Ok(group_account_records(maps, &waiting))
+    }
+
+    /// `readRecordMaps`: every record of the account view that the open identity decrypts.
+    async fn read_maps(&self, expected_gen: Option<u64>) -> Result<AccountMaps, String> {
         self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() || self.host.vault().is_none() {
             return Err("Vault is locked".to_owned());
@@ -1733,8 +1671,7 @@ impl AccountSync {
             id_vault.zeroize();
             return Err(err);
         }
-        let mut decrypted = Vec::new();
-        let mut tombstones = Map::new();
+        let mut maps = AccountMaps::default();
         let mut stream = bee.view.view().range(RangeOptions {
             gte: Some(Bytes::from_static(b"a/")),
             lt: Some(Bytes::from_static(b"a/\xff")),
@@ -1760,7 +1697,7 @@ impl AccountSync {
                 continue;
             };
             if opened.d {
-                tombstones.insert(
+                maps.tombstones.insert(
                     opened.k,
                     json!({
                         "rev": rec.rev,
@@ -1770,11 +1707,19 @@ impl AccountSync {
                 );
                 continue;
             }
-            decrypted.push((opened.k, opened.v, rec.rev, rec.ts, rec.writer));
+            maps.records.insert(
+                opened.k,
+                AccountRecord {
+                    value: opened.v,
+                    rev: rec.rev,
+                    ts: rec.ts,
+                    writer: rec.writer,
+                },
+            );
         }
         id_vault.zeroize();
         self.check_generation(expected_gen)?;
-        Ok(group_account_records(decrypted, tombstones))
+        Ok(maps)
     }
 
     /// Current sync status, safe to call while locked or in blind-mirror mode.
@@ -1827,118 +1772,6 @@ impl AccountSync {
             record_count,
             last_sync_at: self.last_sync_at.load(Ordering::Acquire),
         }
-    }
-
-    /// `canFlush`: a sealed record can be written now.
-    fn can_flush(&self) -> bool {
-        let reachable = {
-            let st = lock(&self.state);
-            st.bee
-                .as_ref()
-                .is_some_and(|bee| bee.writable() || !st.auth_peers.is_empty())
-        };
-        reachable && !self.host.closing() && !self.host.is_vault_locked()
-    }
-
-    /// `scheduleFlush`: writes the sealed queue in the background when the account can take it.
-    fn schedule_flush(&self) {
-        if !self.can_flush() {
-            return;
-        }
-        let Some(acc) = self.weak.upgrade() else {
-            return;
-        };
-        {
-            let mut flush = lock(&self.flush);
-            if *flush != Flush::Idle {
-                *flush = Flush::Again;
-                return;
-            }
-            *flush = Flush::Running;
-        }
-        tokio::spawn(async move {
-            loop {
-                acc.flush_pending().await;
-                let again = acc.can_flush();
-                let mut flush = lock(&acc.flush);
-                if *flush != Flush::Again || !again {
-                    *flush = Flush::Idle;
-                    break;
-                }
-                *flush = Flush::Running;
-            }
-        });
-    }
-
-    /// `flushPending`: writes the sealed records and removes each line once its write is durable; a
-    /// record whose write fails stays queued. A close or a replaced identity stops it, so the next
-    /// record does not go to another account.
-    async fn flush_pending(&self) {
-        let owner_key = || {
-            self.host.vault().map(|mut vault| {
-                let key = std::mem::take(&mut vault.account_key);
-                vault.zeroize();
-                key
-            })
-        };
-        let owner = owner_key();
-        let pending = self.host.sealed_pending().await;
-        let mut written = Vec::new();
-        for SealedPending { line, item } in pending {
-            if !self.can_flush() || owner.is_none() || owner_key() != owner {
-                break;
-            }
-            if self.write_sealed(&item).await.is_ok() {
-                written.push(line);
-            }
-        }
-        if !written.is_empty() {
-            self.host.clear_sealed_pending(written).await;
-            self.host.update();
-        }
-    }
-
-    /// Writes one sealed record. A record of no known type is done.
-    async fn write_sealed(&self, item: &Value) -> Result<(), String> {
-        let Some(rec) = item.get("record").filter(|r| r.is_object()) else {
-            return Ok(());
-        };
-        let text = |name: &str| rec.get(name).and_then(Value::as_str);
-        match (text("type").unwrap_or_default(), text("key")) {
-            ("put", Some(key)) => {
-                let val = rec.get("value").cloned().unwrap_or(Value::Null);
-                self.put(key, val).await?;
-            }
-            ("del", Some(key)) => {
-                self.del(key).await?;
-            }
-            ("watchProgress" | "history", key) => {
-                let Some(entry_key) = text("entryKey").or(key).or_else(|| text("id")) else {
-                    return Ok(());
-                };
-                let id = text("id").unwrap_or(entry_key);
-                let position_ms = json_u64(rec.get("positionMs"))
-                    .or_else(|| json_u64(rec.get("posMs")))
-                    .unwrap_or(0);
-                let duration_ms = json_u64(rec.get("durationMs")).unwrap_or(0);
-                let updated_at = json_u64(rec.get("updatedAt"))
-                    .or_else(|| json_u64(item.get("ts")))
-                    .unwrap_or_else(now_ms);
-                self.put(
-                    &format!("watch:{entry_key}"),
-                    json!({
-                        "key": entry_key,
-                        "id": id,
-                        "positionMs": position_ms,
-                        "durationMs": duration_ms,
-                        "updatedAt": updated_at,
-                    }),
-                )
-                .await?;
-            }
-            _ => {}
-        }
-        Ok(())
     }
 }
 
@@ -2021,6 +1854,18 @@ mod tests {
         }
         fn clear_sealed_pending(&self, _lines: Vec<String>) -> BoxFuture<'static, ()> {
             Box::pin(async {})
+        }
+        fn seal_pending(
+            &self,
+            _record: Value,
+        ) -> BoxFuture<'static, Result<VaultSealPendingResult, String>> {
+            Box::pin(async { Err("No seal public key available".to_owned()) })
+        }
+        fn pending_count(&self) -> BoxFuture<'static, usize> {
+            Box::pin(async { 0 })
+        }
+        fn seal_public_key(&self) -> BoxFuture<'static, String> {
+            Box::pin(async { String::new() })
         }
     }
 
@@ -2373,33 +2218,35 @@ mod tests {
         network.close().await;
     }
 
+    fn grouped(records: Vec<(&str, Value)>, tombstones: Map<String, Value>) -> AccountState {
+        let records = records
+            .into_iter()
+            .map(|(key, value)| {
+                let rec = AccountRecord {
+                    value,
+                    rev: 1,
+                    ts: 100,
+                    writer: "w1".to_owned(),
+                };
+                (key.to_owned(), rec)
+            })
+            .collect();
+        let maps = AccountMaps {
+            records,
+            tombstones,
+        };
+        group_account_records(maps, &WaitingRows::default())
+    }
+
     #[test]
     fn group_account_records_separates_meta_sources() {
         let mut tombstones = Map::new();
         tombstones.insert("source:ccc".to_owned(), json!({ "rev": 1, "ts": 200 }));
-        let state = group_account_records(
+        let state = grouped(
             vec![
-                (
-                    "source:aaa".to_owned(),
-                    json!({ "key": "aaa", "alias": "Movies" }),
-                    1,
-                    100,
-                    "w1".to_owned(),
-                ),
-                (
-                    "meta:bbb".to_owned(),
-                    json!({ "key": "bbb", "title": "Meta" }),
-                    2,
-                    101,
-                    "w1".to_owned(),
-                ),
-                (
-                    "watch:tt1".to_owned(),
-                    json!({ "posMs": 5000 }),
-                    3,
-                    102,
-                    "w1".to_owned(),
-                ),
+                ("source:aaa", json!({ "key": "aaa", "alias": "Movies" })),
+                ("meta:bbb", json!({ "key": "bbb", "title": "Meta" })),
+                ("watch:tt1", json!({ "posMs": 5000 })),
             ],
             tombstones,
         );
@@ -2414,21 +2261,15 @@ mod tests {
 
     #[test]
     fn group_account_records_groups_album_art() {
-        let state = group_account_records(
+        let state = grouped(
             vec![
                 (
-                    "art:album:deadbeef".to_owned(),
+                    "art:album:deadbeef",
                     json!({ "url": "https://img.example/cover.jpg", "updatedAt": 1234 }),
-                    1,
-                    100,
-                    "w1".to_owned(),
                 ),
                 (
-                    "art:mb:0123456789abcdef0123456789abcdef".to_owned(),
+                    "art:mb:0123456789abcdef0123456789abcdef",
                     json!({ "url": "https://img.example/mb.jpg" }),
-                    2,
-                    101,
-                    "w1".to_owned(),
                 ),
             ],
             Map::new(),

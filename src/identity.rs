@@ -933,12 +933,31 @@ impl<C: Channel> Identity<C> {
 
     /// `sealPending`: works while locked or unlocked with zero secret keys in RAM.
     pub fn seal_pending(&self, record: &Value) -> Result<VaultSealPendingResult, IdentityError> {
+        if let Some(v) = &self.vault {
+            self.vault_mgr
+                .load_sealed_pending(&v.seal_public_key, &v.seal_secret_key);
+        }
         let fallback = self
             .vault
             .as_ref()
             .map(|v| v.seal_public_key_hex.as_str())
             .unwrap_or("");
         Ok(self.vault_mgr.seal_pending(record, fallback)?)
+    }
+
+    /// The number of lines in the sealed queue.
+    pub fn pending_count(&self) -> usize {
+        self.vault_mgr.pending_count()
+    }
+
+    /// The seal key of this identity, also while its vault is locked; empty without one.
+    pub fn seal_public_key(&self) -> String {
+        self.vault
+            .as_ref()
+            .map(|v| v.seal_public_key_hex.as_str())
+            .or_else(|| self.vault_mgr.seal_public_key())
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// `readSealedPending`: the queued records that the open identity unseals.

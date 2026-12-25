@@ -131,11 +131,15 @@ fn node_json_shapes() {
     roundtrip::<AccountSyncStatus>(
         json!({"open":true,"writable":true,"blindMirror":false,"accountKey":"key","authenticatedPeers":1,"recordCount":2,"lastSyncAt":123}),
     );
-    roundtrip::<AccountPutResult>(json!({"key":"music:state","slotKey":"aa","rev":1,"ts":100}));
-    roundtrip::<AccountDeleteResult>(
+    roundtrip::<AccountWriteResult>(json!({"key":"music:state","slotKey":"aa","rev":1,"ts":100}));
+    roundtrip::<AccountWriteResult>(json!({"key":"music:state","queued":true,"pendingCount":1}));
+    roundtrip::<AccountWriteResult>(
         json!({"key":"music:state","slotKey":"aa","rev":2,"ts":101,"deleted":true}),
     );
     roundtrip::<AccountState>(json!({
+        "watchClearedAt": 5,
+        "watchClearedTimes": [7],
+        "watchClearWaiting": true,
         "sources": [],
         "metaSources": [],
         "watchHistory": {},
