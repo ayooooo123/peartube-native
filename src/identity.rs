@@ -1725,6 +1725,29 @@ mod tests {
         assert_eq!(persisted_owner_key(dir.path()), key);
     }
 
+    /// The save after a seal erases the plain words of 0.5.0. A sealed copy that does not open
+    /// must stop the update before that save.
+    #[test]
+    fn words_that_do_not_open_after_the_seal_are_refused() {
+        let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let seed_hex = seed_hex_from_mnemonic(words).expect("seed");
+        let record = json!({ "mnemonic": words });
+        let mut vault = derive_identity_from_seed_hex(&seed_hex).expect("vault");
+        let sealed = seal_legacy_words(&record, Some(&vault), &seed_hex);
+        assert!(
+            matches!(sealed, Ok(Some(_))),
+            "control: the account's own key pair seals its words"
+        );
+
+        vault.seal_secret_key[0] ^= 0xff;
+        vault.seal_secret_key[1] ^= 0xff;
+        let sealed = seal_legacy_words(&record, Some(&vault), &seed_hex);
+        assert_eq!(
+            sealed.err().map(|error| error.message().to_owned()),
+            Some("The sealed recovery words do not open".to_owned())
+        );
+    }
+
     #[test]
     fn rotate_epoch_surfaces_an_append_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
