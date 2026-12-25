@@ -809,7 +809,8 @@ fn channel_key_of(seed: &str) -> Option<String> {
 /// channel the settings name, a granted writer's access lives in its writer core, and a founder
 /// appending from an empty genesis core forks the core its peers hold. Returns the folder it moved,
 /// or `None` when `storage_dir` is in use or no old folder clearly belongs to this account. Refuses,
-/// moving nothing, an old folder a newer engine wrote: it would become the node's folder.
+/// moving nothing, an old folder a newer engine wrote (it would become the node's folder) or one
+/// that another process has open: a start without it would go on with a new writer.
 pub fn adopt_legacy_node_store(
     storage_dir: &Path,
     tracker: &str,
@@ -822,11 +823,12 @@ pub fn adopt_legacy_node_store(
     let Some(parent) = storage_dir.parent() else {
         return Ok(None);
     };
-    let Some(dir) = pick_legacy_store(&parent.join("trackers"), tracker, master_seed, mnemonic)
+    let Some(dir) = pick_legacy_store(&parent.join("trackers"), tracker, master_seed, mnemonic)?
     else {
         return Ok(None);
     };
     crate::storage_format::assert_storage_format(&dir).map_err(|err| err.to_string())?;
+    let _locks = lock_store(&dir)?;
     let moved = match std::fs::remove_dir(storage_dir) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
         _ => std::fs::rename(&dir, storage_dir),
@@ -845,6 +847,45 @@ pub fn adopt_legacy_node_store(
             Ok(None)
         }
     }
+}
+
+/// Takes the locks that an engine holds on an open store; dropping the files lets go. Refuses when
+/// another process holds one. The JS engine locks with `fcntl` on Linux and Android and with
+/// `flock` on Apple; this engine always uses `flock`.
+#[cfg(unix)]
+fn lock_store(dir: &Path) -> Result<Vec<std::fs::File>, String> {
+    use rustix::fs::{FlockOperation, fcntl_lock, flock};
+    use rustix::io::Errno;
+    let mut files = Vec::new();
+    for name in ["CORESTORE", "db/LOCK"] {
+        let path = dir.join("corestore").join(name);
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("opening {} failed: {err}", path.display())),
+        };
+        // One kind at a time: on Apple the two kinds conflict, also within one process.
+        fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive)
+            .and_then(|()| fcntl_lock(&file, FlockOperation::Unlock))
+            .and_then(|()| flock(&file, FlockOperation::NonBlockingLockExclusive))
+            .map_err(|err| match err {
+                Errno::WOULDBLOCK | Errno::ACCESS => {
+                    "The old library is open in another process".to_owned()
+                }
+                err => format!("locking {} failed: {err}", path.display()),
+            })?;
+        files.push(file);
+    }
+    Ok(files)
+}
+
+#[cfg(not(unix))]
+fn lock_store(_dir: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// `openStartStorage(storageDir, names)`: a start's node folder, through the one storage gate. A
@@ -935,8 +976,10 @@ fn pick_legacy_store(
     tracker: &str,
     master_seed: &str,
     mnemonic: &str,
-) -> Option<PathBuf> {
-    let (channel, mut seed) = named_account(tracker, master_seed, mnemonic)?;
+) -> Result<Option<PathBuf>, String> {
+    let Some((channel, mut seed)) = named_account(tracker, master_seed, mnemonic) else {
+        return Ok(None);
+    };
     let named = !channel.is_empty();
     let stores = legacy_stores(trackers);
     let is_default = |store: &LegacyStore| LEGACY_DEFAULT_FOLDERS.contains(&store.name.as_str());
@@ -986,7 +1029,14 @@ fn pick_legacy_store(
             usize::from(pick.is_some())
         );
     }
-    pick
+    // A start that names no account must not begin a new one beside a store a newer engine wrote.
+    if pick.is_none() && !named {
+        for store in stores.iter().filter(claims) {
+            crate::storage_format::assert_storage_format(&store.dir)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    Ok(pick)
 }
 
 /// Every old store folder with its saved identity, in name order.
@@ -1733,6 +1783,28 @@ mod tests {
 
         // With one old account left, it moves when the start names no account.
         assert_eq!(adopt("", "", ""), Some(a));
+    }
+
+    /// App `test/legacy-folder-pick.test.js`, "an old folder that another process has open is not
+    /// moved".
+    #[test]
+    fn an_old_folder_that_is_open_elsewhere_is_not_moved() {
+        let root = tempfile::tempdir().expect("root");
+        let node = root.path().join("node");
+        let old = root.path().join("trackers/channels-v2");
+        std::fs::create_dir_all(old.join("corestore/db")).expect("old folder");
+        std::fs::write(old.join("identity.json"), "{}").expect("identity");
+        for name in ["CORESTORE", "db/LOCK"] {
+            // A second handle on the file conflicts like one of another process.
+            let held = std::fs::File::create(old.join("corestore").join(name)).expect("lock file");
+            rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .expect("held");
+            let refused = adopt_legacy_node_store(&node, "", "", "").expect_err(name);
+            assert!(refused.contains("open in another process"), "{refused}");
+            assert!(old.join("corestore").exists() && !node.exists(), "{name}");
+        }
+        let moved = adopt_legacy_node_store(&node, "", "", "").expect("free again");
+        assert_eq!(moved, Some(old));
     }
 
     /// App `test/legacy-folder-pick.test.js`, "the same folder is chosen each time, whatever the

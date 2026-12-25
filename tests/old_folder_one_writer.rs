@@ -210,15 +210,19 @@ async fn the_start_moves_the_same_folder() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn while_the_old_app_runs_a_start_cannot_open_the_store_that_it_moved() {
+async fn while_the_old_app_runs_a_start_neither_moves_nor_opens_its_store() {
     let root = tempfile::tempdir().expect("root");
     let (old, node_dir) = (old_of(root.path()), root.path().join("node"));
     std::fs::create_dir_all(&old).expect("mkdir");
     let app = other("account", &old);
-    open_start_storage(&node_dir, Some(("", ACCOUNT, ""))).expect("start");
-    let refused = open(&node_dir, false).await;
+    let refused = open_start_storage(&node_dir, Some(("", ACCOUNT, "")));
     assert!(refused.is_err(), "the second writer is refused");
+    assert!(
+        old.join("corestore").exists() && !node_dir.exists(),
+        "one store"
+    );
     finish(app);
+    open_start_storage(&node_dir, Some(("", ACCOUNT, ""))).expect("start");
     assert!(!old.join("corestore").exists(), "one store");
     let node = open(&node_dir, false).await.expect("open node/");
     assert_eq!(titles(&node).await, ["imdb:tt1", "imdb:tt3"]);
