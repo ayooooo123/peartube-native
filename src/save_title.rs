@@ -17,7 +17,7 @@ fn link_start(word: &str) -> Option<usize> {
     let scheme = lower
         .match_indices([':', '%'])
         .filter(|(at, _)| {
-            let rest = &lower[*at..];
+            let rest = lower.get(*at..).unwrap_or_default();
             rest.strip_prefix(':')
                 .or_else(|| rest.strip_prefix("%3a"))
                 .is_some_and(|rest| rest.starts_with("//") || rest.starts_with("%2f%2f"))
@@ -31,8 +31,8 @@ fn link_start(word: &str) -> Option<usize> {
     let peartube = lower
         .match_indices("peartube:")
         .find(|(at, name)| {
-            lower[at + name.len()..]
-                .trim_start_matches(|c: char| c.is_ascii_lowercase())
+            let rest = lower.get(at + name.len()..).unwrap_or_default();
+            rest.trim_start_matches(|c: char| c.is_ascii_lowercase())
                 .starts_with('/')
         })
         .map(|(at, _)| at);

@@ -440,28 +440,29 @@ pub fn redact(text: &str) -> String {
 pub(crate) fn job_error(text: &str) -> String {
     let ends_link = |c: char| is_js_space(c) || "\"'<>".contains(c);
     let mut out = String::with_capacity(text.len());
-    let mut from = 0;
     let mut in_word = false;
-    for (at, c) in text.char_indices() {
+    let mut chars = text.chars();
+    loop {
+        let rest = chars.as_str();
+        let Some(c) = chars.next() else { break };
         let starts_word = !in_word;
         in_word = c.is_ascii_alphanumeric() || c == '_';
-        if at < from || !starts_word {
-            continue;
-        }
-        let rest = &text[at..];
-        let link = &rest[..rest.find(ends_link).unwrap_or(rest.len())];
+        let link = if starts_word && in_word {
+            rest.split(ends_link).next().unwrap_or(rest)
+        } else {
+            ""
+        };
         let Some(name) = link_name(link) else {
+            out.push(c);
             continue;
         };
-        out.push_str(&text[from..at]);
         out.push_str(if name.is_empty() { "link" } else { name });
         if name.is_empty() || !link.ends_with(name) {
-            let kept = link.trim_end_matches([')', '.', ',', ':', ';', ']']).len();
-            out.push_str(&link[kept..]);
+            let bare = link.trim_end_matches([')', '.', ',', ':', ';', ']']);
+            out.push_str(link.strip_prefix(bare).unwrap_or_default());
         }
-        from = at + link.len();
+        chars = rest.strip_prefix(link).unwrap_or_default().chars();
     }
-    out.push_str(&text[from..]);
     redact(&out)
 }
 
@@ -473,13 +474,15 @@ fn link_name(link: &str) -> Option<&str> {
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     };
     if starts("magnet:?") {
-        return Some(&link[.."magnet".len()]);
+        return link.split(':').next();
     }
     if starts("http%3a%2f%2f") || starts("https%3a%2f%2f") {
         return Some("");
     }
-    let scheme = ["http://", "https://"].into_iter().find(|s| starts(s))?;
-    let rest = &link[scheme.len()..];
+    if !starts("http://") && !starts("https://") {
+        return None;
+    }
+    let (_, rest) = link.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     Some(authority.rsplit('@').next().unwrap_or(authority))
 }
