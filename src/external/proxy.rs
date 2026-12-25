@@ -145,6 +145,15 @@ impl ResolvedStream {
         }
     }
 
+    /// The link the stream comes from; empty for a torrent and for Usenet.
+    pub(crate) fn link(&self) -> &str {
+        match self {
+            Self::Http { url, .. } => url,
+            Self::HlsTs { playlist_url, .. } => playlist_url,
+            Self::Nntp { .. } | Self::Torrent { .. } => "",
+        }
+    }
+
     pub fn filename(&self) -> &str {
         match self {
             Self::Http { filename, .. }

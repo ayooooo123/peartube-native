@@ -46,6 +46,7 @@ use crate::node::meta_helpers::{
 };
 use crate::node::network::HomeRelayEndpoint;
 use crate::protocol::{hex_encode, is_id, js_trim};
+use crate::save_title::{save_title, without_links};
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
 
@@ -2171,11 +2172,8 @@ impl ExternalHost {
     ) -> Result<SaveResponse, ExternalError> {
         let cfg = self.store.get();
         let mut parsed = parse_canonical_id(&req);
-        let mut fallback_title = req
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let req_title = req.get("title").and_then(Value::as_str).unwrap_or("");
+        let is_private = req.get("private").and_then(Value::as_bool).unwrap_or(false);
         let mut fallback_year = opt_year(req.get("year"));
 
         let req_token = ["token", "streamToken"].into_iter().find_map(|key| {
@@ -2203,15 +2201,10 @@ impl ExternalHost {
             if let Some(page_url) = page_url.filter(|url| {
                 !url.is_empty() && req.get("target").and_then(Value::as_str) == Some("relay")
             }) {
-                let title = if fallback_title.is_empty() {
-                    page_url
-                } else {
-                    &fallback_title
-                };
                 let mut body = json!({
-                    "title": title,
+                    "title": save_title(req_title, page_url, is_private, now_ms()),
                     "source": { "url": page_url, "page": true, "audio": false },
-                    "private": req.get("private").and_then(Value::as_bool).unwrap_or(false),
+                    "private": is_private,
                 });
                 if let Some(id) = req.get("id").and_then(Value::as_str).filter(|id| is_id(id)) {
                     body["id"] = json!(id);
@@ -2234,12 +2227,14 @@ impl ExternalHost {
                 episode: active.meta.episode,
             };
         }
-        if fallback_title.is_empty() {
-            fallback_title = if active.meta.title.is_empty() {
-                active.resolved.filename().to_owned()
-            } else {
-                active.meta.title.clone()
-            };
+        let link = active.resolved.link();
+        let mut name = without_links(req_title, link);
+        // Everybody can read the title of a private save: a name that the person did not see never becomes one.
+        if name.is_empty() && !is_private {
+            name = without_links(&active.meta.title, link);
+            if name.is_empty() {
+                name = without_links(active.resolved.filename(), link);
+            }
         }
         if fallback_year.is_none() {
             fallback_year = active.meta.year;
@@ -2276,7 +2271,7 @@ impl ExternalHost {
         let media_id = if !parsed.id.is_empty() {
             parsed.id.clone()
         } else {
-            let digest = Sha256::digest(format!("{fallback_title}:{}", now_ms()).as_bytes());
+            let digest = Sha256::digest(format!("{name}:{}", now_ms()).as_bytes());
             let hex = hex_encode(&digest);
             format!("clip:{}", hex.get(..16).unwrap_or(&hex))
         };
@@ -2285,8 +2280,11 @@ impl ExternalHost {
             cache.remove(&media_id);
             cache.remove(&format!("ext:{media_id}"));
         }
-        let title = format_acquire_title(&fallback_title, fallback_year, &parsed);
-        let is_private = req.get("private").and_then(Value::as_bool).unwrap_or(false);
+        let title = if !name.is_empty() || (!parsed.imdb_id.is_empty() && !is_private) {
+            format_acquire_title(&name, fallback_year, &parsed)
+        } else {
+            save_title(req_title, link, is_private, now_ms())
+        };
 
         if target == "relay" {
             let body = json!({
@@ -3306,7 +3304,10 @@ mod tests {
         }
         handle.abort();
         let title_of = |body: &Value| body["title"].as_str().unwrap_or_default().to_owned();
-        let relay: Vec<String> = lock(&posts).iter().map(|(_, body)| title_of(body)).collect();
+        let relay: Vec<String> = lock(&posts)
+            .iter()
+            .map(|(_, body)| title_of(body))
+            .collect();
         let local: Vec<String> = lock(&acquirer.calls).iter().map(title_of).collect();
         for title in &relay[..2] {
             assert!(title.starts_with("video.example.com 20"), "{title}");

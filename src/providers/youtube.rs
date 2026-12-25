@@ -32,6 +32,7 @@ use super::staging::save_jobs::{
 use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_ext};
 use crate::acquire::RandomSource;
 use crate::app_settings::{js_string, js_string_or_empty, js_truthy};
+use crate::diagnostics::job_error;
 use crate::identify::{self, Controller, DownloadOptions, DownloadProgress, IdentifyError, js_num};
 use crate::protocol::{MAX_TITLE, is_media_file, js_trim, js_trim_end, truncate_utf16, utf16_len};
 use crate::tags::album_key;
@@ -860,7 +861,7 @@ impl Provider {
                     if self.stopped(job) {
                         return Err(YoutubeError::cancelled());
                     }
-                    let reason = truncate_utf16(&message, 200);
+                    let reason = truncate_utf16(&job_error(&message), 200);
                     if is_bot_check(&reason) {
                         self.state().saves_blocked = true;
                         refused = Some("YouTube is refusing downloads from this network");

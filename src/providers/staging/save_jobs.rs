@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 use super::{ALBUM_PIN, PlaceError, Scan, free_paths, note_mirrored, pinned_release, placed_here};
 use crate::app_settings::{js_string, js_truthy};
+use crate::diagnostics::job_error;
 use crate::identify::Controller;
 use crate::protocol::truncate_utf16;
 
@@ -461,7 +462,7 @@ pub(crate) fn fail_save(record: &mut JobRecord, message: &str, cancelled: bool) 
     } else {
         record.status = "failed";
         record.phase = "failed";
-        record.error = Some(truncate_utf16(message, 300));
+        record.error = Some(truncate_utf16(&job_error(message), 300));
     }
     record.speed = 0;
     record

@@ -24,7 +24,11 @@ use url::Url;
 
 use crate::app_settings::{js_number, js_string, js_truthy};
 use crate::art::{self, SendOptions};
-use crate::protocol::{MEDIA_EXTENSIONS, is_js_space, js_trim, js_trim_end, truncate_utf16};
+use crate::external::now_ms;
+use crate::protocol::{
+    MEDIA_EXTENSIONS, is_js_space, is_media_file, js_trim, js_trim_end, truncate_utf16,
+};
+use crate::save_title::{save_title, without_links};
 
 /// `ubit info` gives up after this long.
 const INFO_TIMEOUT: Duration = Duration::from_millis(45_000);
@@ -495,7 +499,7 @@ fn encode_uri_component(text: &str) -> String {
 }
 
 /// `decodeURIComponent`, or nothing when the escapes are malformed.
-fn decode_uri_component(text: &str) -> Option<String> {
+pub(crate) fn decode_uri_component(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -673,7 +677,7 @@ impl Link {
     }
 }
 
-fn host_of(raw: &str) -> String {
+pub(crate) fn host_of(raw: &str) -> String {
     Url::parse(raw)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -1708,9 +1712,21 @@ impl Default for IdentifyOptions {
     }
 }
 
+/// The last part of the path as the only name can be an id or a token. That is not a title to suggest.
+fn is_path_id(link: &Link) -> bool {
+    let name = link.name();
+    let Some(page_id) = link.page_id() else {
+        return !is_media_file(name);
+    };
+    name.contains(|c: char| c.is_ascii_digit())
+        && name.contains(|c: char| c.is_ascii_alphabetic())
+        && !host_of(page_id).is_empty()
+        && file_name(page_id, &[]).is_ok_and(|path| path == name)
+}
+
 /// `identify`: what the link is, the release name inside it, and the suggestion to announce it under.
 pub async fn identify(url: &str, opts: &IdentifyOptions) -> Result<Identification, IdentifyError> {
-    let link = probe(
+    let mut link = probe(
         url,
         &ProbeOptions {
             config_dir: opts.config_dir.clone(),
@@ -1720,7 +1736,10 @@ pub async fn identify(url: &str, opts: &IdentifyOptions) -> Result<Identificatio
         },
     )
     .await?;
-    let mut parsed = parse_name(link.name());
+    let (Link::File { name, .. } | Link::Page { name, .. }) = &mut link;
+    *name = without_links(name, url);
+    let name = if is_path_id(&link) { "" } else { link.name() };
+    let mut parsed = parse_name(name);
     if !link.resolution().is_empty() {
         parsed.resolution = link.resolution().to_owned();
     }
@@ -1754,12 +1773,7 @@ pub async fn identify(url: &str, opts: &IdentifyOptions) -> Result<Identificatio
             || host.ends_with(".soundcloud.com");
         let digest = Sha256::digest(page_id.as_bytes());
         let hash12: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-        let track_title = js_trim(if !link.name().is_empty() {
-            link.name()
-        } else {
-            &parsed.title
-        })
-        .to_owned();
+        let track_title = js_trim(name).to_owned();
         let author = js_trim(link.uploader()).to_owned();
         let raw_music = serde_json::json!({
             "title": track_title,
@@ -1772,31 +1786,22 @@ pub async fn identify(url: &str, opts: &IdentifyOptions) -> Result<Identificatio
             && !track_title.starts_with(&format!("{author} · "))
         {
             format!("{author} · {track_title}")
-        } else if !track_title.is_empty() {
-            track_title
         } else {
-            parsed.title.clone()
+            track_title
         };
         Plain {
             id: format!("{prefix}:{hash12}:s01e01"),
-            title: combined,
+            title: save_title(&combined, url, false, now_ms()),
         }
     } else {
-        let plain_title = {
-            let name = if link.kind() == "page" {
-                link.name().to_owned()
-            } else {
-                format!("{}{episode}", parsed.title)
-            };
-            if name.is_empty() {
-                parsed.title.clone()
-            } else {
-                name
-            }
+        let plain_title = if link.kind() == "page" {
+            name.to_owned()
+        } else {
+            format!("{}{episode}", parsed.title)
         };
         Plain {
             id: clip_id(link.page_id(), url),
-            title: plain_title,
+            title: save_title(&plain_title, url, false, now_ms()),
         }
     };
     let candidates: Vec<Match> = candidates

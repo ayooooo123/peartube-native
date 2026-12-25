@@ -1654,8 +1654,7 @@ async fn acquirer_matches_the_app() {
         failed["status"] = json!("failed");
         failed["store"] = json!("video:gone");
         announcing["announce"] = json!({"type": "announce", "id": "imdb:tt6666666", "title": LINK, "size": 4, "sha256": "c".repeat(64), "blobs": "DDDD", "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4}});
-        let harness =
-            Harness::with_jobs(AcquirePath::Acquirer, Some(json!([announcing, failed])));
+        let harness = Harness::with_jobs(AcquirePath::Acquirer, Some(json!([announcing, failed])));
         harness.http.plan(
             (0..4)
                 .map(|_| reply(200, &[("content-length", "3")], &["xyz"]))
