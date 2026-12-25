@@ -18,6 +18,7 @@ pub use crate::node::pairing::{
     PairPhoneConnected, PairStartOptions, PairStatus, VerifyLink,
 };
 pub use crate::node::storage_breakdown::StorageBreakdownOptions;
+pub use crate::node::unlisted_files::UnlistedFile;
 pub use crate::vault::{
     PublicVaultSlot, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
     VaultUnlockResult,

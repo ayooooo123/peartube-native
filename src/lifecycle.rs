@@ -332,6 +332,7 @@ where
         ),
         "pins" => beside(method, Ok(boxed(app, |app| app.pins()))),
         "storageBreakdown" => beside(method, Ok(boxed(app, |app| app.storage_breakdown()))),
+        "unlistedFiles" => beside(method, Ok(boxed(app, |app| app.unlisted_files()))),
         "setCacheMax" => beside(
             method,
             request(params, app, |app, request| app.set_cache_max(request)),

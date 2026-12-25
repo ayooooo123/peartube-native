@@ -887,6 +887,33 @@ pub struct CoreNode {
 }
 
 impl CoreNode {
+    /// The state that classifies the cores on disk. `active_catalog_blobs`: the files that count
+    /// as listed.
+    async fn breakdown_context(
+        &self,
+        active_catalog_blobs: HashSet<[u8; 32]>,
+    ) -> super::storage_breakdown::BreakdownContext<'_> {
+        let blobs = self.blobs();
+        let known_system_discs = collect_known_system_discs(&self.inner).await;
+        let replication = Arc::clone(&self.inner.replication);
+        super::storage_breakdown::BreakdownContext {
+            storage_dir: self.inner.storage.path(),
+            store: self.inner.storage.store().store(),
+            closing: self.inner.closing.load(Ordering::Acquire),
+            owned_blobs: blobs.owned_blobs(),
+            slot_bytes: blobs.slot_bytes(),
+            pinned_blobs: blobs.pinned_blob_keys(),
+            kept_blobs: blobs.kept_keys(),
+            open_blob_bytes: blobs.open_blob_bytes(),
+            cached_blobs: blobs.cached_blobs(),
+            last_used: blobs.last_used_keys(),
+            known_system_discs,
+            active_catalog_blobs,
+            scopes_for_discovery: Box::new(move |disc| replication.scopes_for_discovery(disc)),
+            orphan_adoption: blobs.orphan_scan_stats(),
+        }
+    }
+
     pub fn replication(&self) -> &Arc<ScopedReplication> {
         &self.inner.replication
     }
@@ -4333,31 +4360,38 @@ impl Node for CoreNode {
     }
 
     async fn storage_breakdown(&self, opts: StorageBreakdownOptions) -> Value {
-        let blobs = self.blobs();
-        let known_system_discs = collect_known_system_discs(&self.inner).await;
         let active_catalog_blobs = self
             .inner
             .catalog
             .get()
             .map_or_else(HashSet::new, |c| c.active_catalog_blobs());
-        let replication = Arc::clone(&self.inner.replication);
-        let ctx = super::storage_breakdown::BreakdownContext {
-            storage_dir: self.inner.storage.path(),
-            store: self.inner.storage.store().store(),
-            closing: self.inner.closing.load(Ordering::Acquire),
-            owned_blobs: blobs.owned_blobs(),
-            slot_bytes: blobs.slot_bytes(),
-            pinned_blobs: blobs.pinned_blob_keys(),
-            kept_blobs: blobs.kept_keys(),
-            open_blob_bytes: blobs.open_blob_bytes(),
-            cached_blobs: blobs.cached_blobs(),
-            last_used: blobs.last_used_keys(),
-            known_system_discs,
-            active_catalog_blobs,
-            scopes_for_discovery: Box::new(move |disc| replication.scopes_for_discovery(disc)),
-            orphan_adoption: blobs.orphan_scan_stats(),
-        };
+        let ctx = self.breakdown_context(active_catalog_blobs).await;
         super::storage_breakdown::inspect_storage_breakdown(&ctx, &opts)
+    }
+
+    async fn unlisted_files(&self) -> Vec<UnlistedFile> {
+        let store = self.inner.storage.store().store();
+        if self.inner.closing.load(Ordering::Acquire) || store.is_closed() {
+            return Vec::new();
+        }
+        let catalog = self.catalog();
+        // The listing brings each channel's rows up to date: a row that is not loaded would show
+        // its file as unlisted.
+        catalog.search(None, SearchOptions::default()).await;
+        // A link that was opened from this list must not take its file off the list.
+        let ctx = self.breakdown_context(catalog.listed_blobs()).await;
+        let files = super::unlisted_files::scan_unlisted(&ctx);
+        drop(ctx);
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let store = store.clone();
+        let names =
+            tokio::task::spawn_blocking(move || super::unlisted_files::names_from_logs(&store))
+                .await
+                .unwrap_or_default();
+        let blobs = self.blobs();
+        super::unlisted_files::describe(files, &names, |key| blobs.last_used_at(key))
     }
 
     async fn reclaim_legacy_storage(

@@ -954,6 +954,14 @@ where
         lock(&self.inner.ledger).last_used.keys().copied().collect()
     }
 
+    /// `lastUsedAt.get(key) || 0`: when the file was last used, in Unix ms.
+    pub fn last_used_at(&self, key: &[u8; 32]) -> u64 {
+        lock(&self.inner.ledger)
+            .last_used
+            .get(key)
+            .map_or(0, |(at, _)| *at)
+    }
+
     pub fn orphan_scan_stats(&self) -> Option<OrphanScanStats> {
         lock(&self.inner.orphan_scan_stats).clone()
     }
