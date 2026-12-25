@@ -43,6 +43,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::kept::{self, KeptCopies};
+use super::pin_list::{PinBlob, PinList, PinRecord};
 use crate::diagnostics::{self, Level};
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
@@ -176,6 +177,8 @@ pub enum BlobsError {
     },
     /// `kept-copies.json` is lost and could not be rebuilt yet.
     KeptUnknown,
+    /// `pins.json` and its second copy cannot be read.
+    PinsUnknown,
     Closing,
     Core(CoreError),
     Store(corestore::Error),
@@ -221,6 +224,10 @@ impl std::fmt::Display for BlobsError {
             Self::KeptUnknown => write!(
                 f,
                 "PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute."
+            ),
+            Self::PinsUnknown => write!(
+                f,
+                "PearTube cannot read its list of downloads, so it deleted nothing. You can still remove one title at a time."
             ),
             Self::Closing => write!(f, "Node closing"),
             Self::Core(e) => write!(f, "{e}"),
@@ -354,33 +361,6 @@ struct OrphanMeta {
     length: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PinBlob {
-    block_offset: u64,
-    block_length: u64,
-    #[serde(default)]
-    byte_length: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PinRecord {
-    key: String,
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    title: String,
-    blobs: String,
-    blob: PinBlob,
-    #[serde(default)]
-    size: u64,
-    #[serde(default)]
-    channel: String,
-    #[serde(default)]
-    at: u64,
-}
-
 #[derive(Default)]
 struct PinState {
     by_key: HashMap<String, PinRecord>,
@@ -391,6 +371,17 @@ struct PinState {
 }
 
 impl PinState {
+    fn new(records: Vec<PinRecord>) -> Self {
+        let mut pins = Self::default();
+        for record in records {
+            if let Some(blob_key) = parse_hex32(&record.blobs) {
+                pins.index(&record.key, blob_key);
+                pins.by_key.insert(record.key.clone(), record);
+            }
+        }
+        pins
+    }
+
     fn index(&mut self, key: &str, blob_key: [u8; 32]) {
         self.by_blob
             .entry(blob_key)
@@ -746,6 +737,7 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// Held while the lost list of saved copies is rebuilt.
     kept_rebuild: tokio::sync::Mutex<()>,
     pins: Mutex<PinState>,
+    pin_list: PinList,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
     pending_keep: Mutex<HashSet<[u8; 32]>>,
@@ -828,6 +820,7 @@ where
         if kept.is_lost() && host.store_is_new() {
             kept.settle([]);
         }
+        let (pin_list, pins) = PinList::load(&storage, host.store_is_new());
         let inner = Arc::new(Inner {
             store,
             storage,
@@ -845,7 +838,8 @@ where
             source_peers: Mutex::new(HashSet::new()),
             kept: Mutex::new(kept),
             kept_rebuild: tokio::sync::Mutex::new(()),
-            pins: Mutex::new(PinState::default()),
+            pins: Mutex::new(PinState::new(pins)),
+            pin_list,
             hex_gates: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
             pending_keep: Mutex::new(HashSet::new()),
@@ -895,7 +889,6 @@ where
             blobs.ensure_block_counter(&session).await;
         }
         blobs.load_lru();
-        blobs.load_pins();
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
         Ok(blobs)
@@ -1020,6 +1013,18 @@ where
         lock(&self.inner.kept).is_lost()
     }
 
+    /// While either list is lost, no cleanup may choose what to delete.
+    fn saved_unknown(&self) -> bool {
+        self.kept_is_lost() || self.inner.pin_list.is_lost()
+    }
+
+    fn pins_known(&self) -> Result<(), BlobsError> {
+        if self.inner.pin_list.is_lost() {
+            return Err(BlobsError::PinsUnknown);
+        }
+        Ok(())
+    }
+
     /// Rebuilds a lost list of saved copies. An error means that nothing may be deleted.
     ///
     /// Only a save keeps a copy (`acquire`): it is in `jobs.json` before that, and in this device's
@@ -1056,27 +1061,6 @@ where
         Ok(())
     }
 
-    fn load_pins(&self) {
-        let path = self.inner.storage.join("pins.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(list) = serde_json::from_str::<Vec<PinRecord>>(&text) else {
-            return;
-        };
-        let mut pins = lock(&self.inner.pins);
-        for record in list {
-            if record.key.is_empty() || !is_hex64(&record.blobs) {
-                continue;
-            }
-            let Some(blob_key) = parse_hex32(&record.blobs) else {
-                continue;
-            };
-            pins.index(&record.key, blob_key);
-            pins.by_key.insert(record.key.clone(), record);
-        }
-    }
-
     fn commit_pin(&self, key: &str, next_record: Option<PinRecord>) -> Result<(), std::io::Error> {
         let mut pins = lock(&self.inner.pins);
         let mut next_values: Vec<&PinRecord> = pins
@@ -1088,9 +1072,10 @@ where
         if let Some(ref record) = next_record {
             next_values.push(record);
         }
-        let payload = serde_json::to_vec(&next_values).map_err(std::io::Error::other)?;
-        let path = self.inner.storage.join("pins.json");
-        write_private_atomic(&path, &payload)?;
+        self.inner
+            .pin_list
+            .save(&next_values)
+            .map_err(|error| std::io::Error::other(error.message()))?;
         if let Some(prev) = pins.by_key.remove(key)
             && let Some(prev_blob) = parse_hex32(&prev.blobs)
         {
@@ -3156,7 +3141,7 @@ where
         if blob.block_length <= 16 || self.is_owned_blob(key) || self.is_held(key) {
             return 0;
         }
-        if self.settle_kept().await.is_err() || self.is_held(key) {
+        if self.settle_kept().await.is_err() || self.saved_unknown() || self.is_held(key) {
             return 0;
         }
         let _gate = self.hex_gate(*key).lock_owned().await;
@@ -3341,7 +3326,7 @@ where
         max_touch_seq: u64,
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
-            || self.kept_is_lost()
+            || self.saved_unknown()
             || self.is_owned_blob(key)
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
@@ -3478,7 +3463,7 @@ where
         let _ = self.adopt_orphan_cores(false).await;
         // Before the limit check: a lost list is rebuilt at the first pass, not after more films
         // were streamed.
-        let kept_known = self.settle_kept().await;
+        let saved_known = self.settle_kept().await.and_then(|()| self.pins_known());
         let budget = self.cache_max_bytes();
         let mut total = self.cached_total_bytes().await;
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
@@ -3536,7 +3521,7 @@ where
             }
             disk_excess = disk_after.saturating_sub(target);
         }
-        if let Err(error) = kept_known {
+        if let Err(error) = saved_known {
             warn("cache cleanup skipped", &error);
             return CacheCeiling {
                 evicted: 0,
@@ -3818,8 +3803,11 @@ where
     ) -> Result<CacheCleared, BlobsError> {
         self.settle_kept().await?;
         if let Some(key) = key {
+            // One title is the person's own choice, and the way to free space when the list of
+            // downloads cannot come back.
             return self.clear_cache_entry(key).await;
         }
+        self.pins_known()?;
         self.abort_all_streams(None, keep_blobs_hex);
         {
             let mut warm = lock(&self.inner.warm);

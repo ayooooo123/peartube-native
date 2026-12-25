@@ -1251,6 +1251,31 @@ pub(crate) fn find_quarantine_backup(path: &Path) -> Result<Option<PathBuf>, Sta
     Ok(newest)
 }
 
+/// `hasSetAsideCopy`: whether a damaged `path` was moved aside before, to `<name>.corrupt-*` or to
+/// the `<name>.quarantine-stage-*` folder that stays when the move could not be finished.
+pub(crate) fn has_set_aside_copy(path: &Path) -> Result<bool, StateReadError> {
+    if find_quarantine_backup(path)?.is_some() {
+        return Ok(true);
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    let mut prefix = name.as_encoded_bytes().to_vec();
+    prefix.extend_from_slice(b".quarantine-stage-");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(StateReadError::unreadable(e)),
+    };
+    for entry in entries {
+        let name = entry.map_err(StateReadError::unreadable)?.file_name();
+        if name.as_encoded_bytes().starts_with(&prefix) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The raw bytes of a state file that exists and was readable, with its identity.
 #[derive(Debug)]
 pub(crate) enum StateRead {
