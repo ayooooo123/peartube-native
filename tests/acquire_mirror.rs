@@ -1300,6 +1300,7 @@ impl Node for FakeNode {
             channel: String::new(),
             writer: String::new(),
             writable: self.writable.load(Ordering::SeqCst),
+            channel_problem: String::new(),
             blobs: String::new(),
             blob_bytes: 0,
             cached_bytes: 0,

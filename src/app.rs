@@ -3005,6 +3005,7 @@ pub(crate) fn idle_status() -> Status {
         channel: String::new(),
         writer: String::new(),
         writable: false,
+        channel_problem: String::new(),
         blobs: String::new(),
         blob_bytes: 0,
         cached_bytes: 0,

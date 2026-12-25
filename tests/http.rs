@@ -279,6 +279,7 @@ fn status() -> Status {
         channel: "chan".to_owned(),
         writer: "wr".to_owned(),
         writable: true,
+        channel_problem: String::new(),
         blobs: "bl".to_owned(),
         blob_bytes: 3,
         cached_bytes: 4,
