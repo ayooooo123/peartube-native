@@ -31,7 +31,7 @@ use crate::node::api::{
     PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PinEntry,
     PinResult, PublicVaultSlot, ReceiverStart, Reciprocity, ReclaimLegacyStorageResult,
     RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec, StagedCopiesResult, Status,
-    StorageBreakdownOptions, Swarm, VaultRemoveSlotResult, VaultSealPendingResult,
+    StorageBreakdownOptions, Swarm, UnlistedFile, VaultRemoveSlotResult, VaultSealPendingResult,
     VaultSetupResult, VaultStatus, VaultUnlockResult,
 };
 use crate::protocol::{self, ParsedUri};
@@ -2693,6 +2693,14 @@ where
         async move { Ok(Box::pin(node?.storage_breakdown(opts)).await) }
     }
 
+    /// `unlistedFiles`: the media on this device that no loaded channel lists, largest first.
+    pub fn unlisted_files(
+        &self,
+    ) -> impl Future<Output = Result<Vec<UnlistedFile>, String>> + Send + 'static {
+        let node = self.current();
+        async move { Ok(Box::pin(node?.unlisted_files()).await) }
+    }
+
     /// `reclaimLegacyStorage`: copies owned media from legacy folders and deletes finished folders.
     pub fn reclaim_legacy_storage(
         &self,
@@ -5124,6 +5132,7 @@ mod suspend_tests {
                         "pin",
                         "pins",
                         "storageBreakdown",
+                        "unlistedFiles",
                         "setCacheMax",
                         "castStatus",
                         "castPair",

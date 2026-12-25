@@ -421,6 +421,20 @@ impl Catalog {
 
     /// Blob core public keys referenced by the active primary, followed, and ephemeral catalogs.
     pub fn active_catalog_blobs(&self) -> HashSet<[u8; 32]> {
+        let mut active = self.listed_blobs();
+        for (entry, _, _) in lock(&self.ephemeral).values() {
+            if let Some(blobs) = entry.get("blobs").and_then(Value::as_str)
+                && let Some(key) = parse_hex32(blobs)
+            {
+                active.insert(key);
+            }
+        }
+        active
+    }
+
+    /// [`Self::active_catalog_blobs`] without the files of opened watch links
+    /// (`collectActiveCatalogBlobs(ctx, { watches: false })`).
+    pub fn listed_blobs(&self) -> HashSet<[u8; 32]> {
         let mut active = self.sources.active_blob_keys();
         for item in &lock(&self.primary).entries {
             if let Some(blobs) = item.entry.get("blobs").and_then(Value::as_str)
@@ -430,13 +444,6 @@ impl Catalog {
             }
         }
         for entry in lock(&self.local_announces).values() {
-            if let Some(blobs) = entry.get("blobs").and_then(Value::as_str)
-                && let Some(key) = parse_hex32(blobs)
-            {
-                active.insert(key);
-            }
-        }
-        for (entry, _, _) in lock(&self.ephemeral).values() {
             if let Some(blobs) = entry.get("blobs").and_then(Value::as_str)
                 && let Some(key) = parse_hex32(blobs)
             {

@@ -18,13 +18,47 @@ use crate::protocol::{decode_op, hex_encode, is_hex64};
 
 type Key = [u8; 32];
 
-/// The files of other devices that this device listed in a channel and did not remove. They come
-/// from the logs this device wrote, one per channel it ever used. Those are whole on disk, so the
+/// What this device wrote to its channel logs.
+#[derive(Default)]
+pub(super) struct OwnLogs {
+    /// Entry key and announce, in the order of the first listing. A later announce of the same
+    /// entry replaces the earlier one in its place.
+    listed: Vec<(String, Value)>,
+    at: HashMap<String, usize>,
+    removed: HashSet<String>,
+}
+
+impl OwnLogs {
+    fn list(&mut self, entry: String, op: Value) {
+        self.removed.remove(&entry);
+        if let Some(&index) = self.at.get(&entry) {
+            self.listed[index].1 = op;
+        } else {
+            self.at.insert(entry.clone(), self.listed.len());
+            self.listed.push((entry, op));
+        }
+    }
+
+    /// Every announce this device listed, also those it removed later.
+    pub(super) fn announces(&self) -> impl Iterator<Item = &Value> {
+        self.listed.iter().map(|(_, op)| op)
+    }
+
+    /// The announces that this device did not remove.
+    fn current(&self) -> impl Iterator<Item = &Value> {
+        self.listed
+            .iter()
+            .filter(|(entry, _)| !self.removed.contains(entry))
+            .map(|(_, op)| op)
+    }
+}
+
+/// Every entry this device listed in a channel, and the keys of those it removed. They come from
+/// the logs this device wrote, one per channel it ever used. Those are whole on disk, so the
 /// answer needs no peer and no vault key, and it also holds while the channel loads, while an
 /// account moves, and after the device was paired again. An error means that a log could not be read.
-pub(super) fn listed_by_this_device(store: &Store) -> Result<Vec<Key>, String> {
-    let mut listed = HashMap::new();
-    let mut removed = HashSet::new();
+pub(super) fn read_own_logs(store: &Store) -> Result<OwnLogs, String> {
+    let mut logs = OwnLogs::default();
     for batch in store.cores().map_err(text)?.chunks(256) {
         let infos = store.get_infos(batch, INFO).map_err(text)?;
         for info in infos.into_iter().flatten() {
@@ -39,12 +73,20 @@ pub(super) fn listed_by_this_device(store: &Store) -> Result<Vec<Key>, String> {
                 continue;
             };
             if is_channel_log(&core)? {
-                read_own_log(&core, &auth.key, length, &mut listed, &mut removed)?;
+                read_own_log(&core, &auth.key, length, &mut logs)?;
             }
         }
     }
-    listed.retain(|entry, _| !removed.contains(entry));
-    let copies: HashSet<Key> = listed.into_values().collect();
+    Ok(logs)
+}
+
+/// The files of other devices that this device listed in a channel and did not remove.
+pub(super) fn listed_by_this_device(store: &Store) -> Result<Vec<Key>, String> {
+    let logs = read_own_logs(store)?;
+    let copies: HashSet<Key> = logs
+        .current()
+        .filter_map(|op| parse_hex32(op["blobs"].as_str()?))
+        .collect();
     let mut found = Vec::with_capacity(copies.len());
     for key in copies {
         let info = store
@@ -87,8 +129,7 @@ fn read_own_log(
     core: &CoreStorage,
     key: &Key,
     length: u64,
-    listed: &mut HashMap<String, Key>,
-    removed: &mut HashSet<String>,
+    logs: &mut OwnLogs,
 ) -> Result<(), String> {
     let writer = hex_encode(key);
     for index in 0..length {
@@ -101,16 +142,14 @@ fn read_own_log(
             continue;
         };
         if op["type"] == "remove" {
-            removed.extend(op["key"].as_str().map(str::to_owned));
+            logs.removed.extend(op["key"].as_str().map(str::to_owned));
         }
         if op["type"] == "announce"
             && let (Some(id), Some(blobs)) = (op["id"].as_str(), op["blobs"].as_str())
-            && let Some(blob_key) = parse_hex32(blobs)
+            && parse_hex32(blobs).is_some()
         {
             let offset = op["blob"]["blockOffset"].as_f64().unwrap_or(0.0) as u64;
-            let entry = format!("{id}/{writer}/{blobs}:{offset}");
-            removed.remove(&entry);
-            listed.insert(entry, blob_key);
+            logs.list(format!("{id}/{writer}/{blobs}:{offset}"), op);
         }
     }
     Ok(())

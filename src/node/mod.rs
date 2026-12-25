@@ -496,6 +496,10 @@ pub trait Node: Send + Sync + 'static {
     ) -> impl Future<Output = Value> + Send {
         async { Value::Null }
     }
+    /// `unlistedFiles()`: the media on this device that no loaded channel lists, largest first.
+    fn unlisted_files(&self) -> impl Future<Output = Vec<UnlistedFile>> + Send {
+        async { Vec::new() }
+    }
     /// `reclaimLegacyStorage({ legacyDirs, protectDirs, importDiscoverFollows })`.
     fn reclaim_legacy_storage(
         &self,
@@ -586,6 +590,7 @@ pub mod safe_dir_scan;
 pub mod sources;
 pub mod storage;
 pub mod storage_breakdown;
+pub mod unlisted_files;
 #[cfg(test)]
 mod writer_order_tests;
 

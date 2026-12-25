@@ -228,7 +228,7 @@ impl CoreBucket {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BucketKind {
+pub(super) enum BucketKind {
     Owned,
     Pinned,
     Kept,
@@ -448,16 +448,26 @@ impl Buckets {
     }
 }
 
-fn inspect_core_buckets(
-    ctx: &BreakdownContext<'_>,
-    buckets: &mut Buckets,
-    label_state: &mut LabelState,
-) -> (u64, u64) {
+/// What the scan knows of one core on disk.
+pub(super) struct CoreRecord<'a> {
+    pub kind: BucketKind,
+    pub key: Option<[u8; 32]>,
+    pub disc: &'a [u8; 32],
+    pub alias: Option<&'a str>,
+    pub length: u64,
+    pub local_bytes: u64,
+    pub signed_bytes: u64,
+    pub unavailable: bool,
+    pub writable: bool,
+    pub scopes: &'a [String],
+}
+
+/// Shows `visit` one record for each core on disk: its kind, size and local bytes. Reads only,
+/// and wakes no core. Returns the number of cores on disk.
+pub(super) fn scan_cores(ctx: &BreakdownContext<'_>, mut visit: impl FnMut(CoreRecord<'_>)) -> u64 {
     let Ok(all_discs) = ctx.store.cores() else {
-        return (0, 0);
+        return 0;
     };
-    let total_cores = all_discs.len() as u64;
-    let mut unavailable_count = 0u64;
     let info_opts = InfoOptions {
         auth: true,
         head: true,
@@ -513,30 +523,55 @@ fn inspect_core_buckets(
                 local_bytes = 0;
                 signed_bytes = 0;
             }
-            let bucket = buckets.get_mut(kind);
-            bucket.count += 1;
-            if unavailable {
-                bucket.unavailable_count += 1;
-                unavailable_count += 1;
-            }
-            if local_bytes > 0 {
-                bucket.non_empty_count += 1;
-            }
-            bucket.local_bytes = bucket.local_bytes.saturating_add(local_bytes);
-            bucket.signed_bytes = bucket.signed_bytes.saturating_add(signed_bytes);
-            let display_key = key.map_or_else(|| hex_encode(disc), |k| hex_encode(&k));
-            bucket.push_top(TopCore {
-                key: prefix12(&display_key),
-                alias: sanitize_core_alias(alias, label_state),
+            visit(CoreRecord {
+                kind,
+                key,
+                disc,
+                alias,
                 length,
                 local_bytes,
                 signed_bytes,
                 unavailable,
                 writable,
-                scopes: sanitize_scope_types(&scopes),
+                scopes: &scopes,
             });
         }
     }
+    all_discs.len() as u64
+}
+
+fn inspect_core_buckets(
+    ctx: &BreakdownContext<'_>,
+    buckets: &mut Buckets,
+    label_state: &mut LabelState,
+) -> (u64, u64) {
+    let mut unavailable_count = 0u64;
+    let total_cores = scan_cores(ctx, |rec| {
+        let bucket = buckets.get_mut(rec.kind);
+        bucket.count += 1;
+        if rec.unavailable {
+            bucket.unavailable_count += 1;
+            unavailable_count += 1;
+        }
+        if rec.local_bytes > 0 {
+            bucket.non_empty_count += 1;
+        }
+        bucket.local_bytes = bucket.local_bytes.saturating_add(rec.local_bytes);
+        bucket.signed_bytes = bucket.signed_bytes.saturating_add(rec.signed_bytes);
+        let display_key = rec
+            .key
+            .map_or_else(|| hex_encode(rec.disc), |k| hex_encode(&k));
+        bucket.push_top(TopCore {
+            key: prefix12(&display_key),
+            alias: sanitize_core_alias(rec.alias, label_state),
+            length: rec.length,
+            local_bytes: rec.local_bytes,
+            signed_bytes: rec.signed_bytes,
+            unavailable: rec.unavailable,
+            writable: rec.writable,
+            scopes: sanitize_scope_types(rec.scopes),
+        });
+    });
     (total_cores, unavailable_count)
 }
 
