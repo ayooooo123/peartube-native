@@ -2044,7 +2044,7 @@ where
                 self.save();
             } else {
                 if let Some(blobs) = existing.get("blobs").and_then(Value::as_str) {
-                    self.node.keep_copy(blobs, false);
+                    let _ = self.node.keep_copy(blobs, false);
                 }
                 self.with_job(id, |job| {
                     job.status = JobStatus::Running;
@@ -2258,7 +2258,9 @@ where
             job.bytes = Some(0);
         });
         self.save();
-        self.node.keep_copy(&blobs, true);
+        self.node
+            .keep_copy(&blobs, true)
+            .map_err(AcquireError::Message)?;
         let _ = self.node.warm(&op).await;
         let inner_weak = Arc::downgrade(self);
         let job_id = id.to_owned();
@@ -2283,7 +2285,7 @@ where
         if matched {
             return Ok(Some(op));
         }
-        self.node.keep_copy(&blobs, false);
+        let _ = self.node.keep_copy(&blobs, false);
         if let Some(key) = src.get("key").and_then(Value::as_str) {
             let _ = self.node.clear_cache(Some(key), None).await;
         }
@@ -2559,7 +2561,7 @@ where
                 && let Some(existing) = &job.existing
                 && let Some(blobs) = existing.get("blobs").and_then(Value::as_str)
             {
-                self.node.keep_copy(blobs, false);
+                let _ = self.node.keep_copy(blobs, false);
             }
         }
         if closed
@@ -2844,7 +2846,7 @@ where
                 inner.drop_core(store);
             }
             if let Some(blobs) = drop_existing {
-                inner.node.keep_copy(&blobs, false);
+                let _ = inner.node.keep_copy(&blobs, false);
             }
             diagnostics::event(
                 Level::Info,
@@ -2884,7 +2886,7 @@ where
                     .and_then(|e| e.get("blobs"))
                     .and_then(Value::as_str)
                 {
-                    inner.node.keep_copy(blobs, false);
+                    let _ = inner.node.keep_copy(blobs, false);
                 }
             }
             return Ok(Some(removed.public_json()));

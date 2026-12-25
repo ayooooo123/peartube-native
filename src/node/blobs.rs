@@ -42,6 +42,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use super::kept::{self, KeptCopies};
+use crate::diagnostics::{self, Level};
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
 use crate::node::api::{
@@ -172,6 +174,8 @@ pub enum BlobsError {
         expected: String,
         got: String,
     },
+    /// `kept-copies.json` is lost and could not be rebuilt yet.
+    KeptUnknown,
     Closing,
     Core(CoreError),
     Store(corestore::Error),
@@ -214,6 +218,10 @@ impl std::fmt::Display for BlobsError {
                     "SHA-256 mismatch rechunking {id}: expected {expected}, got {got}"
                 )
             }
+            Self::KeptUnknown => write!(
+                f,
+                "PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute."
+            ),
             Self::Closing => write!(f, "Node closing"),
             Self::Core(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
@@ -280,6 +288,10 @@ pub trait BlobHost: Send + Sync {
     fn ephemeral_announces(&self) -> SendFuture<'_, Vec<Announce>>;
     /// Walk the whole catalog once, so a cache pass sees blocks that survived a restart.
     fn refresh_catalog(&self) -> SendFuture<'_, ()>;
+    /// This start created the store, so it holds no files yet.
+    fn store_is_new(&self) -> bool {
+        false
+    }
     fn db_disk_bytes(&self) -> u64;
     /// Bytes the filesystem can spare, or `None` when unknown (unbounded).
     fn free_bytes(&self) -> Option<u64>;
@@ -730,7 +742,9 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// `sourcePeers`: peers that have sent this node verified blocks, forgotten with the peer's
     /// last connection. Only their `peartube/bulk-busy` claims count.
     source_peers: Mutex<HashSet<[u8; 32]>>,
-    kept: Mutex<Vec<[u8; 32]>>,
+    kept: Mutex<KeptCopies>,
+    /// Held while the lost list of saved copies is rebuilt.
+    kept_rebuild: tokio::sync::Mutex<()>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
@@ -810,6 +824,10 @@ where
             });
         }
         let slot_set: HashSet<[u8; 32]> = slots.iter().map(|s| s.key).collect();
+        let mut kept = KeptCopies::load(&storage);
+        if kept.is_lost() && host.store_is_new() {
+            kept.settle([]);
+        }
         let inner = Arc::new(Inner {
             store,
             storage,
@@ -825,7 +843,8 @@ where
             warm: Mutex::new(Warm::default()),
             block_counts: Mutex::new(HashMap::new()),
             source_peers: Mutex::new(HashSet::new()),
-            kept: Mutex::new(Vec::new()),
+            kept: Mutex::new(kept),
+            kept_rebuild: tokio::sync::Mutex::new(()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
@@ -876,7 +895,6 @@ where
             blobs.ensure_block_counter(&session).await;
         }
         blobs.load_lru();
-        blobs.load_kept();
         blobs.load_pins();
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
@@ -986,49 +1004,60 @@ where
         out
     }
 
-    pub fn keep_copy(&self, hex_key: &str, on: bool) {
+    /// Marks a copy as saved, or gives it back to the cache. After an error nothing changed.
+    pub fn keep_copy(&self, hex_key: &str, on: bool) -> std::io::Result<()> {
         if !is_hex64(hex_key) {
-            return;
+            return Ok(());
         }
         let Some(key) = parse_hex32(hex_key) else {
-            return;
+            return Ok(());
         };
-        let mut kept = lock(&self.inner.kept);
-        let has = kept.contains(&key);
-        if has == on {
-            return;
+        let changed = lock(&self.inner.kept).set(key, on);
+        if let Err(error) = &changed {
+            warn("saved files list not written", error);
         }
-        let mut next = kept.clone();
-        if on {
-            next.push(key);
-        } else {
-            next.retain(|k| *k != key);
-        }
-        let list: Vec<Value> = next.iter().map(|k| Value::String(hex(k))).collect();
-        let payload = Value::Array(list).to_string();
-        let path = self.inner.storage.join("kept-copies.json");
-        if write_private_atomic(&path, payload.as_bytes()).is_ok() {
-            *kept = next;
-        }
+        changed
     }
 
-    fn load_kept(&self) {
-        let path = self.inner.storage.join("kept-copies.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
-            return;
-        };
-        let mut kept = lock(&self.inner.kept);
-        for item in list {
-            if is_hex64(&item)
-                && let Some(key) = parse_hex32(&item)
-                && !kept.contains(&key)
-            {
-                kept.push(key);
-            }
+    /// While true, no cleanup may delete a block.
+    fn kept_is_lost(&self) -> bool {
+        lock(&self.inner.kept).is_lost()
+    }
+
+    /// Rebuilds a lost list of saved copies. An error means that nothing may be deleted.
+    ///
+    /// Only a save keeps a copy (`acquire`): it is in `jobs.json` before that, and in this device's
+    /// own channel log after it. That a file is whole proves nothing: a film streamed to its end is
+    /// whole too.
+    async fn settle_kept(&self) -> Result<(), BlobsError> {
+        if !self.kept_is_lost() {
+            return Ok(());
         }
+        let _one = self.inner.kept_rebuild.lock().await;
+        // Another caller may have rebuilt it during the wait.
+        if !self.kept_is_lost() {
+            return Ok(());
+        }
+        let store = self.inner.store.store().clone();
+        let storage = self.inner.storage.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            // Jobs first: a save that ends in between is then in the log.
+            let mut found = kept::job_copies(&storage);
+            found.extend(kept::listed_by_this_device(&store)?);
+            Ok::<_, String>(found)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        if self.inner.host.closing() {
+            return Err(BlobsError::Closing);
+        }
+        let mut found = found.map_err(|error| {
+            warn("saved files list not rebuilt", &error);
+            BlobsError::KeptUnknown
+        })?;
+        found.retain(|key| !self.is_owned_blob(key));
+        lock(&self.inner.kept).settle(found);
+        Ok(())
     }
 
     fn load_pins(&self) {
@@ -2962,7 +2991,7 @@ where
             let has_local_blobs = {
                 let ledger = lock(&self.inner.ledger);
                 !ledger.owned.is_empty() || ledger.cached.values().any(|meta| meta.blocks > 0)
-            } || !lock(&self.inner.kept).is_empty()
+            } || lock(&self.inner.kept).iter().next().is_some()
                 || !lock(&self.inner.pins).by_blob.is_empty()
                 || self
                     .inner
@@ -3129,6 +3158,9 @@ where
     /// Drains spent blocks behind the playhead, oldest first, and reclaims the space once.
     pub async fn evict_behind(&self, key: &[u8; 32], blob: BlobId, opts: EvictOptions) -> u64 {
         if blob.block_length <= 16 || self.is_owned_blob(key) || self.is_held(key) {
+            return 0;
+        }
+        if self.settle_kept().await.is_err() || self.is_held(key) {
             return 0;
         }
         let _gate = self.hex_gate(*key).lock_owned().await;
@@ -3313,6 +3345,7 @@ where
         max_touch_seq: u64,
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
+            || self.kept_is_lost()
             || self.is_owned_blob(key)
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
@@ -3447,6 +3480,9 @@ where
         let _pass = self.inner.ceiling_pass.lock().await;
         let _ = self.hydrate_cached_lru().await;
         let _ = self.adopt_orphan_cores(false).await;
+        // Before the limit check: a lost list is rebuilt at the first pass, not after more films
+        // were streamed.
+        let kept_known = self.settle_kept().await;
         let budget = self.cache_max_bytes();
         let mut total = self.cached_total_bytes().await;
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
@@ -3503,6 +3539,13 @@ where
                 };
             }
             disk_excess = disk_after.saturating_sub(target);
+        }
+        if let Err(error) = kept_known {
+            warn("cache cleanup skipped", &error);
+            return CacheCeiling {
+                evicted: 0,
+                cached_bytes: total,
+            };
         }
         let need_to_free = total.saturating_sub(target).max(disk_excess);
         let playing = self.resolve_playing_key(keep_hex);
@@ -3777,6 +3820,7 @@ where
         key: Option<&str>,
         keep_blobs_hex: Option<[u8; 32]>,
     ) -> Result<CacheCleared, BlobsError> {
+        self.settle_kept().await?;
         if let Some(key) = key {
             return self.clear_cache_entry(key).await;
         }
@@ -5173,7 +5217,16 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) {
     let _ = write_private_atomic(path, bytes).ok();
 }
 
-fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn warn(message: &str, error: &dyn std::fmt::Display) {
+    diagnostics::event(
+        Level::Warn,
+        "blobs",
+        message,
+        Some(json!({ "error": error.to_string() })),
+    );
+}
+
+pub(super) fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     #[cfg(unix)]
     {

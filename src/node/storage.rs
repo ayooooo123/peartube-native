@@ -112,6 +112,7 @@ pub fn read_core_stats_from_store(store: &Store, discovery_key: &[u8; 32]) -> Op
 pub struct Storage {
     path: PathBuf,
     store: Corestore,
+    is_new: bool,
     worklet: bool,
     mobile_worklet: bool,
 }
@@ -122,8 +123,10 @@ impl Storage {
         // Split large Hypercore replication want ranges into bounded 4096-block chunks.
         hypercore::enable_small_wants(true);
         let path = path.as_ref().to_path_buf();
+        let folder = path.join("corestore");
+        let is_new = matches!(folder.try_exists(), Ok(false));
         let store = Corestore::open_with_options(
-            &path.join("corestore"),
+            &folder,
             hypercore::storage::StoreOptions {
                 wal,
                 extra_column_families: vec![LOCAL_DB_CF.to_owned()],
@@ -134,6 +137,7 @@ impl Storage {
         Ok(Self {
             path,
             store,
+            is_new,
             worklet,
             mobile_worklet,
         })
@@ -145,6 +149,11 @@ impl Storage {
 
     pub fn store(&self) -> &Corestore {
         &self.store
+    }
+
+    /// This start created the store, so it holds no files yet.
+    pub fn is_new(&self) -> bool {
+        self.is_new
     }
 
     pub fn worklet(&self) -> bool {

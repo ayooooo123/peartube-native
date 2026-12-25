@@ -129,7 +129,7 @@ impl Node for HeldNode {
             callback: Box<dyn Fn(Self::Connection) + Send + Sync>
         ) -> Self::ConnectionSubscription;
         fn onchange(&self) -> watch::Receiver<u64>;
-        fn keep_copy(&self, blobs: &str, on: bool);
+        fn keep_copy(&self, blobs: &str, on: bool) -> Result<(), String>;
         async fn find_entry(&self, key: &str) -> Answer<Option<Value>>;
         async fn blob_core(&self, key: &str) -> Answer<Self::Core>;
         async fn seedable_cores(&self, include_cached: bool) -> Answer<Vec<api::SeedableCore>>;

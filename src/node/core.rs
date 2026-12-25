@@ -463,6 +463,12 @@ impl BlobHost for Host {
         })
     }
 
+    fn store_is_new(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.storage.is_new())
+    }
+
     fn db_disk_bytes(&self) -> u64 {
         self.0.upgrade().map_or(0, |shared| {
             dir_bytes(&shared.storage.path().join("corestore"))
@@ -3559,7 +3565,8 @@ impl Node for CoreNode {
         self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
             let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
-            self.blobs().keep_copy(&previous.blobs, false);
+            // After a failed write the copy only stays longer.
+            let _ = self.blobs().keep_copy(&previous.blobs, false);
         }
         channel.changed();
         Ok(())
@@ -3678,8 +3685,10 @@ impl Node for CoreNode {
         blobs.entry_cached_bytes(open.as_ref(), entry).await
     }
 
-    fn keep_copy(&self, blobs_hex: &str, on: bool) {
-        self.blobs().keep_copy(blobs_hex, on);
+    fn keep_copy(&self, blobs_hex: &str, on: bool) -> Result<(), String> {
+        self.blobs().keep_copy(blobs_hex, on).map_err(|error| {
+            format!("Could not save this file to the list of saved files: {error}")
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

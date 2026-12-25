@@ -264,7 +264,11 @@ pub trait Node: Send + Sync + 'static {
     fn held_bytes(&self, _entry: &Announce) -> impl Future<Output = u64> + Send {
         async { 0 }
     }
-    fn keep_copy(&self, _blobs: &str, _on: bool) {}
+    /// Marks another device's file as saved here, or gives it back to the cache. After an error
+    /// the file is not saved.
+    fn keep_copy(&self, _blobs: &str, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
     fn copy_existing(
         &self,
@@ -563,6 +567,7 @@ pub mod core;
 pub mod dht_cache;
 pub mod factory;
 pub mod hash_state;
+mod kept;
 mod key_order;
 pub mod local_db;
 pub mod meta;

@@ -559,6 +559,8 @@ struct FakeNode {
     refuse_writes: std::sync::atomic::AtomicBool,
     /// The `keepCopy` calls: `keep <first 4 of blobs> <on>`.
     kept: Mutex<Vec<String>>,
+    /// The list of saved files cannot be written.
+    keep_fails: std::sync::atomic::AtomicBool,
     /// While set, `append` and the next `put` behave as its mode says (library-write-stall.test.js `stallingNode`).
     stall: Mutex<Option<Arc<Stall>>>,
 }
@@ -772,6 +774,7 @@ impl FakeNode {
             gate: Mutex::new(None),
             refuse_writes: std::sync::atomic::AtomicBool::new(false),
             kept: Mutex::new(Vec::new()),
+            keep_fails: std::sync::atomic::AtomicBool::new(false),
             stall: Mutex::new(None),
         })
     }
@@ -1064,9 +1067,13 @@ impl Node for FakeNode {
             .map_err(|error| AppendError::Failed(error.to_string()))
     }
 
-    fn keep_copy(&self, blobs: &str, on: bool) {
+    fn keep_copy(&self, blobs: &str, on: bool) -> Result<(), String> {
         let head: String = blobs.chars().take(4).collect();
         self.kept.lock().unwrap().push(format!("keep {head} {on}"));
+        if on && self.keep_fails.load(Ordering::SeqCst) {
+            return Err("No space left on device".to_owned());
+        }
+        Ok(())
     }
 
     async fn publish(
@@ -2426,6 +2433,33 @@ async fn a_channel_write_that_never_returns_ends_each_attempt_with_a_reason_and_
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(done_ids(&harness), ["stalled-job"]);
     assert_eq!(gate.calls(), ["append imdb:tt9900032"]);
+}
+
+/// Cache cleanup may delete a copy that is not on the list of saved files, so that save must not end as done.
+#[tokio::test]
+async fn a_save_fails_when_the_list_of_saved_files_cannot_be_written() {
+    let job = json!({
+        "jobId": "full-disk", "id": "imdb:tt9900040", "title": "Full disk", "plugin": "http-acquire",
+        "channel": true, "status": "queued", "created": NOW, "source": null,
+        "existing": {
+            "key": "copy", "size": 1, "sha256": "3".repeat(64), "blobs": "4".repeat(64),
+            "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 1 }
+        }
+    });
+    let harness = Harness::with_options(AcquirePath::Acquirer, Some(json!([job])), |node, _| {
+        node.keep_fails.store(true, Ordering::SeqCst);
+    });
+    let acquirer = harness.acquirer.as_ref().unwrap();
+    let job = || acquirer.get("full-disk").expect("job");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        until(|| job()["status"] == "failed"),
+    )
+    .await
+    .expect("the save fails");
+    let error = job()["error"].to_string();
+    assert!(error.contains("No space left on device"), "{error}");
+    assert!(done_ids(&harness).is_empty());
 }
 
 /// One saved job left `announcing` whose channel write the test lands or fails (`announcingJob`).
