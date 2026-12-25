@@ -809,7 +809,8 @@ fn channel_key_of(seed: &str) -> Option<String> {
 /// channel the settings name, a granted writer's access lives in its writer core, and a founder
 /// appending from an empty genesis core forks the core its peers hold. Returns the folder it moved,
 /// or `None` when `storage_dir` is in use or no old folder clearly belongs to this account. Refuses,
-/// moving nothing, an old folder a newer engine wrote: it would become the node's folder.
+/// moving nothing, an old folder a newer engine wrote (it would become the node's folder) or one
+/// that another process has open: a start without it would go on with a new writer.
 pub fn adopt_legacy_node_store(
     storage_dir: &Path,
     tracker: &str,
@@ -822,11 +823,12 @@ pub fn adopt_legacy_node_store(
     let Some(parent) = storage_dir.parent() else {
         return Ok(None);
     };
-    let Some(dir) = pick_legacy_store(&parent.join("trackers"), tracker, master_seed, mnemonic)
+    let Some(dir) = pick_legacy_store(&parent.join("trackers"), tracker, master_seed, mnemonic)?
     else {
         return Ok(None);
     };
     crate::storage_format::assert_storage_format(&dir).map_err(|err| err.to_string())?;
+    let _locks = lock_store(&dir)?;
     let moved = match std::fs::remove_dir(storage_dir) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
         _ => std::fs::rename(&dir, storage_dir),
@@ -845,6 +847,45 @@ pub fn adopt_legacy_node_store(
             Ok(None)
         }
     }
+}
+
+/// Takes the locks that an engine holds on an open store; dropping the files lets go. Refuses when
+/// another process holds one. The JS engine locks with `fcntl` on Linux and Android and with
+/// `flock` on Apple; this engine always uses `flock`.
+#[cfg(unix)]
+fn lock_store(dir: &Path) -> Result<Vec<std::fs::File>, String> {
+    use rustix::fs::{FlockOperation, fcntl_lock, flock};
+    use rustix::io::Errno;
+    let mut files = Vec::new();
+    for name in ["CORESTORE", "db/LOCK"] {
+        let path = dir.join("corestore").join(name);
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("opening {} failed: {err}", path.display())),
+        };
+        // One kind at a time: on Apple the two kinds conflict, also within one process.
+        fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive)
+            .and_then(|()| fcntl_lock(&file, FlockOperation::Unlock))
+            .and_then(|()| flock(&file, FlockOperation::NonBlockingLockExclusive))
+            .map_err(|err| match err {
+                Errno::WOULDBLOCK | Errno::ACCESS => {
+                    "The old library is open in another process".to_owned()
+                }
+                err => format!("locking {} failed: {err}", path.display()),
+            })?;
+        files.push(file);
+    }
+    Ok(files)
+}
+
+#[cfg(not(unix))]
+fn lock_store(_dir: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// `openStartStorage(storageDir, names)`: a start's node folder, through the one storage gate. A
@@ -910,69 +951,124 @@ fn named_account(tracker: &str, master_seed: &str, mnemonic: &str) -> Option<(St
     Some((channel, seed))
 }
 
-/// The old folder of the account the start names: the folder named after its channel, as builds
-/// before #769 named it, or else the only one whose identity owns that channel. When the start
-/// names no account, the only old folder that holds an identity. Never a folder whose saved seed
-/// the start's seed would replace.
+/// Where builds before #769 kept a node whose settings named no account: Android, then iOS and the
+/// Mac.
+const LEGACY_DEFAULT_FOLDERS: [&str; 2] = ["channels-v2", "default"];
+
+/// An old store folder with its saved identity.
+struct LegacyStore {
+    name: String,
+    dir: PathBuf,
+    vaulted: bool,
+    has_identity: bool,
+    identity: LegacyIdentity,
+}
+
+/// The old folder whose writer the start goes on with. For a start that names an account: the
+/// folder that founded its channel, because only that one signs the channel's first log; else the
+/// folder those builds opened for the same settings (named after the channel, or `linked` for a
+/// phrase). Never one whose saved seed the start's seed would replace. For a start that names none:
+/// the default folder of those builds, else one that founded a channel. A folder that only joined
+/// one must not open without its key: it would found the channel again, over another device's log.
+/// Size does not count: a folder can hold most of the titles and still have no writer that works.
 fn pick_legacy_store(
     trackers: &Path,
     tracker: &str,
     master_seed: &str,
     mnemonic: &str,
-) -> Option<PathBuf> {
-    let (channel, mut seed) = named_account(tracker, master_seed, mnemonic)?;
-    let dir = find_legacy_store(trackers, &channel);
-    let refused = dir
-        .as_deref()
-        .is_some_and(|dir| !seed.is_empty() && !keeps_seed(dir, &seed));
-    zeroize::Zeroize::zeroize(&mut seed);
-    if refused {
-        if let Some(dir) = &dir {
-            eprintln!(
-                "not moving the old node store {}: it holds another account's seed",
-                dir.display()
-            );
+) -> Result<Option<PathBuf>, String> {
+    let Some((channel, mut seed)) = named_account(tracker, master_seed, mnemonic) else {
+        return Ok(None);
+    };
+    let named = !channel.is_empty();
+    let stores = legacy_stores(trackers);
+    let is_default = |store: &LegacyStore| LEGACY_DEFAULT_FOLDERS.contains(&store.name.as_str());
+    let claims = |store: &&LegacyStore| {
+        if named {
+            store.name == channel || owns_channel(&store.identity, &channel)
+        } else {
+            store.has_identity
         }
-        return None;
+    };
+    let usable = |store: &&LegacyStore| {
+        if named {
+            seed.is_empty() || keeps_seed(store, &seed)
+        } else {
+            !store.identity.founded.is_empty() || is_default(store)
+        }
+    };
+    let mut order = LEGACY_DEFAULT_FOLDERS.to_vec();
+    if named {
+        order.splice(0..0, [channel.as_str(), "linked"]);
     }
-    dir
+    // Founders first; then the name order. `min_by_key` keeps the first of equals: the lowest name.
+    let rank = |store: &&LegacyStore| {
+        let founder =
+            named && store.identity.errors.is_empty() && store.identity.founded == channel;
+        let at = order.iter().position(|name| *name == store.name);
+        (!founder, at.unwrap_or(order.len()))
+    };
+    let claimed = stores.iter().filter(claims).count();
+    let pick = stores
+        .iter()
+        .filter(claims)
+        .filter(usable)
+        .min_by_key(rank)
+        .map(|store| store.dir.clone());
+    zeroize::Zeroize::zeroize(&mut seed);
+    // Folder names can be channel keys, so this line has only counts.
+    if stores.len() > 1 || (claimed > 0 && pick.is_none()) {
+        let unreadable = stores
+            .iter()
+            .filter(|store| !store.identity.errors.is_empty())
+            .count();
+        eprintln!(
+            "old node stores: {}, of this account: {claimed}, unreadable: {unreadable}, \
+             moving: {}; the others stay",
+            stores.len(),
+            usize::from(pick.is_some())
+        );
+    }
+    // A start that names no account must not begin a new one beside a store a newer engine wrote.
+    if pick.is_none() && !named {
+        for store in stores.iter().filter(claims) {
+            crate::storage_format::assert_storage_format(&store.dir)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    Ok(pick)
 }
 
-fn find_legacy_store(trackers: &Path, owner: &str) -> Option<PathBuf> {
+/// Every old store folder with its saved identity, in name order.
+fn legacy_stores(trackers: &Path) -> Vec<LegacyStore> {
     let entries = match std::fs::read_dir(trackers) {
         Ok(entries) => entries,
         Err(err) => {
             if err.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("reading {} failed: {err}", trackers.display());
             }
-            return None;
+            return Vec::new();
         }
     };
-    let stores: Vec<PathBuf> = entries
+    let mut stores: Vec<LegacyStore> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|dir| is_node_store(dir))
+        .map(|dir| {
+            let vaulted = dir.join("vault.enc").exists();
+            LegacyStore {
+                name: dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                vaulted,
+                has_identity: vaulted || dir.join("identity.json").exists(),
+                identity: read_legacy_identity(&dir),
+                dir,
+            }
+        })
         .collect();
-    let only = |mut found: Vec<PathBuf>| (found.len() == 1).then(|| found.remove(0));
-    if !owner.is_empty() {
-        if let Some(named) = stores
-            .iter()
-            .find(|dir| dir.file_name().is_some_and(|name| name == owner))
-        {
-            return Some(named.clone());
-        }
-        return only(
-            stores
-                .into_iter()
-                .filter(|dir| owns_channel(dir, owner))
-                .collect(),
-        );
-    }
-    only(
-        stores
-            .into_iter()
-            .filter(|dir| dir.join("identity.json").exists() || dir.join("vault.enc").exists())
-            .collect(),
-    )
+    stores.sort_by(|a, b| a.name.cmp(&b.name));
+    stores
 }
 
 fn is_node_store(dir: &Path) -> bool {
@@ -988,20 +1084,19 @@ fn is_node_store(dir: &Path) -> bool {
 
 /// The node loads the start's seed over the folder's own, so a folder keeps its account only when
 /// it holds that same seed, a vault for the same channel, or no seed at all.
-fn keeps_seed(dir: &Path, seed: &str) -> bool {
-    let legacy = read_legacy_identity(dir);
+fn keeps_seed(store: &LegacyStore, seed: &str) -> bool {
+    let legacy = &store.identity;
     if !legacy.errors.is_empty() {
         return false;
     }
-    if dir.join("vault.enc").exists() {
+    if store.vaulted {
         return !legacy.channel_key.is_empty()
             && channel_key_of(seed).as_deref() == Some(legacy.channel_key.as_str());
     }
     legacy.seed.is_empty() || legacy.seed == seed
 }
 
-fn owns_channel(dir: &Path, key: &str) -> bool {
-    let legacy = read_legacy_identity(dir);
+fn owns_channel(legacy: &LegacyIdentity, key: &str) -> bool {
     if !legacy.errors.is_empty() {
         return false;
     }
@@ -1650,9 +1745,11 @@ mod tests {
             })),
         );
 
-        // Several accounts and nothing to choose by: no folder moves.
-        assert_eq!(adopt("", "", ""), None);
-        assert!(a.exists() && linked.exists() && vaulted.exists());
+        // Several accounts and settings that name none: the default folder of the older build
+        // moves, the others stay.
+        assert_eq!(adopt("", "", ""), Some(a.clone()));
+        assert!(!a.exists() && linked.exists() && vaulted.exists());
+        std::fs::rename(&node_dir, &a).expect("move it back");
 
         // The recovery phrase names the account, not the folder.
         assert_eq!(adopt("", "", PHRASE), Some(linked.clone()));
@@ -1686,6 +1783,135 @@ mod tests {
 
         // With one old account left, it moves when the start names no account.
         assert_eq!(adopt("", "", ""), Some(a));
+    }
+
+    /// App `test/legacy-folder-pick.test.js`, "an old folder that another process has open is not
+    /// moved".
+    #[test]
+    fn an_old_folder_that_is_open_elsewhere_is_not_moved() {
+        let root = tempfile::tempdir().expect("root");
+        let node = root.path().join("node");
+        let old = root.path().join("trackers/channels-v2");
+        std::fs::create_dir_all(old.join("corestore/db")).expect("old folder");
+        std::fs::write(old.join("identity.json"), "{}").expect("identity");
+        for name in ["CORESTORE", "db/LOCK"] {
+            // A second handle on the file conflicts like one of another process.
+            let held = std::fs::File::create(old.join("corestore").join(name)).expect("lock file");
+            rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .expect("held");
+            let refused = adopt_legacy_node_store(&node, "", "", "").expect_err(name);
+            assert!(refused.contains("open in another process"), "{refused}");
+            assert!(old.join("corestore").exists() && !node.exists(), "{name}");
+        }
+        let moved = adopt_legacy_node_store(&node, "", "", "").expect("free again");
+        assert_eq!(moved, Some(old));
+    }
+
+    /// App `test/legacy-folder-pick.test.js`, "the same folder is chosen each time, whatever the
+    /// sizes and whatever cannot be read".
+    #[test]
+    fn the_folder_whose_writer_works_moves_whatever_the_sizes() {
+        const SEED_A: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        const SEED_B: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+        let key = channel_key_of(SEED_A).expect("channel of SEED_A");
+        let key = key.as_str();
+        let identity = |seed: &str, founded: &str| {
+            serde_json::json!({ "masterSeed": seed, "founded": founded }).to_string()
+        };
+        let joined = identity(SEED_A, "");
+        let founder = identity(SEED_A, key);
+        let foreign = identity(SEED_B, key);
+        let (joined, founder, foreign) = (joined.as_str(), founder.as_str(), foreign.as_str());
+        let broken = "{";
+        // (what, folders, (tracker, seed), the folder that moves)
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            (&'a str, &'a str),
+            Option<&'a str>,
+        );
+        let cases: [Case<'_>; 9] = [
+            (
+                "the founder",
+                &[("linked", joined), ("channels-v2", founder)],
+                ("", SEED_A),
+                Some("channels-v2"),
+            ),
+            (
+                "two joined folders, seed",
+                &[("zz", joined), ("linked", joined)],
+                ("", SEED_A),
+                Some("linked"),
+            ),
+            (
+                "two joined folders, key",
+                &[("linked", joined), (key, joined)],
+                (key, ""),
+                Some(key),
+            ),
+            (
+                "two founders, seed",
+                &[("channels-v2", founder), ("linked", founder)],
+                ("", SEED_A),
+                Some("linked"),
+            ),
+            (
+                "a founder with another seed",
+                &[("channels-v2", foreign), (key, joined)],
+                (key, SEED_A),
+                Some(key),
+            ),
+            (
+                "an unreadable folder beside a match",
+                &[("channels-v2", broken), ("linked", joined)],
+                ("", SEED_A),
+                Some("linked"),
+            ),
+            (
+                "an unreadable default folder",
+                &[("channels-v2", broken), ("linked", joined)],
+                ("", ""),
+                Some("channels-v2"),
+            ),
+            (
+                "no default folder",
+                &[("zz", founder), ("bb", founder), ("linked", joined)],
+                ("", ""),
+                Some("bb"),
+            ),
+            (
+                "nothing that founded a channel",
+                &[("aa", joined), ("linked", joined)],
+                ("", ""),
+                None,
+            ),
+        ];
+        for (what, folders, (tracker, seed), moves) in cases {
+            // The folder that must not move holds far more data; then the other way around.
+            for big in [false, true] {
+                let root = tempfile::tempdir().expect("tempdir");
+                let trackers = root.path().join("trackers");
+                for (name, identity) in folders {
+                    let store = trackers.join(name).join("corestore");
+                    std::fs::create_dir_all(&store).expect("store dir");
+                    let bytes = if (Some(*name) == moves) == big {
+                        1 << 20
+                    } else {
+                        0
+                    };
+                    std::fs::write(store.join("data"), vec![0; bytes]).expect("data");
+                    std::fs::write(trackers.join(name).join("identity.json"), identity)
+                        .expect("identity");
+                }
+                let moved = adopt_legacy_node_store(&root.path().join("node"), tracker, seed, "")
+                    .expect(what);
+                assert_eq!(moved, moves.map(|name| trackers.join(name)), "{what}");
+                for (name, _) in folders {
+                    let stays = trackers.join(name).join("corestore/data").exists();
+                    assert_eq!(stays, Some(*name) != moves, "{what}: {name}");
+                }
+            }
+        }
     }
 
     #[test]
