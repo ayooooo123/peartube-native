@@ -1230,6 +1230,161 @@ async fn cast_routes(bootstrap: &Value, dir: &std::path::Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// ----------------------------------------------------------------------------- swarm health
+
+/// The keys of the `dht` object in the heartbeat line and in `/v1/status`.
+const DHT_HEALTH: [&str; 14] = [
+    "at",
+    "reachable",
+    "firewall",
+    "routingTableSize",
+    "relayNodes",
+    "bootstrapNodes",
+    "announcedTopics",
+    "topicsNeverAnnounced",
+    "lastAnnounceAt",
+    "stalestAnnounceAt",
+    "lastAnnounceFailedAt",
+    "publicPeers",
+    "connections",
+    "publicDeafSince",
+];
+
+/// A relay that announces with no public peer says since when, in its heartbeat line and in
+/// `/v1/status`, and a public peer clears it. The relay lost its public peers for 6.8 days once
+/// and neither place showed it.
+#[test]
+fn the_heartbeat_and_status_report_the_public_swarm() {
+    let testnet = testnet();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(240),
+            public_swarm_health(&testnet.bootstrap, dir.path()),
+        )
+        .await
+        .expect("the relay reports its public swarm in time");
+    });
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+async fn public_swarm_health(bootstrap: &Value, dir: &std::path::Path) {
+    let started = now_ms();
+    let bootstrap_host = bootstrap[0].as_str().expect("bootstrap host").to_owned();
+    let relay = Relay::listen(env_on(&dir.join("relay"), &bootstrap_host))
+        .await
+        .expect("relay listens");
+    let ready = relay.start().await.expect("node opens");
+    let addr = relay.addresses()[0];
+
+    // Every field is in both places from the first heartbeat on. Only the log names topics.
+    let dht = &ready["dht"];
+    for key in DHT_HEALTH {
+        assert!(
+            dht.get(key).is_some(),
+            "the ready line lacks dht.{key}: {ready}"
+        );
+    }
+    assert!(dht["topics"].is_array(), "{dht}");
+    assert_eq!(dht["bootstrapNodes"], 1, "{dht}");
+    assert_eq!(dht["publicPeers"], 0, "{dht}");
+    assert_eq!(dht["publicDeafSince"], Value::Null, "one heartbeat: {dht}");
+    let status = tokio::task::spawn_blocking(move || get_json(addr, "/v1/status"))
+        .await
+        .unwrap();
+    for key in DHT_HEALTH {
+        assert!(
+            status["dht"].get(key).is_some(),
+            "/v1/status lacks dht.{key}: {status}"
+        );
+    }
+    assert_eq!(
+        status["dht"].get("topics"),
+        None,
+        "/v1/status answers anyone, so it names no topic: {status}"
+    );
+
+    // The second heartbeat is still too early; the relay is deaf once three in a row counted a
+    // topic it announces and no public peer.
+    let second = relay.status().await.expect("open");
+    assert_eq!(second["dht"]["publicDeafSince"], Value::Null, "{second}");
+    let deaf = loop {
+        let beat = relay.status().await.expect("open");
+        if beat["dht"]["publicDeafSince"].is_u64() && beat["dht"]["lastAnnounceAt"].is_u64() {
+            break beat["dht"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let since = deaf["publicDeafSince"].as_u64().unwrap();
+    assert!(started <= since && since <= now_ms(), "{deaf}");
+    assert!(deaf["announcedTopics"].as_u64().unwrap() >= 1, "{deaf}");
+    assert!(
+        deaf["lastAnnounceAt"].as_u64().unwrap() >= started,
+        "{deaf}"
+    );
+    assert_eq!(deaf["topics"][0]["topic"].as_str().map(str::len), Some(64));
+    assert!(deaf["routingTableSize"].as_u64().unwrap() >= 1, "{deaf}");
+    assert_eq!(deaf["publicPeers"], 0, "{deaf}");
+    let status = tokio::task::spawn_blocking(move || get_json(addr, "/v1/status"))
+        .await
+        .unwrap();
+    assert_eq!(status["dht"]["publicDeafSince"], since, "{status}");
+
+    // A follower of the relay's channel connects over the DHT: the heartbeat that counts it
+    // clears the timestamp, and the heartbeats since then counted its connection.
+    let follower = create_node(json!({
+        "storage": dir.join("follower").display().to_string(),
+        "bootstrap": bootstrap,
+        "tracker": ready["tracker"],
+    }))
+    .await
+    .expect("follower opens");
+    let mut opened = 0;
+    let heard = loop {
+        let beat = relay.status().await.expect("open");
+        let connections = &beat["dht"]["connections"];
+        opened +=
+            connections["connected"].as_u64().unwrap() + connections["inbound"].as_u64().unwrap();
+        if beat["dht"]["publicPeers"].as_u64().unwrap() >= 1 {
+            break beat["dht"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(heard["publicDeafSince"], Value::Null, "{heard}");
+    assert!(opened >= 1, "a connection opened in some interval: {heard}");
+    let status = tokio::task::spawn_blocking(move || get_json(addr, "/v1/status"))
+        .await
+        .unwrap();
+    assert_eq!(status["dht"]["publicDeafSince"], Value::Null, "{status}");
+    assert_eq!(
+        status["dht"]["publicPeers"], heard["publicPeers"],
+        "{status}"
+    );
+    for key in DHT_HEALTH {
+        assert!(
+            status["dht"].get(key).is_some(),
+            "/v1/status lacks dht.{key}: {status}"
+        );
+    }
+    // The API answers anyone who reaches it, so it names no topic the relay announces.
+    assert!(!heard["topics"].as_array().unwrap().is_empty(), "{heard}");
+    assert!(status["dht"].get("topics").is_none(), "{status}");
+
+    follower.close().await.expect("the follower closes");
+    relay.shutdown().await;
+}
+
 // ------------------------------------------------------------------------------- guard mode
 
 /// `PEARTUBE_PRIVATE_RELAY`: a standalone guard forwarder with no Corestore and no storage folder,
