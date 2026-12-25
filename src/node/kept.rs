@@ -463,8 +463,10 @@ fn read_marker(path: &Path) -> Option<bool> {
 /// Tells whether a damaged `path` was moved aside before: `<file>.corrupt-*`, or the app's
 /// `<file>.quarantine-stage-*` folder that stays when the move could not be finished.
 fn has_set_aside_copy(path: &Path) -> bool {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
-    else {
+    let (Some(dir), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
         return false;
     };
     let entries = match std::fs::read_dir(dir) {
@@ -645,7 +647,11 @@ mod tests {
         assert_eq!(read(dir.path(), MARKER).as_deref(), Some("true\n"));
         assert_eq!(read(dir.path(), BACKUP), Some(list(&[A, B])));
         kept.set(A, false).expect("test step");
-        assert_eq!(read(dir.path(), LIST), None, "the list would read as complete");
+        assert_eq!(
+            read(dir.path(), LIST),
+            None,
+            "the list would read as complete"
+        );
 
         // The next start has every name, and has no rebuild to wait for.
         let kept = KeptCopies::load(dir.path(), false);

@@ -1625,14 +1625,14 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 async fn a_damaged_list_stops_cleanup_also_after_a_restart() {
     for (what, content) in [
         ("an empty file", String::new()),
-        ("half a file", "[\"{copied}\",\"{unfinished:.30}".to_owned()),
+        ("half a file", "[\"{copied}\",\"{unfinished}".to_owned()),
         ("an object", "{}".to_owned()),
         ("a list of numbers", "[1]".to_owned()),
     ] {
         let media = Media::new().await;
         let content = content
             .replace("{copied}", &hex_encode(&media.copied))
-            .replace("{unfinished:.30}", &hex_encode(&media.unfinished)[..30]);
+            .replace("{unfinished}", &hex_encode(&media.unfinished[..15]));
         media.write(LIST, &content);
         stays_lost(&media, what).await;
         assert!(!media.dir.path().join(LIST).exists(), "{what}: no list");
@@ -1708,8 +1708,13 @@ async fn a_save_and_a_removal_while_the_list_is_lost_survive_a_restart() {
 async fn gap_in_the_log(media: &Media) {
     let node = media.boot(None).await;
     let writer = node.status().await.writer;
-    let key: [u8; 32] = (0..32)
-        .map(|i| u8::from_str_radix(&writer[i * 2..i * 2 + 2], 16).expect("hex"))
+    let key: [u8; 32] = writer
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).expect("hex");
+            u8::from_str_radix(pair, 16).expect("hex")
+        })
         .collect::<Vec<u8>>()
         .try_into()
         .expect("a key");
@@ -2157,5 +2162,6 @@ async fn a_new_device_starts_with_a_written_empty_list() {
     .expect("create_node");
     let list = std::fs::read_to_string(storage.join(LIST));
     node.close().await.expect("close node");
-    assert_eq!(list.expect("the list exists"), "[]");
+    // The app ends the file with a line feed.
+    assert_eq!(list.expect("the list exists"), "[]\n");
 }
