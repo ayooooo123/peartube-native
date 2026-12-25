@@ -351,13 +351,13 @@ pub trait Node: Send + Sync + 'static {
         &self,
         _key: &str,
         _value: Value,
-    ) -> impl Future<Output = Result<AccountPutResult, String>> + Send {
+    ) -> impl Future<Output = Result<AccountWriteResult, String>> + Send {
         async { Err("Account sync is not available".to_owned()) }
     }
     fn account_delete(
         &self,
         _key: &str,
-    ) -> impl Future<Output = Result<AccountDeleteResult, String>> + Send {
+    ) -> impl Future<Output = Result<AccountWriteResult, String>> + Send {
         async { Err("Account sync is not available".to_owned()) }
     }
     fn account_claim_device(

@@ -1,10 +1,10 @@
 //! Encrypted at-rest vault (`vault.enc`, mode `0600`) and write-only sealed-box pending queue,
 //! ported byte-for-byte from `src/vault.js`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -15,9 +15,11 @@ use xsalsa20poly1305::aead::{Aead, KeyInit};
 use xsalsa20poly1305::{Nonce, XSalsa20Poly1305};
 use zeroize::Zeroize;
 
+use crate::account_queue::{AccountRow, newest_per_key, pending_write, stamp_time};
 use crate::app_settings::{js_number, js_string_or_empty};
+use crate::external::store::sync_parent_dir;
 use crate::mnemonic::{seal_for_public_key, unseal_with_keypair};
-use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64, is_hex144};
+use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex, is_hex64, is_hex144};
 use crate::storage_format::{VAULT_PAYLOAD_FIELDS, unknown_fields};
 
 pub const VAULT_VERSION: u32 = 1;
@@ -25,6 +27,8 @@ pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
 pub const SLOT_KINDS: [&str; 4] = ["keychain", "passkey", "passphrase", "keyfile"];
 const MAX_PENDING_BYTES: usize = 64 * 1024;
 const SECRETBOX_MAC_BYTES: usize = 16;
+/// A sealed box is this much longer than its text.
+const SEALED_BOX_BYTES: usize = 32 + SECRETBOX_MAC_BYTES;
 
 /// Error returned by vault operations; its message matches `src/vault.js`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,29 +605,89 @@ fn write_atomic_0600(path: &Path, text: &str) -> Result<(), VaultError> {
     let write = || -> std::io::Result<()> {
         let mut handle = options.open(&tmp)?;
         handle.write_all(text.as_bytes())?;
+        handle.sync_all()?;
         drop(handle);
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        path.parent().map_or(Ok(()), sync_parent_dir)
     };
     write().map_err(|e| VaultError::new(e.to_string()))
 }
 
-fn append_0600(path: &Path, line: &str) -> Result<(), VaultError> {
+/// Adds one line and returns once it is on disk. A failed write, as on a full disk, leaves the file
+/// as it was.
+fn append_line_0600(path: &Path, line: &str) -> Result<(), VaultError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| VaultError::new(e.to_string()))?;
     }
     let mut options = fs::OpenOptions::new();
-    options.append(true).create(true);
+    options.read(true).append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut handle = options
-        .open(path)
-        .map_err(|e| VaultError::new(e.to_string()))?;
-    handle
-        .write_all(line.as_bytes())
-        .map_err(|e| VaultError::new(e.to_string()))
+    let write = || -> std::io::Result<()> {
+        let mut handle = options.open(path)?;
+        let size = handle.metadata()?.len();
+        let mut last = *b"\n";
+        if size > 0 {
+            handle.seek(SeekFrom::End(-1))?;
+            handle.read_exact(&mut last)?;
+        }
+        // A kill during an earlier append can leave a part of a line.
+        let gap = if last[0] == b'\n' { "" } else { "\n" };
+        if let Err(err) = handle
+            .write_all(format!("{gap}{line}\n").as_bytes())
+            .and_then(|()| handle.sync_all())
+        {
+            handle.set_len(size)?;
+            return Err(err);
+        }
+        match path.parent() {
+            Some(parent) if size == 0 => sync_parent_dir(parent),
+            _ => Ok(()),
+        }
+    };
+    write().map_err(|e| VaultError::new(e.to_string()))
+}
+
+/// The waiting row of one account key, without its title or key: the vault may be locked.
+struct KnownRow {
+    line: String,
+    at: u64,
+    digest: [u8; 32],
+}
+
+/// What this process knows about the queue file.
+#[derive(Default)]
+struct PendingIndex {
+    /// The seal key whose last read of the queue opened no record; a new record resets it. The
+    /// queue can keep lines of another identity, and each account change asks for a flush.
+    nothing_sealed: Option<[u8; 32]>,
+    /// The seal key whose rows are all in `rows`.
+    loaded_for: Option<[u8; 32]>,
+    rows: HashMap<[u8; 32], KnownRow>,
+}
+
+fn row_id(pub_key: &str, key: &str) -> [u8; 32] {
+    Sha256::digest(format!("{pub_key}:{key}")).into()
+}
+
+fn row_digest(row: &AccountRow) -> [u8; 32] {
+    Sha256::digest(json!([row.value, row.value.is_none(), row.at]).to_string()).into()
+}
+
+impl PendingIndex {
+    fn remember(&mut self, pub_key: &str, row: &AccountRow, line: &str) {
+        self.rows.insert(
+            row_id(pub_key, &row.key),
+            KnownRow {
+                line: line.to_owned(),
+                at: row.at,
+                digest: row_digest(row),
+            },
+        );
+    }
 }
 
 /// Manages `<storage>/vault.enc` and `<storage>/sealed-pending.ndjson`.
@@ -635,9 +699,7 @@ pub struct VaultManager {
     /// The unlocked payload's fields this engine does not read (a newer engine's), sealed again
     /// with every save.
     payload_extras: Map<String, Value>,
-    /// The seal key whose last read of the queue opened no record; a new record resets it. The
-    /// queue can keep lines of another identity, and each account change asks for a flush.
-    nothing_sealed: Mutex<Option<[u8; 32]>>,
+    pending: Mutex<PendingIndex>,
 }
 
 /// One queued record: the line in `sealed-pending.ndjson` and what it unseals to.
@@ -664,7 +726,7 @@ impl VaultManager {
             envelope: None,
             vmk: None,
             payload_extras: Map::new(),
-            nothing_sealed: Mutex::new(None),
+            pending: Mutex::default(),
         };
         mgr.load_envelope();
         mgr
@@ -711,10 +773,15 @@ impl VaultManager {
     }
 
     pub fn pending_count(&self) -> usize {
-        let Ok(raw) = fs::read_to_string(&self.pending_file) else {
-            return 0;
-        };
-        raw.lines().filter(|line| !line.trim().is_empty()).count()
+        self.queue_lines().map_or(0, |lines| lines.len())
+    }
+
+    /// The seal key of the account, also while the vault is locked.
+    pub fn seal_public_key(&self) -> Option<&str> {
+        self.envelope
+            .as_ref()
+            .map(|e| e.seal_public_key.as_str())
+            .filter(|key| !key.is_empty())
     }
 
     pub fn is_configured(&self) -> bool {
@@ -914,75 +981,155 @@ impl VaultManager {
         self.status()
     }
 
-    /// Write-only sealed-box queue: works while locked with zero secret keys in RAM.
+    /// Write-only sealed-box queue: works while locked with zero secret keys in RAM. The record is
+    /// on disk when this returns, and replaces the waiting row of its account key.
     pub fn seal_pending(
         &self,
         record: &Value,
         fallback_seal_pub_key: &str,
     ) -> Result<VaultSealPendingResult, VaultError> {
         let pub_key = self
-            .envelope
-            .as_ref()
-            .map(|e| e.seal_public_key.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(fallback_seal_pub_key);
-        if !is_hex64(&pub_key.to_lowercase()) {
+            .seal_public_key()
+            .unwrap_or(fallback_seal_pub_key)
+            .to_lowercase();
+        if !is_hex64(&pub_key) {
             return Err(VaultError::new("No seal public key available"));
         }
-        let raw = serde_json::to_string(&json!({ "ts": now_ms(), "record": record }))
-            .map_err(|e| VaultError::new(e.to_string()))?;
+        let ts = now_ms();
+        let mut item = json!({ "ts": ts, "record": record });
+        let mut write = pending_write(&item);
+        let mut pending = self.pending();
+        let mut replaces = None;
+        if let Some(row) = &mut write
+            && let Some(prev) = pending.rows.get(&row_id(&pub_key, &row.key))
+        {
+            let at = stamp_time(row.at, row.value.is_none(), prev.at, ts);
+            let moved = at != row.at;
+            if moved {
+                row.set_time(at);
+            }
+            // The waiting row already says this, or something newer.
+            if at < prev.at || prev.digest == row_digest(row) {
+                return Ok(VaultSealPendingResult {
+                    queued: true,
+                    pending_count: self.pending_count(),
+                });
+            }
+            if moved {
+                item["record"] = row.record();
+            }
+            replaces = Some(prev.line.clone());
+        }
+        let raw = item.to_string();
         if raw.len() > MAX_PENDING_BYTES {
             return Err(VaultError::new(
                 "Pending sealed record exceeds 64 KiB limit",
             ));
         }
-        let sealed = seal_for_public_key(raw.as_bytes(), pub_key)
+        let sealed = seal_for_public_key(raw.as_bytes(), &pub_key)
             .map_err(|_| VaultError::new("Invalid seal public key"))?;
-        append_0600(&self.pending_file, &format!("{sealed}\n"))?;
-        *self.nothing_sealed() = None;
+        if let Some(old) = replaces {
+            let mut lines = self.queue_lines()?;
+            lines.retain(|line| *line != old);
+            lines.push(sealed.clone());
+            self.write_lines(&lines)?;
+        } else {
+            append_line_0600(&self.pending_file, &sealed)?;
+        }
+        pending.nothing_sealed = None;
+        if let Some(row) = &write {
+            pending.remember(&pub_key, row, &sealed);
+        }
         Ok(VaultSealPendingResult {
             queued: true,
             pending_count: self.pending_count(),
         })
     }
 
-    fn nothing_sealed(&self) -> MutexGuard<'_, Option<[u8; 32]>> {
-        self.nothing_sealed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn pending(&self) -> MutexGuard<'_, PendingIndex> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `readSealedPending(sealKeyPair)`: the records that this key opens. They stay queued until
-    /// [`Self::clear_sealed_pending`] removes their lines.
+    /// The lines of the queue file. A file that exists but cannot be read is an error, never an
+    /// empty queue.
+    fn queue_lines(&self) -> Result<Vec<String>, VaultError> {
+        match fs::read(&self.pending_file) {
+            Ok(raw) => Ok(String::from_utf8_lossy(&raw)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(VaultError::new(e.to_string())),
+        }
+    }
+
+    fn write_lines(&self, lines: &[String]) -> Result<(), VaultError> {
+        write_atomic_0600(&self.pending_file, &(lines.join("\n") + "\n"))
+    }
+
+    /// Reads the queue once for this seal key, so that a new record replaces the waiting row of its
+    /// account key.
+    pub fn load_sealed_pending(&self, seal_pub: &[u8; 32], seal_sec: &[u8; 32]) {
+        if self.pending().loaded_for != Some(*seal_pub) {
+            self.read_sealed_pending(seal_pub, seal_sec);
+        }
+    }
+
+    /// `readSealedPending(sealKeyPair)`: the records that this key opens, one per account key. They
+    /// stay queued until [`Self::clear_sealed_pending`] removes their lines. Lines that no key can
+    /// open leave the file; a sealed box of another identity stays.
     pub fn read_sealed_pending(
         &self,
         seal_pub: &[u8; 32],
         seal_sec: &[u8; 32],
     ) -> Vec<SealedPending> {
-        if *self.nothing_sealed() == Some(*seal_pub) {
+        let mut pending = self.pending();
+        if pending.nothing_sealed == Some(*seal_pub) {
             return Vec::new();
         }
-        let Ok(raw) = fs::read_to_string(&self.pending_file) else {
-            return Vec::new();
+        let lines = match self.queue_lines() {
+            Ok(lines) => lines,
+            Err(err) => {
+                eprintln!("reading the waiting account writes failed: {err}");
+                return Vec::new();
+            }
         };
         let mut out = Vec::new();
-        for hex in raw.lines().map(str::trim).filter(|hex| !hex.is_empty()) {
-            let Some(mut buf) = unseal_with_keypair(hex, seal_pub, seal_sec) else {
+        let mut gone = Vec::new();
+        for line in lines {
+            let Some(mut buf) = unseal_with_keypair(&line, seal_pub, seal_sec) else {
+                let sealed_box = line.len() >= SEALED_BOX_BYTES * 2
+                    && line.len() % 2 == 0
+                    && is_hex(&line, line.len());
+                if !sealed_box {
+                    gone.push(line);
+                }
                 continue;
             };
             let parsed = serde_json::from_slice::<Value>(&buf);
             buf.zeroize();
-            if let Ok(item) = parsed
-                && item.is_object()
-            {
-                out.push(SealedPending {
-                    line: hex.to_owned(),
-                    item,
-                });
+            match parsed {
+                Ok(item) if item.is_object() => out.push(SealedPending { line, item }),
+                _ => gone.push(line),
             }
         }
+        let (rows, replaced) = newest_per_key(&out);
+        let pub_key = hex_encode(seal_pub);
+        for row in &rows {
+            pending.remember(&pub_key, row, &row.line);
+        }
+        out.retain(|sealed| !replaced.contains(&sealed.line));
+        gone.extend(replaced);
+        if !gone.is_empty()
+            && let Err(err) = self.remove_lines(&mut pending, &gone)
+        {
+            eprintln!("reducing the waiting account writes failed: {err}");
+        }
+        pending.loaded_for = Some(*seal_pub);
         if out.is_empty() {
-            *self.nothing_sealed() = Some(*seal_pub);
+            pending.nothing_sealed = Some(*seal_pub);
         }
         out
     }
@@ -990,21 +1137,25 @@ impl VaultManager {
     /// `clearSealedPending(consumedLines)`: removes exactly these lines. A line that another
     /// identity on this node sealed, or one sealed since the read, stays queued.
     pub fn clear_sealed_pending(&self, lines: &[String]) -> Result<(), VaultError> {
-        let Ok(raw) = fs::read_to_string(&self.pending_file) else {
-            return Ok(());
-        };
-        let mut kept = String::new();
-        for hex in raw.lines().map(str::trim) {
-            if !hex.is_empty() && !lines.iter().any(|line| line == hex) {
-                kept.push_str(hex);
-                kept.push('\n');
+        self.remove_lines(&mut self.pending(), lines)
+    }
+
+    fn remove_lines(&self, pending: &mut PendingIndex, gone: &[String]) -> Result<(), VaultError> {
+        let gone: HashSet<&str> = gone.iter().map(String::as_str).collect();
+        let mut kept = self.queue_lines()?;
+        let before = kept.len();
+        kept.retain(|line| !gone.contains(line.as_str()));
+        if kept.len() < before {
+            if kept.is_empty() {
+                fs::remove_file(&self.pending_file).map_err(|e| VaultError::new(e.to_string()))?;
+            } else {
+                self.write_lines(&kept)?;
             }
         }
-        if kept.is_empty() {
-            fs::remove_file(&self.pending_file).map_err(|e| VaultError::new(e.to_string()))
-        } else {
-            write_atomic_0600(&self.pending_file, &kept)
-        }
+        pending
+            .rows
+            .retain(|_, row| !gone.contains(row.line.as_str()));
+        Ok(())
     }
 }
 

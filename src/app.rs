@@ -24,13 +24,13 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::app_settings::{self, AppSettings};
 use crate::node::Node;
 use crate::node::api::{
-    AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus, ApiServer,
-    CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
-    EnsuredVault, Epoch, FollowedSource, Identity, LanFactory, MigrateOptions, MigrateResult,
-    NodeFactory, OkResult, OpenUri, PairAcceptOptions, PairAcceptResult, PairApproveResult,
-    PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PinEntry,
-    PinResult, PublicVaultSlot, ReceiverStart, Reciprocity, ReclaimLegacyStorageResult,
-    RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec, StagedCopiesResult, Status,
+    AccountState, AccountSyncStatus, AccountWriteResult, ApiServer, CacheCleared, Cast,
+    CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource, EnsuredVault, Epoch,
+    FollowedSource, Identity, LanFactory, MigrateOptions, MigrateResult, NodeFactory, OkResult,
+    OpenUri, PairAcceptOptions, PairAcceptResult, PairApproveResult, PairDenyResult,
+    PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PinEntry, PinResult,
+    PublicVaultSlot, ReceiverStart, Reciprocity, ReclaimLegacyStorageResult, RecoveryPhrase,
+    Rename, Revoke, Route, Routes, Source, SourceSpec, StagedCopiesResult, Status,
     StorageBreakdownOptions, Swarm, VaultRemoveSlotResult, VaultSealPendingResult,
     VaultSetupResult, VaultStatus, VaultUnlockResult,
 };
@@ -2380,7 +2380,7 @@ where
     pub fn account_put(
         &self,
         request: AccountPutRequest,
-    ) -> impl Future<Output = Result<AccountPutResult, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<AccountWriteResult, String>> + Send + 'static {
         let node = self.current();
         let outbox = self.outbox();
         async move {
@@ -2394,7 +2394,7 @@ where
     pub fn account_delete(
         &self,
         request: AccountDeleteRequest,
-    ) -> impl Future<Output = Result<AccountDeleteResult, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<AccountWriteResult, String>> + Send + 'static {
         let node = self.current();
         let outbox = self.outbox();
         async move {

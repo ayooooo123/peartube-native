@@ -1477,9 +1477,6 @@ impl Relay {
                 }
             };
             if should_backfill {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
                 for (key, src) in &local_by_key {
                     if remote_by_key.contains_key(key)
                         || acc.tombstones.contains_key(&format!("source:{key}"))
@@ -1498,7 +1495,9 @@ impl Relay {
                                 "key": key,
                                 "kind": kind,
                                 "alias": src.alias.trim(),
-                                "addedAt": now_ms,
+                                // The account's own record may not have arrived yet. The oldest
+                                // time only fills a gap.
+                                "addedAt": 1,
                             }),
                         )
                         .await;

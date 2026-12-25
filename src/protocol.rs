@@ -55,7 +55,7 @@ fn is_episode_part(p: &str) -> bool {
         && b[4..].iter().all(u8::is_ascii_digit)
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
+pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

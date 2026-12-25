@@ -1499,7 +1499,7 @@ impl CoreNode {
         expected_generation: u64,
         key: &str,
         value: Value,
-    ) -> Result<AccountPutResult, String> {
+    ) -> Result<AccountWriteResult, String> {
         match self.inner.account.get() {
             Some(account) => account.put_committed(expected_generation, key, value).await,
             None => Err("Account sync is not available".to_owned()),
@@ -2467,6 +2467,45 @@ impl AccountHost for AccountHostImpl {
             guard
                 .as_ref()
                 .map_or_else(Vec::new, |identity| identity.sealed_pending())
+        })
+    }
+
+    fn seal_pending(
+        &self,
+        record: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<VaultSealPendingResult, String>> {
+        let shared = self.0.upgrade();
+        Box::pin(async move {
+            let shared = shared.ok_or_else(|| "Node closed".to_owned())?;
+            let guard = shared.identity.lock().await;
+            let identity = guard.as_ref().ok_or_else(|| "Node closed".to_owned())?;
+            identity.seal_pending(&record).map_err(|e| e.to_string())
+        })
+    }
+
+    fn pending_count(&self) -> futures_util::future::BoxFuture<'static, usize> {
+        let shared = self.0.upgrade();
+        Box::pin(async move {
+            let Some(shared) = shared else {
+                return 0;
+            };
+            let guard = shared.identity.lock().await;
+            guard
+                .as_ref()
+                .map_or(0, |identity| identity.pending_count())
+        })
+    }
+
+    fn seal_public_key(&self) -> futures_util::future::BoxFuture<'static, String> {
+        let shared = self.0.upgrade();
+        Box::pin(async move {
+            let Some(shared) = shared else {
+                return String::new();
+            };
+            let guard = shared.identity.lock().await;
+            guard
+                .as_ref()
+                .map_or_else(String::new, |identity| identity.seal_public_key())
         })
     }
 
@@ -4013,14 +4052,14 @@ impl Node for CoreNode {
         }
     }
 
-    async fn account_put(&self, key: &str, value: Value) -> Result<AccountPutResult, String> {
+    async fn account_put(&self, key: &str, value: Value) -> Result<AccountWriteResult, String> {
         match self.inner.account.get() {
             Some(account) => account.put(key, value).await,
             None => Err("Account sync is not available".to_owned()),
         }
     }
 
-    async fn account_delete(&self, key: &str) -> Result<AccountDeleteResult, String> {
+    async fn account_delete(&self, key: &str) -> Result<AccountWriteResult, String> {
         match self.inner.account.get() {
             Some(account) => account.del(key).await,
             None => Err("Account sync is not available".to_owned()),
