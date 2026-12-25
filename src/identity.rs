@@ -114,11 +114,12 @@ impl From<StorageError> for IdentityError {
 
 /// The `identity.json` fields this engine reads. Any other field belongs to a newer engine and is
 /// written back as found.
-const IDENTITY_FIELDS: [&str; 5] = [
+const IDENTITY_FIELDS: [&str; 6] = [
     "masterSeed",
     "mnemonic",
     "founded",
     "formerFounded",
+    "newChannel",
     "accessKeys",
 ];
 
@@ -238,6 +239,10 @@ pub struct Identity<C: Channel> {
     /// Channels this device founded before `founded_key` replaced them, in the order they were
     /// replaced; same-store migration still imports their items.
     former_founded: Vec<String>,
+    /// The channel of a seed that this device made and has not founded yet: only such a seed is
+    /// known to have no other device. Saved, because a guest makes its seed in one start and
+    /// founds the channel in the next. Empty when there is none.
+    new_channel: String,
     /// The `identity.json` fields this engine does not read, written back as found.
     extra_fields: Map<String, Value>,
     guest: bool,
@@ -427,6 +432,11 @@ fn validate_persisted_identity(value: &Value) -> bool {
             return false;
         }
     }
+    if let Some(key) = map.get("newChannel")
+        && !key.as_str().is_some_and(is_lower_hex64)
+    {
+        return false;
+    }
     if let Some(keys) = map.get("accessKeys") {
         let Value::Object(keys) = keys else {
             return false;
@@ -578,6 +588,12 @@ impl<C: Channel> Identity<C> {
                 former_founded.push(key.to_owned());
             }
         }
+        let new_channel = saved
+            .get("newChannel")
+            .and_then(Value::as_str)
+            .filter(|key| *key != founded_key)
+            .unwrap_or_default()
+            .to_owned();
 
         let option_seed = ctx.master_seed.filter(|seed| !seed.is_empty());
         let option_phrase = ctx.mnemonic.filter(|phrase| !phrase.is_empty());
@@ -661,6 +677,7 @@ impl<C: Channel> Identity<C> {
             vault,
             founded_key,
             former_founded,
+            new_channel,
             extra_fields,
             guest: ctx.guest,
             dirty,
@@ -689,6 +706,11 @@ impl<C: Channel> Identity<C> {
                 self.current_seed_hex.zeroize();
                 self.current_seed_hex = seed_hex;
                 self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
+                self.new_channel = self
+                    .vault
+                    .as_ref()
+                    .map(|vault| vault.channel_key.clone())
+                    .unwrap_or_default();
                 self.dirty = true;
             }
             phrase.zeroize();
@@ -708,6 +730,10 @@ impl<C: Channel> Identity<C> {
 
     /// `markFounded`: the key it replaces joins the former founded keys.
     pub fn mark_founded(&mut self, key: &str) {
+        if self.new_channel == key {
+            self.new_channel.clear();
+            self.dirty = true;
+        }
         if self.founded_key == key {
             return;
         }
@@ -765,6 +791,12 @@ impl<C: Channel> Identity<C> {
                     .collect(),
             ),
         );
+        if !self.new_channel.is_empty() {
+            payload.insert(
+                "newChannel".to_owned(),
+                Value::String(self.new_channel.clone()),
+            );
+        }
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
         payload.extend(self.extra_fields.clone());
         let mut text = serde_json::to_string_pretty(&Value::Object(payload))
@@ -1461,6 +1493,150 @@ mod tests {
                 .any(|entry| std::fs::read(entry.path()).is_ok_and(|kept| kept == bytes));
             assert!(kept, "the malformed bytes stay on disk");
         }
+    }
+
+    fn identity_text(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("identity.json")).expect("identity.json")
+    }
+
+    fn identity_json(dir: &Path) -> Value {
+        serde_json::from_str(&identity_text(dir)).expect("identity json")
+    }
+
+    /// App #1086: a seed made here is saved with its channel as `newChannel`, in the app's bytes.
+    /// The mark lasts over a restart, because a guest founds the channel in a later start, and
+    /// founding the channel removes it.
+    #[test]
+    fn a_seed_made_here_is_marked_until_its_channel_is_founded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (seed, channel) = {
+            let mut identity = Identity::new(context(dir.path())).expect("identity");
+            let vault = identity.ensure_vault_persisted().expect("persisted");
+            (vault.master_seed_hex(), vault.channel_key.clone())
+        };
+        let marked = format!(
+            "{{\n  \"masterSeed\": \"{seed}\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \
+             \"newChannel\": \"{channel}\",\n  \"accessKeys\": {{}}\n}}\n"
+        );
+        assert_eq!(identity_text(dir.path()), marked);
+
+        let mut identity = Identity::new(context(dir.path())).expect("restart");
+        identity.save_identity().expect("save");
+        assert_eq!(identity_text(dir.path()), marked, "after a restart");
+
+        identity.mark_founded(&"11".repeat(32));
+        identity.save_identity().expect("save");
+        assert_eq!(
+            identity_json(dir.path())["newChannel"],
+            channel.as_str(),
+            "founding another channel keeps the mark"
+        );
+
+        identity.mark_founded(&channel);
+        identity.save_identity().expect("save");
+        let saved = identity_json(dir.path());
+        assert_eq!(saved["founded"], channel.as_str());
+        assert_eq!(
+            saved.get("newChannel"),
+            None,
+            "the founded channel is not new"
+        );
+    }
+
+    /// App #1086: words that a person typed can be on another device already, so only a seed made
+    /// here gets the mark.
+    #[test]
+    fn typed_words_are_not_marked_as_new() {
+        let made = tempfile::tempdir().expect("tempdir");
+        let mut identity = Identity::new(context(made.path())).expect("identity");
+        identity.ensure_vault_persisted().expect("persisted");
+        assert!(identity_json(made.path()).get("newChannel").is_some());
+
+        let typed = tempfile::tempdir().expect("tempdir");
+        let mut identity = Identity::new(IdentityContext {
+            mnemonic: Some(
+                "legal winner thank year wave sausage worth useful legal winner thank yellow"
+                    .to_owned(),
+            ),
+            ..context(typed.path())
+        })
+        .expect("identity");
+        identity.ensure_vault_persisted().expect("persisted");
+        identity.save_identity().expect("save");
+        assert_eq!(identity_json(typed.path()).get("newChannel"), None);
+    }
+
+    /// App #1086: an engine that does not know `newChannel` keeps the field when it founds the
+    /// channel. The next save here drops a mark that names the founded channel.
+    #[test]
+    fn a_mark_on_a_channel_founded_since_is_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let channel = {
+            let mut identity = Identity::new(context(dir.path())).expect("identity");
+            let vault = identity.ensure_vault_persisted().expect("persisted");
+            vault.channel_key.clone()
+        };
+        let mut saved = identity_json(dir.path());
+        saved["founded"] = json!(channel);
+        saved["newChannel"] = json!(channel);
+        std::fs::write(dir.path().join("identity.json"), saved.to_string()).expect("write");
+
+        let mut identity = Identity::new(context(dir.path())).expect("reopen");
+        identity.save_identity().expect("save");
+        let saved = identity_json(dir.path());
+        assert_eq!(saved["founded"], channel.as_str());
+        assert_eq!(saved.get("newChannel"), None);
+    }
+
+    /// App #1086: a `newChannel` that is not a channel key refuses the start and keeps every byte.
+    #[test]
+    fn a_malformed_new_channel_refuses_the_start() {
+        for mark in [
+            json!("b4cf12c4"),
+            json!(""),
+            json!("AB".repeat(32)),
+            json!(1),
+            Value::Null,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let text = json!({ "masterSeed": "a1".repeat(32), "newChannel": mark }).to_string();
+            std::fs::write(dir.path().join("identity.json"), &text).expect("write");
+            let error = Identity::new(context(dir.path())).err();
+            assert_eq!(
+                error.as_ref().and_then(IdentityError::code),
+                Some("IDENTITY_UNREADABLE"),
+                "newChannel {mark}"
+            );
+            assert_eq!(identity_text(dir.path()), text);
+            assert_eq!(
+                std::fs::read_dir(dir.path()).expect("read dir").count(),
+                1,
+                "a refused folder gains no file"
+            );
+        }
+    }
+
+    /// App #1086: a vault encrypts the seed, and the mark stays in identity.json beside it.
+    #[test]
+    fn a_vault_keeps_the_new_channel_mark() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_key = "5a".repeat(32);
+        let mut identity = Identity::new(context(dir.path())).expect("identity");
+        let channel = identity
+            .ensure_vault_persisted()
+            .expect("persisted")
+            .channel_key
+            .clone();
+        identity
+            .setup_vault(&json!({ "rawKeyHex": vault_key }))
+            .expect("setup vault");
+        let saved = identity_json(dir.path());
+        assert_eq!(saved["masterSeed"], "");
+        assert_eq!(saved["newChannel"], channel.as_str());
+
+        identity.mark_founded(&channel);
+        identity.save_identity().expect("save");
+        assert_eq!(identity_json(dir.path()).get("newChannel"), None);
     }
 
     #[test]
