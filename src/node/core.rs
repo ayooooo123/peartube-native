@@ -4032,6 +4032,16 @@ impl Node for CoreNode {
         }
     }
 
+    async fn account_get(
+        &self,
+        key: &Value,
+    ) -> Result<Option<super::account::AccountRecord>, String> {
+        match self.inner.account.get() {
+            Some(account) => account.get(key).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
     async fn account_put(&self, key: &str, value: Value) -> Result<AccountPutResult, String> {
         match self.inner.account.get() {
             Some(account) => account.put(key, value).await,

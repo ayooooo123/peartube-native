@@ -21,18 +21,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use crate::account_sync::account_merge_plan;
 use crate::app_settings::{self, AppSettings};
 use crate::node::Node;
 use crate::node::api::{
-    AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus, ApiServer,
-    CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
-    EnsuredVault, Epoch, FollowedSource, Identity, LanFactory, MigrateOptions, MigrateResult,
-    NodeFactory, OkResult, OpenUri, PairAcceptOptions, PairAcceptResult, PairApproveResult,
-    PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PinEntry,
-    PinResult, PublicVaultSlot, ReceiverStart, Reciprocity, ReclaimLegacyStorageResult,
-    RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec, StagedCopiesResult, Status,
-    StorageBreakdownOptions, Swarm, VaultRemoveSlotResult, VaultSealPendingResult,
-    VaultSetupResult, VaultStatus, VaultUnlockResult,
+    AccountDeleteResult, AccountPutResult, AccountRecord, AccountState, AccountSyncStatus,
+    ApiServer, CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock,
+    DiscoveredSource, EnsuredVault, Epoch, FollowedSource, Identity, LanFactory, MigrateOptions,
+    MigrateResult, NodeFactory, OkResult, OpenUri, PairAcceptOptions, PairAcceptResult,
+    PairApproveResult, PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions,
+    PairStatus, PinEntry, PinResult, PublicVaultSlot, ReceiverStart, Reciprocity,
+    ReclaimLegacyStorageResult, RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec,
+    StagedCopiesResult, Status, StorageBreakdownOptions, Swarm, VaultRemoveSlotResult,
+    VaultSealPendingResult, VaultSetupResult, VaultStatus, VaultUnlockResult,
 };
 use crate::protocol::{self, ParsedUri};
 use crate::suspend::{Lifecycle, Parker, Suspension};
@@ -309,6 +310,21 @@ pub struct VaultSealPendingRequest {
 pub struct AccountPutRequest {
     pub key: String,
     pub value: Value,
+}
+
+/// `accountGet`; a missing key is refused as any key that is not a string.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountGetRequest {
+    pub key: Value,
+}
+
+/// `accountMergePlan`: what the host holds now, as `localSnapshot` or `local`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountMergePlanRequest {
+    pub local_snapshot: Option<Value>,
+    pub local: Option<Value>,
 }
 
 /// `accountDelete`.
@@ -2374,6 +2390,32 @@ where
     ) -> impl Future<Output = Result<AccountState, String>> + Send + 'static {
         let node = self.current();
         async move { Box::pin(node?.account_state()).await }
+    }
+
+    /// `accountGet`.
+    pub fn account_get(
+        &self,
+        request: AccountGetRequest,
+    ) -> impl Future<Output = Result<Option<AccountRecord>, String>> + Send + 'static {
+        let node = self.current();
+        async move { Box::pin(node?.account_get(&request.key)).await }
+    }
+
+    /// `accountMergePlan`: the account's state against what the host holds.
+    pub fn account_merge_plan(
+        &self,
+        request: AccountMergePlanRequest,
+    ) -> impl Future<Output = Result<Value, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let remote = Box::pin(node?.account_state()).await?;
+            let remote = serde_json::to_value(remote).map_err(|error| error.to_string())?;
+            let local = request.local_snapshot.or(request.local);
+            Ok(account_merge_plan(
+                local.as_ref().unwrap_or(&Value::Null),
+                &remote,
+            ))
+        }
     }
 
     /// `accountPut`.

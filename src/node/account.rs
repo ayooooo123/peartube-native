@@ -27,6 +27,10 @@ use crate::account_apply::{
     AccountApply, SlotViewRecord, account_topic, compute_account_auth_mac, decrypt_account_value,
     derive_account_slot_key, encrypt_account_value,
 };
+use crate::account_sync::{
+    DecryptedRecord, canonical_key, canonicalize_account_key, canonicalize_account_write,
+    group_account_records,
+};
 use crate::app_settings::js_number;
 use crate::control_channel::{
     Control, ControlHandlers, OpenHandler, RequestHandler, ServeHandle, Spec, open_channel,
@@ -182,6 +186,8 @@ pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String)
 
 /// What a put or a delete wrote.
 struct Written {
+    /// The canonical logical key the op was written under.
+    key: String,
     slot_key: String,
     rev: u64,
     ts: u64,
@@ -219,6 +225,17 @@ pub struct AccountDeleteResult {
     pub rev: u64,
     pub ts: u64,
     pub deleted: bool,
+}
+
+/// `accountGet()` reply shape: one record in canonical form.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRecord {
+    pub key: String,
+    pub value: Value,
+    pub rev: u64,
+    pub ts: u64,
+    pub writer: String,
 }
 
 /// `accountClaimDevice()` reply shape.
@@ -360,53 +377,6 @@ pub struct AccountSync {
 
 async fn applied(bee: &Autobee) {
     let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
-}
-
-fn group_account_records(
-    decrypted: Vec<(String, Value, u64, u64, String)>,
-    tombstones: Map<String, Value>,
-) -> AccountState {
-    let mut out = AccountState {
-        tombstones,
-        ..AccountState::default()
-    };
-    for (k, v, rev, ts, writer) in decrypted {
-        out.raw.insert(
-            k.clone(),
-            json!({
-                "value": v,
-                "rev": rev,
-                "ts": ts,
-                "writer": writer,
-            }),
-        );
-        if k.starts_with("source:") {
-            out.sources.push(v);
-        } else if k.starts_with("meta:") {
-            out.meta_sources.push(v);
-        } else if let Some(rest) = k.strip_prefix("watch:") {
-            out.watch_history.insert(rest.to_owned(), v);
-        } else if k == "music:state" {
-            out.music_state = Some(v);
-        } else if k.starts_with("discover:") {
-            out.discover_creators.push(v);
-        } else if let Some(rest) = k.strip_prefix("access:") {
-            out.access_keys.insert(rest.to_owned(), v);
-        } else if k == "soulseek:config" {
-            out.soulseek = Some(v);
-        } else if k == "external:config" {
-            out.external_config = Some(v);
-        } else if k.starts_with("shelf:") {
-            out.visited_shelves.push(v);
-        } else if k == "prefs:network" {
-            out.network_prefs = Some(v);
-        } else if let Some(rest) = k.strip_prefix("art:") {
-            out.album_art.insert(rest.to_owned(), v);
-        } else if let Some(rest) = k.strip_prefix("device:") {
-            out.devices.insert(rest.to_owned(), v);
-        }
-    }
-    out
 }
 
 impl AccountSync {
@@ -1521,7 +1491,7 @@ impl AccountSync {
     ) -> Result<AccountPutResult, String> {
         let written = self.write(logical_key, Some(&value), expected_gen).await?;
         Ok(AccountPutResult {
-            key: logical_key.to_owned(),
+            key: written.key,
             slot_key: written.slot_key,
             rev: written.rev,
             ts: written.ts,
@@ -1532,7 +1502,7 @@ impl AccountSync {
     pub async fn del(&self, logical_key: &str) -> Result<AccountDeleteResult, String> {
         let written = self.write(logical_key, None, None).await?;
         Ok(AccountDeleteResult {
-            key: logical_key.to_owned(),
+            key: written.key,
             slot_key: written.slot_key,
             rev: written.rev,
             ts: written.ts,
@@ -1540,7 +1510,8 @@ impl AccountSync {
         })
     }
 
-    /// `write(logicalKey, value, deleted)`: a put (`value`) or a tombstone (`None`). The write
+    /// `write(logicalKey, value, deleted)`: a put (`value`) or a tombstone (`None`), under the
+    /// canonical key and, for a put, in the canonical form of its value. The write
     /// belongs to the identity that is current when it starts; a close, a lock or a replaced
     /// identity that lands during the open wait or the version read refuses it before any op is
     /// appended.
@@ -1553,6 +1524,17 @@ impl AccountSync {
         if self.host.closing() {
             return Err("Node closing".to_owned());
         }
+        let (key, value) = match value {
+            Some(value) => {
+                let (key, value) = canonicalize_account_write(logical_key, Some(value), 0.0)
+                    .map_err(|err| err.to_string())?;
+                (key, Some(value))
+            }
+            None => (
+                canonical_key(logical_key).map_err(|err| err.to_string())?,
+                None,
+            ),
+        };
         self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() {
             return Err("Vault is locked".to_owned());
@@ -1561,7 +1543,7 @@ impl AccountSync {
             return Err("Vault is locked".to_owned());
         };
         let result = self
-            .write_as(&id_vault, logical_key, value, expected_gen)
+            .write_as(&id_vault, key, value.as_ref(), expected_gen)
             .await;
         id_vault.zeroize();
         result
@@ -1570,10 +1552,11 @@ impl AccountSync {
     async fn write_as(
         &self,
         id_vault: &VaultIdentity,
-        logical_key: &str,
+        key: String,
         value: Option<&Value>,
         expected_gen: Option<u64>,
     ) -> Result<Written, String> {
+        let logical_key = key.as_str();
         self.open().await?;
         let (bee, acc_key) = {
             let st = lock(&self.state);
@@ -1618,7 +1601,12 @@ impl AccountSync {
         .map_err(|e| e.to_string())?;
         let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
         self.append_op_with_generation(op_val, expected_gen).await?;
-        Ok(Written { slot_key, rev, ts })
+        Ok(Written {
+            key,
+            slot_key,
+            rev,
+            ts,
+        })
     }
 
     /// Hex public key of this device's local Account Sync writer core, if open.
@@ -1770,11 +1758,82 @@ impl AccountSync {
                 );
                 continue;
             }
-            decrypted.push((opened.k, opened.v, rec.rev, rec.ts, rec.writer));
+            decrypted.push(DecryptedRecord {
+                key: opened.k,
+                value: opened.v,
+                rev: rec.rev,
+                ts: rec.ts,
+                writer: rec.writer,
+            });
         }
         id_vault.zeroize();
         self.check_generation(expected_gen)?;
         Ok(group_account_records(decrypted, tombstones))
+    }
+
+    /// `get(logicalKey)`: the record under one logical key in canonical form, or `None` when
+    /// there is none, it cannot be read or it was deleted.
+    pub async fn get(&self, logical_key: &Value) -> Result<Option<AccountRecord>, String> {
+        const UNAVAILABLE: &str = "Account sync unavailable while locked or suspended";
+        let key = canonicalize_account_key(logical_key).map_err(|err| err.to_string())?;
+        if self.host.is_vault_locked() || self.host.vault().is_none() {
+            return Err("Vault is locked".to_owned());
+        }
+        self.open().await?;
+        let (bee, acc_key) = {
+            let st = lock(&self.state);
+            let Some(bee) = st.bee.clone() else {
+                return Err(UNAVAILABLE.to_owned());
+            };
+            (bee, st.account_key.clone())
+        };
+        if self.host.is_vault_locked() {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        applied(&bee).await;
+        let Some(mut id_vault) = self.host.vault() else {
+            return Err(UNAVAILABLE.to_owned());
+        };
+        let found = Self::read_record(&bee, &id_vault, &acc_key, &key).await;
+        id_vault.zeroize();
+        found
+    }
+
+    async fn read_record(
+        bee: &Autobee,
+        id_vault: &VaultIdentity,
+        acc_key: &str,
+        key: &str,
+    ) -> Result<Option<AccountRecord>, String> {
+        let enc_key = &id_vault.account_encryption_key;
+        let slot_key = derive_account_slot_key(enc_key, key).map_err(|err| err.to_string())?;
+        let path = format!("a/{slot_key}");
+        let entry = bee
+            .view
+            .view()
+            .get(path.as_bytes())
+            .await
+            .map_err(|err| err.to_string())?;
+        let Some(rec) =
+            entry.and_then(|entry| serde_json::from_slice::<SlotViewRecord>(&entry.value).ok())
+        else {
+            return Ok(None);
+        };
+        let opened = decrypt_account_value(
+            enc_key, acc_key, &slot_key, rec.rev, rec.ts, &rec.nonce, &rec.ct,
+        );
+        let Some(opened) = opened.filter(|opened| !opened.d) else {
+            return Ok(None);
+        };
+        let (key, value) = canonicalize_account_write(&opened.k, Some(&opened.v), rec.ts as f64)
+            .map_err(|err| err.to_string())?;
+        Ok(Some(AccountRecord {
+            key,
+            value,
+            rev: rec.rev,
+            ts: rec.ts,
+            writer: rec.writer,
+        }))
     }
 
     /// Current sync status, safe to call while locked or in blind-mirror mode.
@@ -2373,62 +2432,58 @@ mod tests {
         network.close().await;
     }
 
+    fn record(key: &str, value: Value, rev: u64, ts: u64) -> DecryptedRecord {
+        DecryptedRecord {
+            key: key.to_owned(),
+            value,
+            rev,
+            ts,
+            writer: "w1".to_owned(),
+        }
+    }
+
     #[test]
     fn group_account_records_separates_meta_sources() {
+        let (followed, removed) = ("a".repeat(64), "c".repeat(64));
         let mut tombstones = Map::new();
-        tombstones.insert("source:ccc".to_owned(), json!({ "rev": 1, "ts": 200 }));
+        tombstones.insert(format!("source:{removed}"), json!({ "rev": 1, "ts": 200 }));
         let state = group_account_records(
             vec![
-                (
-                    "source:aaa".to_owned(),
-                    json!({ "key": "aaa", "alias": "Movies" }),
+                record(
+                    &format!("source:{followed}"),
+                    json!({ "alias": "Movies" }),
                     1,
                     100,
-                    "w1".to_owned(),
                 ),
-                (
-                    "meta:bbb".to_owned(),
-                    json!({ "key": "bbb", "title": "Meta" }),
-                    2,
-                    101,
-                    "w1".to_owned(),
-                ),
-                (
-                    "watch:tt1".to_owned(),
-                    json!({ "posMs": 5000 }),
-                    3,
-                    102,
-                    "w1".to_owned(),
-                ),
+                record("meta:bbb", json!({ "key": "bbb", "title": "Meta" }), 2, 101),
+                record("watch:tt1", json!({ "posMs": 5000 }), 3, 102),
             ],
             tombstones,
         );
         assert_eq!(state.sources.len(), 1);
-        assert_eq!(state.sources[0]["key"], "aaa");
+        assert_eq!(state.sources[0]["key"], followed.as_str());
         assert_eq!(state.meta_sources.len(), 1);
         assert_eq!(state.meta_sources[0]["key"], "bbb");
-        assert_eq!(state.watch_history["tt1"]["posMs"], 5000);
+        assert_eq!(state.watch_history["tt1"]["positionMs"], 5000);
         assert!(state.raw.contains_key("meta:bbb"));
-        assert_eq!(state.tombstones["source:ccc"]["ts"], 200);
+        assert_eq!(state.tombstones[&format!("source:{removed}")]["ts"], 200);
     }
 
     #[test]
     fn group_account_records_groups_album_art() {
         let state = group_account_records(
             vec![
-                (
-                    "art:album:deadbeef".to_owned(),
+                record(
+                    "art:album:deadbeef",
                     json!({ "url": "https://img.example/cover.jpg", "updatedAt": 1234 }),
                     1,
                     100,
-                    "w1".to_owned(),
                 ),
-                (
-                    "art:mb:0123456789abcdef0123456789abcdef".to_owned(),
+                record(
+                    "art:mb:0123456789abcdef0123456789abcdef",
                     json!({ "url": "https://img.example/mb.jpg" }),
                     2,
                     101,
-                    "w1".to_owned(),
                 ),
             ],
             Map::new(),
