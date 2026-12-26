@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::art::{CINEMETA_URL, is_imdb_id};
 use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem, MetaExternalId, MetaIndexHit};
@@ -23,7 +23,11 @@ use super::{ExternalError, ExternalMeta, ExternalNode, ExternalSettings, NodeGet
 
 const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
 const DETAIL_TTL: Duration = Duration::from_secs(15 * 60);
+/// Library badges come from the last listing of the node's library, refreshed in the background
+/// once it is this old. A listing walks every followed channel, and an unreachable one holds it up.
 const LIBRARY_INDEX_TTL: Duration = Duration::from_secs(5);
+/// With no listing yet, results wait this long for the first one, then go out without badges.
+const LIBRARY_INDEX_GRACE: Duration = Duration::from_millis(250);
 const MAX_CATALOG_CACHE: usize = 128;
 const MAX_DETAIL_CACHE: usize = 256;
 const MAX_BROWSE_ITEMS: usize = 60;
@@ -441,10 +445,33 @@ fn library_index(entries: &[Entry]) -> HashMap<String, LibraryBucket> {
     by_imdb
 }
 
+type LibraryIndex = Arc<HashMap<String, LibraryBucket>>;
+
 struct CachedLibraryIndex {
     node_id: usize,
     at: Instant,
-    index: Arc<HashMap<String, LibraryBucket>>,
+    index: LibraryIndex,
+}
+
+/// A listing of one node's library that runs on its own task; `done` gets its index.
+struct LibraryListing {
+    node_id: usize,
+    started: Instant,
+    done: watch::Receiver<Option<LibraryIndex>>,
+}
+
+#[derive(Default)]
+struct LibraryIndexState {
+    cache: Mutex<Option<CachedLibraryIndex>>,
+    listing: Mutex<Option<LibraryListing>>,
+}
+
+async fn listed(mut done: watch::Receiver<Option<LibraryIndex>>) -> LibraryIndex {
+    done.wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|index| index.clone())
+        .unwrap_or_default()
 }
 
 type BrowseInflightResult = Result<(Vec<CatalogItem>, String), String>;
@@ -719,7 +746,8 @@ pub struct CatalogService {
     catalog_cache: Mutex<HashMap<String, CachedBrowse>>,
     browse_inflight: Mutex<HashMap<String, broadcast::Sender<BrowseInflightResult>>>,
     detail_cache: Mutex<HashMap<String, CachedDetail>>,
-    library_index_cache: Mutex<Option<CachedLibraryIndex>>,
+    library_index: Arc<LibraryIndexState>,
+    /// Serializes listings that run inside the request (a service without a node getter).
     library_index_lock: tokio::sync::Mutex<()>,
     /// `<imdb id>:<slot>` of each picture that a write-through already asked for.
     art_writeback_seen: Mutex<HashSet<String>>,
@@ -736,7 +764,7 @@ impl CatalogService {
             catalog_cache: Mutex::new(HashMap::new()),
             browse_inflight: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
-            library_index_cache: Mutex::new(None),
+            library_index: Arc::default(),
             library_index_lock: tokio::sync::Mutex::new(()),
             art_writeback_seen: Mutex::new(HashSet::new()),
             current_node: None,
@@ -786,35 +814,100 @@ impl CatalogService {
         }
     }
 
-    async fn get_library_index(
+    fn fresh_library_index(&self, node_id: usize) -> Option<LibraryIndex> {
+        lock(&self.library_index.cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
+            .map(|c| Arc::clone(&c.index))
+    }
+
+    /// Starts the listing of the node that the getter returns now on its own task, or joins the
+    /// one that runs. One listing at a time per node; it outlives the request that started it,
+    /// so a slow followed channel delays the badges of later searches, never their results.
+    /// Returns the listing's index channel and when it started. `None` without a getter, or
+    /// when the getter's node is not `node_id`.
+    fn library_listing(
         &self,
-        node: Option<&dyn ExternalNode>,
-    ) -> Arc<HashMap<String, LibraryBucket>> {
+        node_id: usize,
+    ) -> Option<(watch::Receiver<Option<LibraryIndex>>, Instant)> {
+        let getter = self.current_node.as_ref()?;
+        let mut listing = lock(&self.library_index.listing);
+        if let Some(running) = listing
+            .as_ref()
+            .filter(|l| l.node_id == node_id && l.done.has_changed().is_ok())
+        {
+            return Some((running.done.clone(), running.started));
+        }
+        let node = getter().filter(|n| node_identity(n.as_ref()) == node_id)?;
+        let (tx, done) = watch::channel(None);
+        let started = Instant::now();
+        *listing = Some(LibraryListing {
+            node_id,
+            started,
+            done: done.clone(),
+        });
+        let state = Arc::clone(&self.library_index);
+        let ours = done.clone();
+        tokio::spawn(async move {
+            let index = match node.search(None, SearchOptions::default()).await {
+                Ok(entries) => Some(Arc::new(library_index(&entries))),
+                // A failed listing must not erase the last good index: leave the cache alone, and
+                // clear the listing slot below so a later search lists again.
+                Err(_) => None,
+            };
+            // Whether this listing still owns the node is decided under the listing lock alone,
+            // and the cache is written under its own lock afterwards, so the two locks are never
+            // nested and the cache -> listing order holds everywhere.
+            let current = {
+                let mut listing = lock(&state.listing);
+                if listing.as_ref().is_some_and(|l| l.done.same_channel(&ours)) {
+                    *listing = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            // Only the listing that still owns the node publishes into the cache: a slow listing
+            // for a node the caller has already left must not overwrite the index of the node
+            // that replaced it.
+            if current {
+                if let Some(index) = &index {
+                    *lock(&state.cache) = Some(CachedLibraryIndex {
+                        node_id,
+                        at: Instant::now(),
+                        index: Arc::clone(index),
+                    });
+                }
+            }
+            tx.send_replace(Some(index.unwrap_or_default()));
+        });
+        Some((done, started))
+    }
+
+    /// The node's library index, listed now unless the last listing is fresh. Waits for the
+    /// whole listing: title detail marks each episode from it.
+    async fn get_library_index(&self, node: Option<&dyn ExternalNode>) -> LibraryIndex {
         let Some(n) = node else {
-            return Arc::new(HashMap::new());
+            return LibraryIndex::default();
         };
         let node_id = node_identity(n);
-        if let Some(hit) = lock(&self.library_index_cache)
-            .as_ref()
-            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
-            .map(|c| Arc::clone(&c.index))
-        {
+        if let Some(hit) = self.fresh_library_index(node_id) {
             return hit;
+        }
+        if let Some((done, _)) = self.library_listing(node_id) {
+            return listed(done).await;
         }
         let _refresh_guard = self.library_index_lock.lock().await;
-        if let Some(hit) = lock(&self.library_index_cache)
-            .as_ref()
-            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
-            .map(|c| Arc::clone(&c.index))
-        {
+        if let Some(hit) = self.fresh_library_index(node_id) {
             return hit;
         }
-        let entries = n
-            .search(None, SearchOptions::default())
-            .await
-            .unwrap_or_default();
+        let entries = match n.search(None, SearchOptions::default()).await {
+            Ok(entries) => entries,
+            // A failed listing must not erase the last good index: leave the cache alone and answer empty.
+            Err(_) => return LibraryIndex::default(),
+        };
         let idx = Arc::new(library_index(&entries));
-        *lock(&self.library_index_cache) = Some(CachedLibraryIndex {
+        *lock(&self.library_index.cache) = Some(CachedLibraryIndex {
             node_id,
             at: Instant::now(),
             index: Arc::clone(&idx),
@@ -822,12 +915,44 @@ impl CatalogService {
         idx
     }
 
+    /// The index for result badges, which never hold results up: the last index answers at
+    /// once (a stale one starts a background listing), and without one the results wait for the
+    /// first listing until `LIBRARY_INDEX_GRACE` after it started. A listing stuck past that
+    /// answers every later search at once, without badges.
+    async fn current_library_index(&self, node: Option<&dyn ExternalNode>) -> LibraryIndex {
+        let Some(n) = node else {
+            return LibraryIndex::default();
+        };
+        let node_id = node_identity(n);
+        let last = lock(&self.library_index.cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id)
+            .map(|c| (Arc::clone(&c.index), c.at.elapsed() >= LIBRARY_INDEX_TTL));
+        if let Some((index, stale)) = last
+            && (!stale || self.library_listing(node_id).is_some())
+        {
+            return index;
+        }
+        let Some((done, started)) = self.library_listing(node_id) else {
+            return tokio::time::timeout(LIBRARY_INDEX_GRACE, self.get_library_index(node))
+                .await
+                .unwrap_or_default();
+        };
+        let left = LIBRARY_INDEX_GRACE.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return LibraryIndex::default();
+        }
+        tokio::time::timeout(left, listed(done))
+            .await
+            .unwrap_or_default()
+    }
+
     pub(super) async fn annotate(
         &self,
         items: Vec<CatalogItem>,
         node: Option<&dyn ExternalNode>,
     ) -> Vec<CatalogItem> {
-        let idx = self.get_library_index(node).await;
+        let idx = self.current_library_index(node).await;
         items
             .into_iter()
             .map(|mut item| {
@@ -2114,6 +2239,257 @@ mod tests {
             node.search_calls.load(Ordering::SeqCst),
             1,
             "concurrent browse calls within 5s TTL must share 1 library_index scan"
+        );
+
+        handle.abort();
+    }
+
+    /// A node whose library listing waits for `release`, as one with an unreachable followed
+    /// channel does.
+    struct StalledListingNode {
+        entries: Vec<Entry>,
+        release: tokio::sync::watch::Receiver<bool>,
+        search_calls: AtomicUsize,
+    }
+
+    impl ExternalNode for StalledListingNode {
+        fn search<'a>(
+            &'a self,
+            _id: Option<&'a str>,
+            _opts: SearchOptions,
+        ) -> BoxFuture<'a, Result<Vec<Entry>, String>> {
+            self.search_calls.fetch_add(1, Ordering::SeqCst);
+            let mut release = self.release.clone();
+            Box::pin(async move {
+                release.wait_for(|released| *released).await.ok();
+                Ok(self.entries.clone())
+            })
+        }
+        fn search_global<'a>(
+            &'a self,
+            _query: &'a str,
+            _id: Option<&'a str>,
+            _limit: usize,
+            _background: bool,
+        ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn open_uri<'a>(
+            &'a self,
+            _uri: &'a str,
+            _join_source: bool,
+        ) -> BoxFuture<'a, Result<OpenUri, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+        fn private_routing(&self) -> bool {
+            false
+        }
+        fn meta(&self) -> Option<Arc<dyn super::super::ExternalMeta>> {
+            None
+        }
+        fn vault_locked(&self) -> BoxFuture<'static, bool> {
+            Box::pin(async { false })
+        }
+        fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
+            Box::pin(async { Ok(AccountState::default()) })
+        }
+        fn account_put(
+            &self,
+            _key: String,
+            _value: Value,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A Cinemeta stand-in that answers every request after 150 ms and records when.
+    async fn delayed_cinemeta() -> (
+        String,
+        Arc<Mutex<Vec<Instant>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let answered = Arc::new(Mutex::new(Vec::new()));
+        let answered_srv = Arc::clone(&answered);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let answered = Arc::clone(&answered_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let answered = Arc::clone(&answered);
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            lock(&answered).push(Instant::now());
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                                json!({
+                                    "metas": [
+                                        { "id": "tt0068149", "type": "series", "name": "The Waltons", "releaseInfo": "1972-1981" },
+                                        { "id": "tt0133093", "type": "series", "name": "Saved Show" }
+                                    ]
+                                })
+                                .to_string(),
+                            ))))
+                        }
+                    });
+                    http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                        .ok();
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), answered, handle)
+    }
+
+    #[tokio::test]
+    async fn catalog_results_arrive_within_a_second_while_the_library_listing_never_finishes() {
+        let (cinemeta, answered, handle) = delayed_cinemeta().await;
+        let (release, released) = tokio::sync::watch::channel(false);
+        let node = Arc::new(StalledListingNode {
+            entries: vec![mk_entry("imdb:tt0133093:s01e01", true)],
+            release: released,
+            search_calls: AtomicUsize::new(0),
+        });
+        let getter_node: Arc<dyn ExternalNode> = node.clone();
+        let svc = CatalogService::new(true)
+            .with_node_getter(Arc::new(move || Some(Arc::clone(&getter_node))));
+        let settings = StaticSettings {
+            cinemeta,
+            p2p_only: false,
+        };
+        let query = || CatalogBrowseQuery {
+            media_type: "series".to_owned(),
+            query: "waltons".to_owned(),
+            ..Default::default()
+        };
+
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(3),
+            svc.browse(query(), Some(node.as_ref()), &settings),
+        )
+        .await
+        .ok();
+        let arrived = Instant::now();
+        let fresh = fresh.expect("a fresh search must not wait for the library listing");
+        let since_answer = arrived.duration_since(lock(&answered)[0]);
+        assert!(
+            since_answer < Duration::from_secs(1),
+            "results came {since_answer:?} after the catalog answered"
+        );
+        assert_eq!(fresh.source, "cinemeta");
+        assert_eq!(fresh.items[0].title, "The Waltons");
+        assert!(
+            !fresh.items[1].in_library,
+            "no badge is invented without a listing"
+        );
+
+        let started = Instant::now();
+        let cached = tokio::time::timeout(
+            Duration::from_secs(3),
+            svc.browse(query(), Some(node.as_ref()), &settings),
+        )
+        .await
+        .expect("a cached search must not wait for the library listing");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "a repeat search while the first listing is stuck returns at once"
+        );
+        assert_eq!(cached.items[0].title, "The Waltons");
+        assert_eq!(
+            node.search_calls.load(Ordering::SeqCst),
+            1,
+            "searches share the one listing that is still running"
+        );
+
+        // The listing lands later: the next search carries its badges.
+        release.send_replace(true);
+        let badged = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                let res = svc.browse(query(), Some(node.as_ref()), &settings).await;
+                if res.items[1].in_library {
+                    break res;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("badges from the finished listing");
+        assert!(badged.items[1].saved_locally);
+        assert_eq!(badged.items[1].library_copies, 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_lost_its_node_does_not_evict_the_node_that_replaced_it() {
+        let (cinemeta, _answered, handle) = delayed_cinemeta().await;
+        // A's listing waits for its release, as one with an unreachable followed channel does.
+        let (a_release, a_released) = tokio::sync::watch::channel(false);
+        let a = Arc::new(StalledListingNode {
+            entries: vec![mk_entry("imdb:tt0000001:s01e01", true)],
+            release: a_released,
+            search_calls: AtomicUsize::new(0),
+        });
+        // B answers at once, so its index reaches the cache while A is still stuck.
+        let (_b_release, b_released) = tokio::sync::watch::channel(true);
+        let b = Arc::new(StalledListingNode {
+            entries: vec![mk_entry("imdb:tt0000002:s01e01", true)],
+            release: b_released,
+            search_calls: AtomicUsize::new(0),
+        });
+        let current: Arc<Mutex<Arc<dyn ExternalNode>>> = Arc::new(Mutex::new(a.clone()));
+        let getter = Arc::clone(&current);
+        let svc = CatalogService::new(true)
+            .with_node_getter(Arc::new(move || Some(Arc::clone(&lock(&getter)))));
+        let settings = StaticSettings {
+            cinemeta,
+            p2p_only: false,
+        };
+        let query = || CatalogBrowseQuery {
+            media_type: "series".to_owned(),
+            query: "waltons".to_owned(),
+            ..Default::default()
+        };
+
+        // A's listing starts and stalls.
+        let _ = svc.browse(query(), Some(a.as_ref()), &settings).await;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while lock(&svc.library_index.listing).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("A's listing registers");
+
+        // The caller moves to B, whose listing finishes and fills the cache.
+        *lock(&current) = b.clone();
+        let _ = svc.browse(query(), Some(b.as_ref()), &settings).await;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while svc.fresh_library_index(node_identity(b.as_ref())).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("B's index reaches the cache");
+
+        // A's stalled listing finishes after B's. It no longer owns the node, so it must not
+        // overwrite the index that B published.
+        a_release.send_replace(true);
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while a.search_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("A's listing runs");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            svc.fresh_library_index(node_identity(b.as_ref())).is_some(),
+            "a listing that lost its node must not evict the node that replaced it"
         );
 
         handle.abort();

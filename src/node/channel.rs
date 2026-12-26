@@ -1993,6 +1993,10 @@ mod tests {
             .auto()
             .wakeup(ch_b.local_writer(), ch_b.local_length())
             .await;
+        // Both views decide the checks below: the promotion is read from B's view, and the
+        // last-owner guard at the end reads A's own view (`revoked/<A's local key>`). Wait for
+        // both, or A can still believe it may claim when its guard is exercised.
+        let revoked_key = format!("revoked/{primary_hex}");
         for _ in 0..200 {
             ch_a.applied().await;
             ch_b.applied().await;
@@ -2005,7 +2009,8 @@ mod tests {
             let primary_gone = !writers
                 .iter()
                 .any(|w| w.get("key").and_then(Value::as_str) == Some(primary_hex.as_str()));
-            if promoted && primary_gone {
+            let a_applied_revoke = ch_a.view_has_key_timeout(revoked_key.as_bytes()).await;
+            if promoted && primary_gone && a_applied_revoke {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
