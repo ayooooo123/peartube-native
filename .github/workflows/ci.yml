@@ -9,6 +9,12 @@ permissions:
   contents: read
   pull-requests: read
 
+# A newer commit on a pull request cancels the older run. Each push to main gets its own group, so nothing cancels
+# it: GitHub drops a pending run from a shared group even with cancel-in-progress off.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # The app commit in JS_REF is the reference for every fixture and every ignored interop test.
 env:
   PEARTUBE_APP: ${{ github.workspace }}/peartube
@@ -24,6 +30,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # A healthy run takes up to 35 minutes; a hung test otherwise holds the runner for GitHub's 6-hour default.
+    # The wait for a runner does not count.
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: peartube-native
