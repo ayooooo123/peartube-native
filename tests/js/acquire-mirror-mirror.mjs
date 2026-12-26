@@ -5,7 +5,7 @@
 // `p2p-replicate`, `hiverelay-seed` and `media-check` are registered by the app but live in other modules of the
 // port, so `list()` is filtered to the six shared plugins before comparing.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { loadMirror } from './acquire-mirror-host.mjs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
@@ -19,8 +19,6 @@ mkdirSync(gen, { recursive: true })
 
 const stub = name => `"${pathToFileURL(join(here, name)).href}"`
 const app_url = path => `"${pathToFileURL(join(APP, path)).href}"`
-const appRequire = createRequire(join(APP, 'package.json'))
-const app_pkg = name => `"${pathToFileURL(appRequire.resolve(name)).href}"`
 
 function writeRewritten (file, rewrites, out) {
   let text = readFileSync(join(APP, file), 'utf8')
@@ -78,27 +76,8 @@ const acquireRewrites = {
   "'#logger'": stub('acquire-mirror-plants.mjs')
 }
 
-const mirrorRewrites = {
-  "'node:fs'": stub('acquire-mirror-stubs.mjs'),
-  "'b4a'": stub('acquire-mirror-b4a.mjs'),
-  "'task-backoff'": app_pkg('task-backoff'),
-  "'./protocol.js'": app_url('src/protocol.js'),
-  "'./tags.js'": app_url('src/tags.js'),
-  "'./providers/soulseek.js'": app_url('src/providers/soulseek.js'),
-  "'./providers/staging.js'": app_url('src/providers/staging.js'),
-  "'./providers/youtube.js'": app_url('src/providers/youtube.js'),
-  "'./providers/soundcloud.js'": app_url('src/providers/soundcloud.js'),
-  "'./providers/rumble.js'": app_url('src/providers/rumble.js'),
-  "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
-  "'./announce-within.js'": app_url('src/announce-within.js'),
-  "'./hiverelay.js'": stub('acquire-mirror-plants.mjs'),
-  "'./traffic.js'": stub('acquire-mirror-plants.mjs'),
-  "'./art.js'": stub('acquire-mirror-plants.mjs'),
-  "'#logger'": stub('acquire-mirror-plants.mjs')
-}
-
 const { createAcquirer } = await load('src/acquire.js', acquireRewrites, 'mirror-acquire.mjs')
-const { createMirrorHost } = await load('src/mirror.js', mirrorRewrites, 'mirror-host.mjs')
+const { createMirrorHost } = await loadMirror(APP, { realFiles: false })
 
 const NOW = 1_700_000_000_000
 Date.now = () => NOW

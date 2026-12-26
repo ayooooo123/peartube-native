@@ -3,10 +3,10 @@
 // album folders and their pins, what the owner removed, and the Soulseek provider on the scripted network of
 // soulseek-network.mjs. Prints one JSON trace that tests/acquire_mirror.rs must reproduce.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { loadMirror } from './acquire-mirror-host.mjs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { fakeAddon, flac, sha, tree } from './soulseek-network.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -14,40 +14,7 @@ const APP = process.env.PEARTUBE_APP || resolve(here, '../../../peartube')
 const scenario = JSON.parse(readFileSync(join(here, 'acquire-mirror-library.json'), 'utf8'))
 
 // The app's mirror host with the modules that reach the network planted, and its files real.
-const gen = join(here, '.gen')
-mkdirSync(gen, { recursive: true })
-const plant = `"${pathToFileURL(join(here, 'acquire-mirror-plants.mjs')).href}"`
-const b4aStub = `"${pathToFileURL(join(here, 'acquire-mirror-b4a.mjs')).href}"`
-const app = path => `"${pathToFileURL(join(APP, path)).href}"`
-const appRequire = createRequire(join(APP, 'package.json'))
-const appPkg = name => `"${pathToFileURL(appRequire.resolve(name)).href}"`
-let source = readFileSync(join(APP, 'src/mirror.js'), 'utf8')
-for (const [from, to] of Object.entries({
-  "'b4a'": b4aStub,
-  "'task-backoff'": appPkg('task-backoff'),
-  "'./protocol.js'": app('src/protocol.js'),
-  "'./tags.js'": app('src/tags.js'),
-  "'./providers/soulseek.js'": app('src/providers/soulseek.js'),
-  "'./providers/staging.js'": app('src/providers/staging.js'),
-  "'./providers/youtube.js'": app('src/providers/youtube.js'),
-  "'./providers/soundcloud.js'": app('src/providers/soundcloud.js'),
-  "'./providers/rumble.js'": app('src/providers/rumble.js'),
-  "'./state-file.js'": app('src/state-file.js'),
-  "'./announce-within.js'": app('src/announce-within.js'),
-  "'./hiverelay.js'": plant,
-  "'./traffic.js'": plant,
-  "'./art.js'": plant,
-  "'#logger'": plant
-})) {
-  if (!source.includes(`from ${from}`)) throw new Error(`unstubbed import ${from}`)
-  source = source.split(`from ${from}`).join(`from ${to}`)
-}
-// A module the app's mirror host imports by a relative path does not exist beside the copy: name it here, where
-// the cause is plain, and not as a missing file under `.gen`.
-const unmapped = source.match(/from '\.\.?\/[^']+'/g)
-if (unmapped) throw new Error(`the app's mirror.js imports ${unmapped.join(', ')}: add it to the rewrites`)
-writeFileSync(join(gen, 'library-host.mjs'), source)
-const { createMirrorHost } = await import(pathToFileURL(join(gen, 'library-host.mjs')).href)
+const { createMirrorHost } = await loadMirror(APP, { realFiles: true })
 
 // The clock stands still unless a `clock` step moves it.
 const NOW = 1_700_000_000_000
