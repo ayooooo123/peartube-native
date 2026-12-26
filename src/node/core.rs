@@ -396,6 +396,21 @@ impl AppendAuthority for Authority {
 pub struct Host(Weak<Shared>);
 
 impl BlobHost for Host {
+    fn guest_store(&self) -> bool {
+        self.0.upgrade().is_some_and(|shared| {
+            shared
+                .channel
+                .get()
+                .is_some_and(|channel| channel.is_guest())
+        })
+    }
+
+    fn fresh_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.storage.fresh_locked)
+    }
+
     fn closing(&self) -> bool {
         self.0
             .upgrade()
@@ -1029,7 +1044,7 @@ impl CoreNode {
         self.blobs().on_stream_idle();
     }
 
-    fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
+    pub(crate) fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
     }
 
@@ -3558,7 +3573,7 @@ impl Node for CoreNode {
             .await?;
         self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
-            self.blobs().release_copy(&previous.blobs);
+            self.blobs().release_copy(&previous.blobs).await;
             let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
         }
         channel.changed();
@@ -3678,12 +3693,16 @@ impl Node for CoreNode {
         blobs.entry_cached_bytes(open.as_ref(), entry).await
     }
 
-    async fn keep_copy(&self, blobs_hex: &str, blob: &Blob) -> Result<(), Self::Error> {
-        Ok(self.blobs().keep_copy(blobs_hex, blob).await?)
+    async fn keep_copy(&self, blobs_hex: &str, blob: &Blob) -> Result<(), String> {
+        self.blobs().keep_copy(blobs_hex, blob).await
+    }
+
+    async fn hold_copy(&self, blobs_hex: &str) -> Result<(), String> {
+        self.blobs().hold_copy(blobs_hex).await
     }
 
     fn release_copy(&self, blobs_hex: &str) {
-        self.blobs().release_copy(blobs_hex);
+        tokio::spawn(self.blobs().release_copy(blobs_hex));
     }
 
     #[allow(clippy::too_many_arguments)]

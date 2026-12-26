@@ -2028,6 +2028,18 @@ where
         loaded: &Job,
         cancel: &Arc<Cancel>,
     ) -> Result<(), AcquireError> {
+        if let Some(announce) = &loaded.announce
+            && let Some(blobs) = announce["blobs"].as_str()
+            && loaded.existing.as_ref().and_then(|v| v["blobs"].as_str()) == Some(blobs)
+        {
+            self.node
+                .hold_copy(blobs)
+                .await
+                .map_err(AcquireError::Message)?;
+            if self.closed.load(Ordering::SeqCst) || self.snapshot(id).is_none() {
+                return Ok(());
+            }
+        }
         if loaded.announce.is_none()
             && let Some(existing) = loaded.existing.clone().filter(|v| !v.is_null())
         {
@@ -2043,15 +2055,13 @@ where
                 });
                 self.save();
             } else {
+                self.forget_existing(id, true)?;
                 if let Some(blobs) = existing.get("blobs").and_then(Value::as_str) {
                     self.node.release_copy(blobs);
                 }
-                self.with_job(id, |job| {
-                    job.status = JobStatus::Running;
-                    job.existing = Some(Value::Null);
-                    job.bytes = Some(0);
-                });
-                self.save();
+                if let Some(key) = existing.get("key").and_then(Value::as_str) {
+                    let _ = self.node.clear_cache(Some(key), None).await;
+                }
             }
         }
         if self.snapshot(id).and_then(|job| job.announce).is_none() {
@@ -2261,7 +2271,7 @@ where
         self.node
             .keep_copy(&blobs, &blob)
             .await
-            .map_err(|e| AcquireError::Message(e.to_string()))?;
+            .map_err(AcquireError::Message)?;
         let _ = self.node.warm(&op).await;
         let inner_weak = Arc::downgrade(self);
         let job_id = id.to_owned();
@@ -2285,10 +2295,6 @@ where
             .map_err(AcquireError::Message)?;
         if matched {
             return Ok(Some(op));
-        }
-        self.node.release_copy(&blobs);
-        if let Some(key) = src.get("key").and_then(Value::as_str) {
-            let _ = self.node.clear_cache(Some(key), None).await;
         }
         Ok(None)
     }
@@ -2476,6 +2482,28 @@ where
         Ok(())
     }
 
+    // A release must see the durable queue without this job, or retain its hold.
+    fn forget_existing(&self, id: &str, fallback: bool) -> Result<(), AcquireError> {
+        let mut jobs = self.jobs.lock().expect("acquirer jobs");
+        let Some(index) = jobs.iter().position(|job| job.job_id == id) else {
+            return Err(AcquireError::Message("Job removed".into()));
+        };
+        let job = &mut jobs[index];
+        if fallback && job.status == JobStatus::Cancelled {
+            return Err(AcquireError::Message("Cancelled".into()));
+        }
+        let previous = job.existing.replace(Value::Null);
+        if let Err(error) = self.persist(jobs.iter()) {
+            jobs[index].existing = previous;
+            return Err(error);
+        }
+        if fallback {
+            jobs[index].status = JobStatus::Running;
+            jobs[index].bytes = Some(0);
+        }
+        Ok(())
+    }
+
     /// `run`'s catch: a dead-lettered source, a dropped half-written core, and a backoff retry.
     async fn fail(self: &Arc<Self>, id: &str, loaded: &Job, error: AcquireError) {
         let closed = self.closed.load(Ordering::SeqCst);
@@ -2561,6 +2589,7 @@ where
                 && job.announce.is_none()
                 && let Some(existing) = &job.existing
                 && let Some(blobs) = existing.get("blobs").and_then(Value::as_str)
+                && self.forget_existing(id, false).is_ok()
             {
                 self.node.release_copy(blobs);
             }

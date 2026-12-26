@@ -129,7 +129,8 @@ impl Node for HeldNode {
         ) -> Self::ConnectionSubscription;
         fn onchange(&self) -> watch::Receiver<u64>;
         fn release_copy(&self, blobs: &str);
-        async fn keep_copy(&self, blobs: &str, blob: &api::Blob) -> Answer<()>;
+        async fn keep_copy(&self, blobs: &str, blob: &api::Blob) -> Result<(), String>;
+        async fn hold_copy(&self, blobs: &str) -> Result<(), String>;
         async fn find_entry(&self, key: &str) -> Answer<Option<Value>>;
         async fn blob_core(&self, key: &str) -> Answer<Self::Core>;
         async fn seedable_cores(&self, include_cached: bool) -> Answer<Vec<api::SeedableCore>>;
@@ -394,6 +395,45 @@ impl Engine {
 struct AtDone {
     job: Value,
     entries: JoinHandle<Result<Vec<Entry>, <CoreNode as Node>::Error>>,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_hold_stops_the_copy_and_its_retry_before_download() {
+    let engine = engine(|_, _| {}).await;
+    let list = engine._storage.path().join("node/kept-copies.json");
+    std::fs::remove_file(&list).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    for attempt in 1..=2 {
+        let added = engine
+            .acquirer
+            .add(AddJob {
+                id: format!("imdb:tt990030{attempt}"),
+                title: "Unwritable list".into(),
+                source: SourceSpec {
+                    url: engine.url.clone(),
+                    ..SourceSpec::default()
+                },
+                existing: Some(json!({
+                    "blobs": "ab".repeat(32), "size": 4096, "sha256": "cd".repeat(32),
+                    "blob": {"blockOffset":0,"blockLength":1,"byteOffset":0,"byteLength":4096}
+                })),
+                ..AddJob::default()
+            })
+            .unwrap();
+        let job = engine
+            .until("the failed hold", || {
+                engine.acquirer.list().into_iter().find(|job| {
+                    job["jobId"] == added["jobId"]
+                        && matches!(job["status"].as_str(), Some("failed" | "done"))
+                })
+            })
+            .await;
+        assert_eq!(job["status"], "failed");
+        assert!(job["error"].to_string().contains("saved files list"));
+        assert_eq!(job["bytes"], 0);
+    }
+    assert!(engine.library().await.is_empty());
+    engine.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

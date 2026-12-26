@@ -810,7 +810,7 @@ pub trait CastFactory<N: crate::node::Node>: Send + Sync {
         candidate: Option<&str>,
         fallback: &str,
     ) -> impl Future<Output = Result<String, String>> + Send;
-    /// `openReceiverStorage`: the storage gate, then the low-disk purge of stale Corestores.
+    /// `openReceiverStorage`: refuse incompatible formats before opening the receiver folder.
     fn open_storage(&self, storage: &str) -> Result<(), String>;
     /// `receiverKeyPair(castStorage)` as a `createNode({ keyPair })` option: the receiver's node
     /// runs under the key saved in its `receiver.json`, so senders find it after a restart. A cast

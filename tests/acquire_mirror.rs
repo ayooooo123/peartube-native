@@ -1068,7 +1068,13 @@ impl Node for FakeNode {
         &self,
         blobs: &str,
         _blob: &peartube_native::node::api::Blob,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), String> {
+        let head: String = blobs.chars().take(4).collect();
+        self.kept.lock().unwrap().push(format!("keep {head} true"));
+        Ok(())
+    }
+
+    async fn hold_copy(&self, blobs: &str) -> Result<(), String> {
         let head: String = blobs.chars().take(4).collect();
         self.kept.lock().unwrap().push(format!("keep {head} true"));
         Ok(())
@@ -2527,7 +2533,7 @@ async fn cancel_of_an_announcing_job_whose_write_fails_keeps_its_file_and_kept_c
     turns().await;
     acquirer.kick();
     turns().await;
-    assert!(drops_and_keeps(&harness).is_empty());
+    assert_eq!(drops_and_keeps(&harness), ["keep 4444 true"]);
     assert!(acquirer.list().is_empty());
     assert!(saved_ids(&harness).is_empty());
     assert!(done_ids(&harness).is_empty());
