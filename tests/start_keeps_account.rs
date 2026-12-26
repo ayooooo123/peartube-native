@@ -54,10 +54,26 @@ pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int
     done
 }
 
-/// The backend's own process. Lines of standard input are its calls; `{ "arm": { file, when } }`
-/// arms the kill.
+/// A normal shutdown must also keep the account across processes. Only the child
+/// reads stdin; the parent uses the same protocol as the interrupted starts below.
 #[test]
-#[ignore = "the process that the other tests start"]
+fn a_clean_restart_keeps_the_account() {
+    if std::env::var_os("PEARTUBE_TEST_ENGINE_CHILD").is_some() {
+        return engine_child();
+    }
+    let device = Device::new();
+    let account = Account::new("initial");
+    let mut app = device.open();
+    app.start(&account.created(), &json!({})).expect("create");
+    app.close();
+    let mut again = device.open();
+    let report = again.start(&unnamed(), &json!({})).expect("restart");
+    assert!(report["accountChannel"] == account.channel);
+    assert_eq!(device.saved_name(&[&account]), "initial");
+    again.close();
+}
+
+/// Lines of standard input are backend calls; `{ "arm": { file, when } }` arms the kill.
 fn engine_child() {
     let backend = Backend::spawn(json!({ "apiPort": 0 }), |line| {
         let mut out = std::io::stdout().lock();
@@ -179,7 +195,12 @@ impl Device {
 
     fn open(&self) -> Engine {
         let mut process = Command::new(std::env::current_exe().expect("test binary"))
-            .args(["engine_child", "--exact", "--ignored", "--nocapture"])
+            .args([
+                "a_clean_restart_keeps_the_account",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("PEARTUBE_TEST_ENGINE_CHILD", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
