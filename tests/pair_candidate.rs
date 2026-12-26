@@ -3773,6 +3773,72 @@ async fn an_open_source_in_the_same_store_does_not_block_the_migration() {
     node.close().await.expect("close");
 }
 
+/// `channelComplete`: a channel of this device whose entry the run could not copy — wrapped for
+/// another key, or one whose blocks this store does not hold — did not finish migrating, so
+/// `cleanupGhostSources` must leave its follow and its Account Sync record in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_same_store_channel_with_an_uncopied_entry_keeps_its_follow() {
+    let offline = json!([OFFLINE]);
+    for wrapped in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = guest(dir.path(), &offline).await;
+        let own = publish(&first, "imdb:tt1", "Film", &[7; 9000]).await;
+        let mut uncopied = json!({
+            "type": "announce",
+            "id": "imdb:tt2",
+            "title": "Uncopied",
+            "size": 10,
+            "sha256": "aa".repeat(32),
+            "blobs": "cc".repeat(32),
+            "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 10}
+        });
+        if wrapped {
+            uncopied["wrappedKey"] = json!("dd".repeat(32));
+        }
+        first
+            .channel()
+            .append(uncopied)
+            .await
+            .expect("append an entry the copy cannot take");
+        first.close().await.expect("close guest");
+
+        let node = seeded(dir.path(), PHRASE_PHONE, &offline).await;
+        node.add_source(SourceSpec::Uri(own.clone()), true)
+            .await
+            .expect("follow the channel");
+        let record = format!("source:{own}");
+        node.account_put(&record, json!({ "key": own, "name": "Mine" }))
+            .await
+            .expect("account record");
+        let res = within(
+            "the migration",
+            node.migrate_local_library(MigrateOptions {
+                cleanup_ghosts: true,
+                ..MigrateOptions::default()
+            }),
+        )
+        .await
+        .expect("migrate");
+        assert!(
+            res.cleaned_sources.is_empty(),
+            "wrapped={wrapped}: an uncopied entry keeps the ghost source: {res:?}"
+        );
+        assert!(
+            node.list_sources().await.iter().any(|src| src.key == own),
+            "wrapped={wrapped}: the channel stays followed"
+        );
+        assert!(
+            node.account_state()
+                .await
+                .expect("account")
+                .raw
+                .contains_key(&record),
+            "wrapped={wrapped}: the account record stays"
+        );
+        node.close().await.expect("close");
+    }
+}
+
 /// When the same legacy channel appears in two stores and store 1 migrates cleanly while store 2
 /// has a title that fails a SHA-256 check, the marker of store 2 names that title, and the channel
 /// stays followed and present in Account Sync records.

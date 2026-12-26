@@ -901,6 +901,85 @@ async fn reclaim_legacy_storage_deletes_nothing_and_reports_the_bytes_that_stay(
 }
 
 #[tokio::test]
+async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
+    let root = tempfile::tempdir().expect("root");
+    let active_dir = root.path().join("default");
+    let valid_dir = root.path().join("valid");
+    let holds_active = root.path().join("holds-active");
+    let locked_dir = root.path().join("locked");
+    std::fs::create_dir_all(&active_dir).expect("mkdir active");
+    // Reclaim reads only folders of the active account: each old install held the same seed.
+    let account = "33".repeat(32);
+    for dir in [&valid_dir, &holds_active, &locked_dir] {
+        std::fs::create_dir_all(dir.join("corestore")).expect("mkdir corestore");
+        std::fs::write(
+            dir.join("identity.json"),
+            json!({ "masterSeed": account }).to_string(),
+        )
+        .expect("write legacy identity");
+        std::fs::write(dir.join("corestore").join("dummy.bin"), vec![0x42; 4096])
+            .expect("write legacy dummy");
+    }
+
+    let node = create_node(json!({
+        "storage": active_dir,
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false,
+        "masterSeed": account
+    }))
+    .await
+    .expect("create_node");
+    let primary = node.status().await.channel;
+    let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
+
+    let marker = |locked: u64, holds_active: bool| {
+        json!({"version":2,"to":primary,"at":1,"copied":0,"locked":locked,"holdsActive":holds_active,"unmigrated":0})
+            .to_string()
+    };
+    std::fs::write(valid_dir.join(&marker_name), marker(0, false)).expect("valid marker");
+    std::fs::write(holds_active.join(&marker_name), marker(0, true)).expect("holdsActive marker");
+    std::fs::write(locked_dir.join(&marker_name), marker(3, false)).expect("locked marker");
+
+    let res = node
+        .reclaim_legacy_storage(
+            vec![
+                valid_dir.display().to_string(),
+                holds_active.display().to_string(),
+                locked_dir.display().to_string(),
+            ],
+            None,
+        )
+        .await
+        .expect("reclaim_legacy_storage");
+
+    // No folder goes, whatever its marker says: the one whose channel is still live in it
+    // (`holdsActive`) and the one that left private entries behind (`locked`) survive beside the
+    // finished one, and every folder's bytes stay.
+    assert_eq!((res.removed, res.freed_bytes, res.kept), (0, 0, 3), "{res:?}");
+    assert!(res.kept_bytes >= 3 * 4096, "{res:?}");
+    assert!(valid_dir.exists(), "valid dir must survive");
+    assert!(holds_active.exists(), "holdsActive dir must survive");
+    assert!(locked_dir.exists(), "locked dir must survive");
+
+    // Each marker proves a finished copy, so no folder is scanned again and no marker is rewritten.
+    for (dir, locked, holds_active) in [
+        (&valid_dir, 0, false),
+        (&holds_active, 0, true),
+        (&locked_dir, 3, false),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&marker_name)).expect("marker stays"),
+            marker(locked, holds_active),
+            "{}: a finished marker is not written again",
+            dir.display()
+        );
+    }
+
+    node.close().await.expect("close node");
+}
+
+#[tokio::test]
 async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety() {
     let root = tempfile::tempdir().expect("root");
     let active_dir = root.path().join("default");

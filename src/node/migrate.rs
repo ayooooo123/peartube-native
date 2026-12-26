@@ -99,6 +99,10 @@ fn closing(shared: &Shared) -> bool {
 /// finished one can name titles it could not copy.
 const MIGRATION_MARKER_VERSION: u64 = 3;
 
+/// `Number.MAX_SAFE_INTEGER`: the largest count the app's `readMarker` accepts
+/// (`Number.isSafeInteger`). A larger number proves nothing there, so this side rescans too.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 /// `COPY_FREE_MARGIN`: space a copy leaves free. The store still needs room for its log and its
 /// compaction.
 const COPY_FREE_MARGIN: u64 = 512 * 1024 * 1024;
@@ -153,6 +157,7 @@ impl Marker {
         let rows = |field: &str| saved.get(field).and_then(Value::as_array);
         let current = number("version") == Some(MIGRATION_MARKER_VERSION);
         let unmigrated = number("unmigrated")
+            .filter(|count| *count <= MAX_SAFE_INTEGER)
             .filter(|count| current || (number("version") == Some(2) && *count == 0));
         if let Some(unmigrated) = unmigrated {
             marker.result = Some(CopyResult {
@@ -486,12 +491,22 @@ async fn migrate_same_store(
             unread.push(hex_encode(&key));
             continue;
         };
+        // `channelComplete` starts at `own`: only a channel this device made may lose its ghost
+        // source. An entry this run did not copy — wrapped for another key, or one this store
+        // cannot adopt — clears it, so `cleanupGhostSources` keeps the channel's follow.
+        let mut complete = own;
         for op in ops {
             if closing(shared) {
+                complete = false;
                 break;
             }
             let fingerprint = entry_fingerprint(&op);
-            if existing.contains(&fingerprint) || op.get("wrappedKey").is_some_and(js_truthy) {
+            if existing.contains(&fingerprint) {
+                skipped += 1;
+                continue;
+            }
+            if op.get("wrappedKey").is_some_and(js_truthy) {
+                complete = false;
                 skipped += 1;
                 continue;
             }
@@ -508,6 +523,7 @@ async fn migrate_same_store(
                 .and_then(parse_hex32)
                 .filter(|_| adopted)
             else {
+                complete = false;
                 skipped += 1;
                 continue;
             };
@@ -526,7 +542,7 @@ async fn migrate_same_store(
             existing.insert(fingerprint);
             zero_copy += 1;
         }
-        if own && !closing(shared) {
+        if complete && !closing(shared) {
             migrated.push(key);
         }
     }
@@ -1852,6 +1868,19 @@ mod tests {
         ] {
             std::fs::write(&marker, incomplete.to_string()).expect("write incomplete marker");
             assert!(finished().is_none(), "{incomplete}");
+        }
+
+        // A version-3 count is trusted only while `Number.isSafeInteger` holds on it, as the app's
+        // `readMarker` requires: one past `MAX_SAFE_INTEGER` proves nothing and means a new scan.
+        for (count, trusted) in [
+            (serde_json::json!(9_007_199_254_740_991_u64), true),
+            (serde_json::json!(9_007_199_254_740_992_u64), false),
+        ] {
+            let bounded = serde_json::json!({
+                "version": 3, "to": primary, "locked": 0, "unmigrated": count, "missing": []
+            });
+            std::fs::write(&marker, bounded.to_string()).expect("write bounded marker");
+            assert_eq!(finished().is_some(), trusted, "{bounded}");
         }
 
         // A corrupt marker is never trusted.
