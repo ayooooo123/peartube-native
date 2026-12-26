@@ -17,6 +17,8 @@ use super::core::parse_hex32;
 
 /// User data on the genesis core: this store founded the base.
 const CREATED: &str = "peartube/created";
+/// The decision to create, durable before the genesis core itself is opened.
+const FOUNDING: &str = "peartube/founding";
 /// User data on a log that has two signed histories.
 const DAMAGED: &str = "peartube/damaged";
 const MARK: &[u8] = &[1];
@@ -65,12 +67,14 @@ async fn open_stored(store: &Corestore, key: [u8; 32]) -> Result<Option<Session>
 pub(super) struct StoreGenesis {
     pub signs_genesis: bool,
     pub joined: bool,
+    pub founding: bool,
 }
 
 /// `unopened` in the JS: a base this store holds no core of.
 const UNOPENED: StoreGenesis = StoreGenesis {
     signs_genesis: false,
     joined: false,
+    founding: false,
 };
 
 /// `storeSignsGenesis`: whether this store created the base `key_hex`, and whether it joined it. A
@@ -91,7 +95,12 @@ pub(super) async fn store_signs_genesis(
 ) -> Result<StoreGenesis, String> {
     let key = parse_key(key_hex)?;
     let Some(genesis) = open_stored(store, key).await? else {
-        return Ok(UNOPENED);
+        let logs = own_logs(store, namespaces, &key).await?;
+        return Ok(StoreGenesis {
+            joined: logs.joined.is_some() && !logs.founding,
+            founding: logs.founding,
+            ..UNOPENED
+        });
     };
     let signs = signs_or_repair(store, namespaces, &key, &genesis, unproven).await;
     genesis.close();
@@ -105,81 +114,71 @@ async fn signs_or_repair(
     genesis: &Session,
     unproven: impl Future<Output = Result<bool, String>> + Send,
 ) -> Result<StoreGenesis, String> {
-    // `storeSignsGenesis` in `src/node/founder.js`: only a record that names the genesis core itself
-    // lets this store found the base. A record that names another log is this store's own joined
-    // device log: it decides nothing here, and the JS twin writes nothing then either.
-    match genesis.user_data(LOCAL).map_err(text)? {
-        Some(local) if local[..] == key[..] => {}
-        Some(_) => {
-            let joined = joined_log(store, namespaces, key).await?.is_some();
-            return Ok(StoreGenesis {
-                signs_genesis: false,
-                joined,
-            });
-        }
-        // No record. The JS corestore keeps no signer for a log that a faulty start opened by key,
-        // so its Autobee falls back to an own log; ours keeps the signer, and Autobee would take
-        // that writable genesis core as this store's local writer. Record the own log that refers to
-        // this base instead, as the repair below does, and decide nothing: the JS writes nothing
-        // here, and a store with no own log of its own keeps the core Autobee would have taken.
-        None => {
-            let joined = if genesis.writable() {
-                joined_log(store, namespaces, key).await?
-            } else {
-                None
-            };
-            if let Some(own) = &joined {
-                genesis
-                    .set_user_data(LOCAL, Some(own))
-                    .await
-                    .map_err(text)?;
-                // `logger.event('warn', 'channel', 'own log restored', { joined: true })`.
-                eprintln!("channel own log restored: joined=true");
-            }
-            return Ok(StoreGenesis {
-                signs_genesis: false,
-                joined: joined.is_some(),
-            });
-        }
-    }
     if genesis.user_data(CREATED).map_err(text)?.is_some() {
         return Ok(StoreGenesis {
             signs_genesis: true,
-            joined: false,
+            ..UNOPENED
         });
     }
-    let joined = joined_log(store, namespaces, key).await?;
-    if joined.is_none() && genesis.length() > 0 && unproven.await? {
+    let logs = own_logs(store, namespaces, key).await?;
+    let local = genesis.user_data(LOCAL).map_err(text)?;
+    let legacy = genesis.user_data("autobase/local").map_err(text)?;
+    let tracker = genesis.user_data("tracker/local").map_err(text)?;
+    let recorded = local.as_deref().or(legacy.as_deref());
+    let other = [recorded, legacy.as_deref(), tracker.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|writer| *writer != key);
+    let evidence = logs.joined.is_some() || other.is_some() || !genesis.writable();
+    if recorded.is_some_and(|writer| writer != key) || (recorded.is_none() && !genesis.writable()) {
+        return Ok(StoreGenesis {
+            joined: !logs.founding,
+            founding: logs.founding,
+            ..UNOPENED
+        });
+    }
+    if local.is_none() && legacy.is_some() && !evidence {
+        return Ok(UNOPENED);
+    }
+    if logs.founding || (local.is_some() && !evidence && genesis.length() > 0 && unproven.await?) {
         return Ok(StoreGenesis {
             signs_genesis: true,
-            joined: false,
+            founding: logs.founding,
+            ..UNOPENED
         });
     }
-    let own = match joined {
+    // A saved signer without proof must not become Autobee's default local writer.
+    let fresh;
+    let own = match logs.joined.as_ref().map(<[u8; 32]>::as_slice).or(other) {
         Some(own) => own,
-        None => fresh_log(store, namespaces).await?,
+        None => {
+            fresh = fresh_log(store, namespaces).await?;
+            &fresh
+        }
     };
     genesis
-        .set_user_data(LOCAL, Some(&own))
+        .set_user_data(LOCAL, Some(own))
         .await
         .map_err(text)?;
-    // `logger.event('warn', 'channel', 'own log restored', { joined })` in the JS.
-    eprintln!("channel own log restored: joined={}", joined.is_some());
     Ok(StoreGenesis {
-        signs_genesis: false,
-        joined: joined.is_some(),
+        joined: true,
+        ..UNOPENED
     })
 }
 
-/// The log this store used after it opened the base by key, the longest when there are more. None
-/// when there is none or when the named log is the genesis core itself (channels from before the 12
-/// words).
-async fn joined_log(
+struct OwnLogs {
+    joined: Option<[u8; 32]>,
+    founding: bool,
+}
+
+/// Inspect every namespace even if the bootstrap disappeared. Prefer the longest referring writer.
+async fn own_logs(
     store: &Corestore,
     namespaces: &[String],
     key: &[u8; 32],
-) -> Result<Option<[u8; 32]>, String> {
+) -> Result<OwnLogs, String> {
     let mut longest: Option<([u8; 32], u64)> = None;
+    let mut founding = false;
     for name in namespaces {
         let ns = store.namespace(name);
         if !has_own_log(&ns)? {
@@ -187,14 +186,19 @@ async fn joined_log(
         }
         let log = own_log(&ns).await?;
         let referrer = log.user_data("referrer").map_err(text);
+        let decision = log.user_data(FOUNDING).map_err(text);
         let (log_key, length) = (*log.key(), log.length());
         log.close();
+        founding |= decision?.is_some_and(|mark| mark[..] == key[..]);
         let refers = referrer?.is_some_and(|referrer| referrer[..] == key[..]);
         if refers && log_key != *key && longest.is_none_or(|(_, most)| length > most) {
             longest = Some((log_key, length));
         }
     }
-    Ok(longest.map(|(log_key, _)| log_key))
+    Ok(OwnLogs {
+        joined: longest.map(|(log_key, _)| log_key),
+        founding,
+    })
 }
 
 /// `fresh` in the JS `ownLogs`: the log a first open by key would use, the `local` core of the first
@@ -243,27 +247,71 @@ pub(super) async fn holds_blocks(store: &Corestore, key_hex: &str) -> Result<boo
     Ok(length > 0)
 }
 
-/// `holdsWritableBootstrap`: a core of the base that this store can sign but never recorded itself as
-/// the writer of. A start opened the base with the creator's key pair and left no record of it (a kill
-/// between the open and the record), so founding it again would give the creator's log a second history
-/// here. Only the store can see this: every device of the account can derive that key pair.
-async fn holds_writable_bootstrap(store: &Corestore, key_hex: &str) -> Result<bool, String> {
-    let Some(log) = open_stored(store, parse_key(key_hex)?).await? else {
-        return Ok(false);
-    };
-    let writable = log.writable();
-    log.close();
-    Ok(writable)
+/// Record the pending channel even when this start opens a third-party tracker.
+/// A saved mark cannot establish ownership of a core already in the store.
+async fn record_new_channel<C: crate::identity::Channel>(
+    store: &Corestore,
+    identity: &mut crate::identity::Identity<C>,
+) -> Result<(), String> {
+    let hex = identity.new_channel_key();
+    if hex.is_empty() {
+        return Ok(());
+    }
+    let names = channel_namespaces(hex);
+    let opened = store_signs_genesis(store, &names, hex, std::future::ready(Ok(true))).await?;
+    if opened.joined {
+        identity.drop_new_channel();
+    } else if !opened.founding && !holds_blocks(store, hex).await? {
+        let key = parse_key(hex)?;
+        if store
+            .storage()
+            .has_core(&crypto::discovery_key(&key))
+            .map_err(text)?
+        {
+            identity.drop_new_channel();
+        } else {
+            let log = own_log(&store.namespace(&names[0])).await?;
+            let saved = log.set_user_data(FOUNDING, Some(&key)).await.map_err(text);
+            log.close();
+            saved?;
+        }
+    }
+    Ok(())
 }
 
-/// `canFoundHere`: this start may found the base here. The caller adds that the words are new to this
-/// folder. A store that already took the base once, with the creator's key pair and no record, keeps it
-/// read-only instead: the store decides, never the words or the mark.
-pub(super) async fn can_found_here(store: &Corestore, key_hex: &str) -> Result<bool, String> {
-    if holds_blocks(store, key_hex).await? {
-        return Ok(false);
+pub(super) async fn decide_channel_founder<C: crate::identity::Channel>(
+    store: &Corestore,
+    identity: &mut crate::identity::Identity<C>,
+    hex: &str,
+    joining: bool,
+) -> Result<(bool, Option<crypto::KeyPair>), String> {
+    record_new_channel(store, identity).await?;
+    let opened = store_signs_genesis(
+        store,
+        &channel_namespaces(hex),
+        hex,
+        std::future::ready(Ok(true)),
+    )
+    .await?;
+    let Some(vault) = identity.id_vault().filter(|vault| vault.channel_key == hex) else {
+        return Ok((opened.signs_genesis, None));
+    };
+    if opened.signs_genesis {
+        return Ok((
+            true,
+            (!joining || opened.founding).then(|| vault.genesis_key_pair.clone()),
+        ));
     }
-    Ok(!holds_writable_bootstrap(store, key_hex).await?)
+    if !opened.founding || holds_blocks(store, hex).await? {
+        return Ok((false, None));
+    }
+    // An empty bootstrap once opened by key cannot learn its signer. Only the
+    // pre-existing store decision plus matching words can authorize its removal.
+    let disc = crypto::discovery_key(&parse_key(hex)?);
+    if store.storage().has_core(&disc).map_err(text)? {
+        store.purge(&disc).await.map_err(text)?;
+    }
+    Ok((true, Some(vault.genesis_key_pair.clone())))
 }
 
 /// `recordCreator`: this store founded the base, because the seed was made on this device or the
@@ -358,12 +406,12 @@ mod tests {
     /// The answer of a store that created the base.
     const SIGNS_GENESIS: StoreGenesis = StoreGenesis {
         signs_genesis: true,
-        joined: false,
+        ..UNOPENED
     };
     /// The answer of a store that opened the base by key after a join.
     const JOINED_ONLY: StoreGenesis = StoreGenesis {
-        signs_genesis: false,
         joined: true,
+        ..UNOPENED
     };
 
     /// `store_signs_genesis` that must not ask `unproven`: asking ends in this error.
@@ -386,15 +434,13 @@ mod tests {
         assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
     }
 
-    /// A record that names another log is this store's joined device log. Without an own log that
-    /// refers back to the base, the store answers that it neither signs nor joined it, and it leaves
-    /// the record alone.
+    /// A kill can leave the bootstrap pointer before Autobee writes the own log's referrer.
     #[tokio::test]
-    async fn a_record_that_names_another_log_reports_no_join() {
+    async fn a_record_that_names_another_log_proves_a_join() {
         let (_dir, store) = store();
         let key = genesis(&store, 1).await;
         set(&store, key, LOCAL, &[4; 32]).await;
-        assert_eq!(signs(&store, key).await, Ok(UNOPENED));
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
         assert_eq!(record(&store, key).await, Some(vec![4; 32]));
     }
 
@@ -451,7 +497,7 @@ mod tests {
             let hex = hex_encode(&key);
             let names = channel_namespaces(&hex);
             let signs = store_signs_genesis(&store, &names, &hex, ready(Ok(answer))).await;
-            assert_eq!(signs, Ok(if answer { SIGNS_GENESIS } else { UNOPENED }));
+            assert_eq!(signs, Ok(if answer { SIGNS_GENESIS } else { JOINED_ONLY }));
             let own = if answer {
                 key
             } else {
@@ -466,8 +512,11 @@ mod tests {
     async fn a_saved_key_pair_without_a_record_proves_nothing() {
         let (_dir, store) = store();
         let key = genesis(&store, 1).await;
-        assert_eq!(signs(&store, key).await, Ok(UNOPENED));
-        assert_eq!(record(&store, key).await, None);
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
+        let own = fresh_log(&store, &channel_namespaces(&hex_encode(&key)))
+            .await
+            .expect("log");
+        assert_eq!(record(&store, key).await, Some(own.to_vec()));
 
         // Without a secret key there is nothing to repair.
         let followed = [5; 32];
@@ -476,7 +525,7 @@ mod tests {
             .await
             .expect("followed")
             .close();
-        assert_eq!(signs(&store, followed).await, Ok(UNOPENED));
+        assert_eq!(signs(&store, followed).await, Ok(JOINED_ONLY));
         assert_eq!(record(&store, followed).await, None);
     }
 

@@ -1088,13 +1088,13 @@ impl AccountSync {
         }
         // A linked device could write in the creator's account log before this rule: the log alone
         // proves nothing.
-        if founder::store_signs_genesis(store, &names, target, self.host.created_channel())
-            .await?
-            .signs_genesis
-        {
+        let opened =
+            founder::store_signs_genesis(store, &names, target, self.host.created_channel())
+                .await?;
+        if opened.signs_genesis {
             return Ok(true);
         }
-        if found.has_local || opening.joining {
+        if opened.joined || found.has_local || opening.joining {
             return Ok(false);
         }
         Ok(self.host.created_channel().await? && !founder::holds_blocks(store, target).await?)
@@ -2299,6 +2299,38 @@ mod tests {
                 "Account sync requires a connected peer to index first write"
             );
             acc.close().await;
+        }
+        network.close().await;
+    }
+
+    #[tokio::test]
+    async fn either_account_referrer_vetoes_a_missing_genesis() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_blackhole, network) = test_network(dir.path()).await;
+        let key = test_vault().account_key;
+        let target = parse_hex32(&key).expect("key");
+        for namespace in ["account".to_owned(), format!("account:{key}")] {
+            let path = dir.path().join(&namespace);
+            let store = Corestore::open(&path.join("account/account-store")).expect("store");
+            let own = store
+                .namespace(&namespace)
+                .get(StoreGetOptions::name("local"))
+                .await
+                .expect("writer");
+            own.set_user_data("referrer", Some(&target))
+                .await
+                .expect("referrer");
+            own.close();
+            store.close().await;
+            let account = vault_account(&network, &path, true, false).await;
+            let bee = open_bee_of(&account);
+            assert_ne!(
+                *bee.local.key(),
+                target,
+                "{namespace}: not a second creator"
+            );
+            assert_eq!(bee.local.length(), 0);
+            account.close().await;
         }
         network.close().await;
     }

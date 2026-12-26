@@ -690,7 +690,7 @@ async fn a_channel_this_store_joined_is_not_founded_again_when_its_words_return_
     .await;
     let (channel, writer) = start(
         linked.path(),
-        json!({ "found": true, "masterSeed": OTHER.master_seed_hex() }),
+        json!({ "found": true, "masterSeed": OTHER.master_seed_hex(), "replaceAccount": true }),
     )
     .await;
     assert_eq!(channel, OTHER.channel_key);
@@ -706,6 +706,7 @@ async fn a_channel_this_store_joined_is_not_founded_again_when_its_words_return_
             "tracker": channel_key(),
             "found": true,
             "masterSeed": IDENTITY.master_seed_hex(),
+            "replaceAccount": true,
         }),
     )
     .await;
