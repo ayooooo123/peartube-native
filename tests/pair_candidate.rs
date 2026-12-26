@@ -3793,7 +3793,7 @@ async fn a_same_store_channel_with_an_uncopied_entry_keeps_its_follow() {
             "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 10}
         });
         if wrapped {
-            uncopied["wrappedKey"] = json!("dd".repeat(32));
+            uncopied["wrappedKey"] = json!("dd".repeat(72));
         }
         first
             .channel()
@@ -3987,17 +3987,23 @@ async fn a_refused_follows_marker_keeps_the_folder_in_the_history() {
     .await
     .expect("create_node");
     let primary = node.status().await.channel;
-    std::fs::create_dir_all(old.path().join(format!(
+    let marker = old.path().join(format!(
         ".migrated-to-{}",
         primary.get(..16).unwrap_or(&primary)
-    )))
-    .expect("marker dir");
+    ));
+    let saved = old.path().join("completed-marker");
+    let target = marker.clone();
+    let backup = saved.clone();
     let log = active.join("follows-imported.log");
     let seen = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&seen);
     let import: peartube_native::node::migrate::FollowsImporter = Arc::new(move |_dir: &Path| {
         use std::io::Write as _;
-        counted.fetch_add(1, Ordering::SeqCst);
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Refuse only the follows write, after the title scan has finished.
+            std::fs::rename(&target, &backup).expect("completed marker");
+            std::fs::create_dir(&target).expect("block the follows marker");
+        }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -4011,6 +4017,13 @@ async fn a_refused_follows_marker_keeps_the_folder_in_the_history() {
         .await
         .expect("first reclaim");
     assert_eq!(seen.load(Ordering::SeqCst), 1, "the follows were imported");
+    assert!(marker.is_dir(), "the follows marker could not be written");
+    std::fs::remove_dir(&marker).expect("unblock the marker");
+    std::fs::rename(&saved, &marker).expect("restore the completed marker");
+    let completed: Value =
+        serde_json::from_slice(&std::fs::read(&marker).expect("marker")).expect("marker json");
+    assert_eq!(completed["unmigrated"], json!(0), "{completed}");
+    assert_ne!(completed["follows"], json!(true), "{completed}");
     let history: Value = serde_json::from_slice(
         &std::fs::read(active.join(".reclaim-history.json")).expect("history beside the store"),
     )
