@@ -267,7 +267,7 @@ const PURGE_SITES: &[Site] = &[
     (
         "src/node/channel.rs::let _ = self.store.purge(&discovery).await;",
         1,
-        "A channel's discovery core, purged when the channel is closed or re-keyed. It removes the discovery core only, never the channel's saved blobs.",
+        "channel.rs release_landing: an unfollowed channel's landing core, purged when it is released with purge=true. It IS gated - held_elsewhere skips a core another channel still holds. It removes a landing core, not saved media.",
     ),
     (
         "src/node/migrate.rs::let _ = shared.storage.store().purge(&disc).await;",
@@ -300,7 +300,7 @@ const KEEP_COPY_RELEASES: &[Site] = &[
     (
         "src/node/core.rs::self.blobs().keep_copy(&previous.blobs, false);",
         1,
-        "core.rs:3562, the REMOVE path: after a video's announce is removed and its core dropped, its saved-copy hold is released. It consults no ledger - the third door.",
+        "core.rs:3562, the REMOVE path: after a video's announce is removed and GC is attempted on its core (the result is ignored), its saved-copy hold is released. It consults no ledger - the third door.",
     ),
 ];
 
