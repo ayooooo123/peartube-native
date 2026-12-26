@@ -1047,6 +1047,9 @@ where
                 }
                 return Ok(progress);
             }
+            if !ctx.node.channel_ready() {
+                return Ok(json!({ "skipped": true }));
+            }
             if let Some(map) = self
                 .progress
                 .lock()
@@ -1767,6 +1770,18 @@ struct Startup<N: Node> {
     rechunk_factory: Arc<dyn RechunkOptionsFactory<N>>,
 }
 
+/// Subscribe before checking readiness so an unlock racing startup is never lost.
+/// The host owns this wait along with its background tasks and aborts it on close.
+async fn channel_ready<N: Node>(node: &N) -> bool {
+    let mut unlocks = node.on_vault_unlock();
+    while !node.channel_ready() {
+        if unlocks.changed().await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// `createMirrorHost`'s returned handle.
 pub struct MirrorHost<N: Node> {
     pub node: Arc<N>,
@@ -2000,20 +2015,24 @@ where
         if startup.mirror_channel && writable {
             let _ = self.run("channel-backfill", Value::Null).await;
         }
-        if writable && startup.rechunk && !self.is_closed() {
+        if startup.rechunk && !self.is_closed() {
             self.spawn_run("blob-rechunk", Value::Null);
-        } else if writable && !self.is_closed() {
+        } else if !self.is_closed() {
             // Count legacy blobs without moving any, so the UI offers the migration only when there is something.
             let progress = self.rechunk_progress.clone();
             let node = self.node.clone();
-            let options = startup.rechunk_factory.make(RechunkOptions {
-                id: None,
-                foreground: false,
-                limit: Some(0),
-                on_migrate: Box::new(|_, _| {}),
-                on_progress: Box::new(|_| {}),
-            });
+            let closed = self.closed.clone();
             self.background(async move {
+                if !channel_ready(&*node).await || closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let options = startup.rechunk_factory.make(RechunkOptions {
+                    id: None,
+                    foreground: false,
+                    limit: Some(0),
+                    on_migrate: Box::new(|_, _| {}),
+                    on_progress: Box::new(|_| {}),
+                });
                 if let Ok(Value::Object(result)) = node
                     .rechunk_legacy_blobs(options)
                     .await
@@ -2183,7 +2202,13 @@ where
         let ctx = self.ctx.clone();
         let now_ms = self.now_ms.clone();
         let name = name.to_owned();
+        let closed = self.closed.clone();
         self.background(async move {
+            if name == "blob-rechunk"
+                && (!channel_ready(&*ctx.node).await || closed.load(Ordering::SeqCst))
+            {
+                return;
+            }
             {
                 let mut stats = stats.lock().expect("mirror stats");
                 let stat = stats.entry(name.clone()).or_default();

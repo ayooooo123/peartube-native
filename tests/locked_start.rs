@@ -15,19 +15,8 @@
 //! still wins. While the vault is locked the resolved channel opens by key, nothing is written in
 //! it, and the founder record on disk does not change.
 //!
-//! Two halves of that function are NOT ported, and these tests do not pin them. `deferred-channel.js`
-//! defers the open when the resolved key is the vault's own channel, `identity.json` marks it as
-//! `newChannel`, and the store holds no core for it yet: it opens no channel then, and opens it at
-//! the unlock with its genesis signer, so no signerless core is written first. `open_node` has no
-//! such guard - while the vault is locked it opens the resolved key by key
-//! (`src/node/core.rs:1870-1879`) - and the port's `unlock_vault` does not reopen or found that
-//! channel (`src/node/core.rs:4086-4135`), where the reference's deferred channel reopens itself on
-//! the unlock (`ctx.identity.onVaultUnlock`). This file pins the resolution order only.
-//!
-//! The assignment for this file asked for a different rule: when `founded` and `vault.enc` disagree,
-//! `founded` decides nothing - open the vault's channel if the store holds its blocks, else open no
-//! channel at all. That is not the app's rule: the vault's channel opens by key whether or not the
-//! store holds its blocks.
+//! A pending Create is different: the marker and the vault agree and the channel has no blocks.
+//! The node exposes no writer until unlock, then opens the channel in this same process.
 //!
 //! Two states are described here and not run, because each needs something this fixture cannot
 //! build. They are prose rather than skipped rows on purpose: the repository's test guard reads a
@@ -202,6 +191,9 @@ async fn recovery_deferred_unlock_opens_the_creator_in_place() {
         let status = node.status_value().await;
         assert_eq!(status.channel, key);
         assert_eq!(status.writer, "", "no writer before unlock");
+        assert_eq!(status.channel_problem, "waits-for-vault-unlock");
+        assert!(node.channel().auto().is_none());
+        assert!(items(&node).await.is_empty());
         assert!(!status.writable);
         assert!(
             !node
@@ -224,6 +216,92 @@ async fn recovery_deferred_unlock_opens_the_creator_in_place() {
     }
     let node = open(dir.path(), json!({})).await;
     assert_eq!(node.status_value().await.writer, key);
+    close(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_hosts_run_once_and_cache_the_publisher_before_relock() {
+    use peartube_native::hiverelay::seeder::{HiverelayConfig, HiverelaySeeder};
+    use peartube_native::mirror::{
+        ArtFeed, LocalMirrorFiles, MirrorHost, MirrorOptions, RechunkOptions, RechunkOptionsFactory,
+    };
+    use peartube_native::node::core::NodeStreams;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Runs(Mutex<Vec<Option<u64>>>);
+    impl RechunkOptionsFactory<CoreNode> for Runs {
+        fn make(&self, options: RechunkOptions) -> <CoreNode as Node>::RechunkOptions {
+            self.0.lock().expect("runs").push(options.limit);
+            NodeStreams.make(options)
+        }
+    }
+    let dir = tempfile::tempdir().expect("folder");
+    let guest = open(dir.path(), json!({ "guest": true })).await;
+    setup_vault(&guest).await;
+    close(guest).await;
+    let node = open(dir.path(), json!({})).await;
+    let runs = Arc::new(Runs::default());
+    let mut hosts = Vec::new();
+    for rechunk in [false, true, true] {
+        let host = MirrorHost::start(
+            node.clone(),
+            None,
+            Arc::new(LocalMirrorFiles),
+            Arc::new(NodeStreams),
+            runs.clone(),
+            Arc::new(ArtFeed::default()),
+            vec![],
+            MirrorOptions {
+                storage: dir.path().display().to_string(),
+                rechunk,
+                poll_interval_ms: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+        hosts.push(host);
+    }
+    hosts.pop().expect("cancelled host").close().await;
+    assert!(runs.0.lock().expect("runs").is_empty());
+    let (traffic, detach) = node.traffic_gate(50.0);
+    let seeder = || {
+        HiverelaySeeder::new(
+            node.clone(),
+            traffic.clone(),
+            HiverelayConfig::default(),
+            None,
+        )
+    };
+    let deferred = seeder();
+    assert_eq!(deferred.info()["publisherPubkey"], "");
+    node.unlock_vault(json!({ "vmkHex": VAULT_KEY }))
+        .await
+        .expect("unlock");
+    let live = seeder();
+    let expected = live.info()["publisherPubkey"].clone();
+    assert_eq!(expected.as_str().expect("key").len(), 64);
+    node.lock_vault().await;
+    assert_eq!(deferred.info()["publisherPubkey"], expected);
+    let late = seeder();
+    assert_eq!(late.info()["publisherPubkey"], "");
+    node.unlock_vault(json!({ "vmkHex": VAULT_KEY }))
+        .await
+        .expect("second unlock");
+    assert_eq!(late.info()["publisherPubkey"], expected);
+    for host in hosts {
+        tokio::time::timeout(WAIT, host.wait_idle())
+            .await
+            .expect("migration");
+        host.close().await;
+    }
+    let mut calls = runs.0.lock().expect("runs").clone();
+    calls.sort();
+    assert_eq!(calls, [None, Some(0)]);
+    for plugin in [deferred, live, late] {
+        plugin.stop().await;
+    }
+    detach();
     close(node).await;
 }
 
