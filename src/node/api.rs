@@ -78,6 +78,10 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account_channel: String,
     pub writable: bool,
+    /// Why this device cannot publish now: `waits-for-channel-copy`, or empty when it can or when
+    /// it only follows the channel.
+    #[serde(default)]
+    pub channel_problem: String,
     pub blobs: String,
     pub blob_bytes: u64,
     pub cached_bytes: u64,

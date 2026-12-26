@@ -207,7 +207,11 @@ fn open_case(table: &Value, case: &Value) {
             let seed = saved["masterSeed"].as_str().unwrap_or_default();
             assert!(is_hex64(seed), "{name}: minted seed");
             want["masterSeed"] = json!(seed);
-            want["autoAccount"] = json!(channel_key);
+            for field in ["newChannel", "autoAccount"] {
+                if want.get(field).is_some() {
+                    want[field] = json!(channel_key);
+                }
+            }
         } else {
             assert_eq!(
                 channel_key,

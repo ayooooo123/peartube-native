@@ -551,6 +551,17 @@ pub trait Node: Send + Sync + 'static {
     /// that still waits, such as a write waiting for a grant that may never come, ends with
     /// "Node closed before the write was durable", so the loop reaches its shutdown.
     fn begin_close(&self) {}
+    /// `rollback()` of a replacement start: a start that replaced the account and was rejected
+    /// after this node opened puts the old records back. The default does nothing: only the core
+    /// node keeps a record to undo.
+    fn rollback_start_replacement(&self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+    /// `clear()` of a replacement start: the start succeeded; the records are dropped. The default
+    /// does nothing: only the core node keeps a record to drop.
+    fn commit_start_replacement(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     fn close(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -562,6 +573,7 @@ pub mod channel;
 pub mod core;
 pub mod dht_cache;
 pub mod factory;
+mod founder;
 pub mod hash_state;
 mod key_order;
 pub mod local_db;

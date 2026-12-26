@@ -170,6 +170,7 @@ fn open(
         found: false,
         best_effort_vault_key: false,
         guest: false,
+        found: false,
         channel,
     })
     .map_err(|error| {
@@ -414,6 +415,7 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         found: false,
         best_effort_vault_key: false,
         guest: false,
+        found: false,
         channel: channel.clone(),
     })
     .expect("open legacy identity.json");
@@ -477,6 +479,7 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         found: false,
         best_effort_vault_key: false,
         guest: false,
+        found: false,
         channel,
     })
     .expect("open locked vault");

@@ -132,7 +132,10 @@ impl SavedAccount {
     /// The settings' channel key was left behind by an earlier account. A relay, a follower or a
     /// granted writer names another channel on purpose.
     pub fn is_leftover(&self, tracker: &str) -> bool {
-        self.channels.left_channels.iter().any(|left| left == tracker)
+        self.channels
+            .left_channels
+            .iter()
+            .any(|left| left == tracker)
     }
 
     /// Settings read by a new process that name another channel were saved after the change:
