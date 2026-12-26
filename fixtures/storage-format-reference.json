@@ -13,6 +13,7 @@
           "masterSeed": "minted",
           "founded": "",
           "formerFounded": [],
+          "autoAccount": "minted",
           "accessKeys": {}
         },
         "format": 1

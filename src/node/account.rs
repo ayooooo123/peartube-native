@@ -285,6 +285,8 @@ pub trait AccountHost: Send + Sync + 'static {
     fn founded_key(&self) -> String;
     fn network(&self) -> Arc<Network>;
     fn update(&self);
+    /// `markAccountUsed()`: before a record reaches the log.
+    fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>>;
     /// `readSealedPending()`: the queued records that the open identity unseals.
     fn sealed_pending(&self) -> BoxFuture<'static, Vec<SealedPending>>;
     /// `clearSealedPending(lines)`.
@@ -1450,6 +1452,7 @@ impl AccountSync {
             }
         }
 
+        self.host.mark_account_used().await?;
         self.check_generation(expected_gen)?;
         let before = bee.local.length();
         bee.append(vec![raw.clone()], !writable)
@@ -2016,6 +2019,9 @@ mod tests {
             self.0.clone()
         }
         fn update(&self) {}
+        fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
         fn sealed_pending(&self) -> BoxFuture<'static, Vec<SealedPending>> {
             Box::pin(async { Vec::new() })
         }

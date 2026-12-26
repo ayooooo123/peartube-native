@@ -661,6 +661,10 @@ impl CandidateDialer {
 
     /// `approve(requestId)`: seals this device's vault to the TV and waits for its verdict.
     pub(super) async fn approve(&self, request_id: &str) -> Result<PairApproveResult, CodedError> {
+        self.ctx
+            .mark_account_used()
+            .await
+            .map_err(CodedError::new)?;
         let (generation, ctrl, gone, session_key, session_id, session_id_hex, phone_name) = {
             let st = lock(&self.state);
             let Some(acc) = st.accepting.as_ref().filter(|acc| acc.matches(request_id)) else {

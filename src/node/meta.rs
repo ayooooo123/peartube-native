@@ -100,6 +100,8 @@ pub struct MetaDeps {
     /// Explicit cache sizes from the node options.
     pub cache_options: MetaCacheOptions,
     pub owner_public_key: Arc<dyn Fn() -> String + Send + Sync>,
+    /// `ctx.identity.markAccountUsed()`: before a record names the account as its owner.
+    pub mark_account_used: Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>,
     pub update: Arc<dyn Fn() + Send + Sync>,
     pub closing: Arc<AtomicBool>,
 }
@@ -790,6 +792,7 @@ impl MetaStore {
         alias: Option<&str>,
         seed_full: bool,
     ) -> Result<MetaSourceInfo, String> {
+        (self.deps.mark_account_used)().await?;
         let seed: [u8; 32] = rand::random();
         let key_pair = KeyPair::from_seed(&seed);
         let key_bytes = manifest_key_for_key_pair(&key_pair, self.deps.store.manifest_version);

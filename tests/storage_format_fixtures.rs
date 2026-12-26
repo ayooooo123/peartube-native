@@ -129,6 +129,8 @@ fn open_case(table: &Value, case: &Value) {
         mnemonic: None,
         master_seed: None,
         vault_key: case["vaultKey"].as_str().map(str::to_owned),
+        replace_account: false,
+        found: false,
         best_effort_vault_key: false,
         guest: false,
         channel: NoChannel,
@@ -205,6 +207,7 @@ fn open_case(table: &Value, case: &Value) {
             let seed = saved["masterSeed"].as_str().unwrap_or_default();
             assert!(is_hex64(seed), "{name}: minted seed");
             want["masterSeed"] = json!(seed);
+            want["autoAccount"] = json!(channel_key);
         } else {
             assert_eq!(
                 channel_key,

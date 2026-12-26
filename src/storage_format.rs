@@ -108,7 +108,8 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// `VAULT_PAYLOAD_FIELDS`: the `vault.enc` payload fields this engine reads.
-pub const VAULT_PAYLOAD_FIELDS: [&str; 3] = ["masterSeed", "mnemonic", "accessKeys"];
+pub const VAULT_PAYLOAD_FIELDS: [&str; 4] =
+    ["masterSeed", "mnemonic", "previousSeeds", "accessKeys"];
 
 /// `unknownFields`: the fields of a saved record that this engine does not read, a newer engine's,
 /// to write back as found.

@@ -345,6 +345,25 @@ impl IdentityChannel for ChannelHandle {
     }
 }
 
+/// `ctx.identity.markAccountUsed()`. The flag keeps a used account's writes off the identity lock.
+fn mark_account_used(
+    weak: &Weak<Shared>,
+) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+    let shared = weak
+        .upgrade()
+        .filter(|shared| shared.account_unused.load(Ordering::Acquire));
+    Box::pin(async move {
+        let Some(shared) = shared else {
+            return Ok(());
+        };
+        let mut guard = shared.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        let marked = identity.mark_account_used().map_err(|err| err.to_string());
+        shared.refresh_from(identity);
+        marked
+    })
+}
+
 /// The vault-backed claim source for channel writes.
 struct Authority(Weak<Shared>);
 
@@ -367,6 +386,10 @@ impl AppendAuthority for Authority {
         vault
             .as_ref()
             .map(|vault| vault.sign_claim(channel, writer))
+    }
+
+    fn mark_account_used(&self) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        mark_account_used(&self.0)
     }
 
     fn vault_locked(&self) -> bool {
@@ -651,6 +674,9 @@ pub struct Shared {
     /// [`Node::hold_vault_keys`]. Read under the `identity` lock, so an unlock either finishes
     /// before the app's suspend locks the vault or sees the hold.
     vault_keys_held: AtomicBool,
+    /// The account is this engine's own and nobody used it yet.
+    account_unused: AtomicBool,
+    account_status: Mutex<crate::identity::AccountStatus>,
     pub founded_key: Mutex<String>,
     pub access_keys: Mutex<Map<String, Value>>,
     pub handle: ChannelHandle,
@@ -747,6 +773,9 @@ impl Shared {
         *slot = next;
         self.vault_locked
             .store(identity.is_vault_locked(), Ordering::Release);
+        self.account_unused
+            .store(identity.is_account_unused(), Ordering::Release);
+        *lock(&self.account_status) = identity.account_status();
         // What Account Sync reads: `foundedKey() || vaultMetadata()?.founded || ''`.
         let founded = identity.founded_key();
         *lock(&self.founded_key) = if founded.is_empty() {
@@ -1158,6 +1187,7 @@ impl CoreNode {
         let vault_channel = lock(&self.inner.vault)
             .as_ref()
             .map(|vault| vault.channel_key.clone());
+        let account = lock(&self.inner.account_status).clone();
         // A guest shows no channel and no primary source, and is never writable.
         let guest = channel.is_guest();
         let mut sources = self.list_sources_value();
@@ -1177,6 +1207,8 @@ impl CoreNode {
                 channel.primary_key()
             },
             writer: writer_hex.clone(),
+            settings_account: account.settings_account.to_owned(),
+            account_channel: account.account_channel,
             writable: !guest
                 && (channel.writable()
                     || writer_hex == channel.primary_key()
@@ -1635,6 +1667,8 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
         best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
+        replace_account: options.get("replaceAccount") == Some(&Value::Bool(true)),
+        found: options.get("found").is_some_and(js_truthy),
         guest: guest_opt,
         channel: handle.clone(),
     })?;
@@ -1691,6 +1725,8 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
         vault: Mutex::new(None),
         vault_generation: AtomicU64::new(0),
         vault_locked: AtomicBool::new(false),
+        account_unused: AtomicBool::new(false),
+        account_status: Mutex::default(),
         vault_keys_held: AtomicBool::new(false),
         founded_key: Mutex::new(String::new()),
         access_keys: Mutex::new(Map::new()),
@@ -1740,7 +1776,32 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
     {
         return Err(NodeError("Channel key must be 64 hex characters".into()));
     }
-    let join_opt = options.get("join").is_some_and(js_truthy);
+    let mut join_opt = options.get("join").is_some_and(js_truthy);
+    let tracker_opt = {
+        let mut guard = shared.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        let settings_account = identity.account_status().settings_account;
+        // Words that are not the account's must not make the start a join either.
+        if !settings_account.is_empty() && !identity.uses_words() {
+            join_opt = false;
+            crate::diagnostics::event(
+                crate::diagnostics::Level::Warn,
+                "identity",
+                "settings words not used",
+                Some(json!({ "settingsAccount": settings_account })),
+            );
+        }
+        let opened = identity.start_channel(tracker_opt.as_deref().unwrap_or_default());
+        if tracker_opt.as_deref().is_some_and(|key| key != opened) {
+            crate::diagnostics::event(
+                crate::diagnostics::Level::Warn,
+                "identity",
+                "settings channel left by another account",
+                Some(json!({ "opened": opened })),
+            );
+        }
+        Some(opened).filter(|key| !key.is_empty())
+    };
     let found_opt = options.get("found").is_some_and(js_truthy);
     let initial_sources: Vec<SourceSpec> = options
         .get("sources")
@@ -1956,6 +2017,7 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
         if genesis && owns_record {
             identity.mark_founded(&primary_hex);
         }
+        identity.note_opened(&primary_hex);
         if identity.is_dirty() {
             let _ = identity.save_identity();
         }
@@ -2371,6 +2433,10 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
             p2p_only_metadata,
             seed_full_metadata,
             cache_options,
+            mark_account_used: {
+                let weak = weak.clone();
+                Arc::new(move || mark_account_used(&weak))
+            },
             owner_public_key: {
                 let weak = weak.clone();
                 Arc::new(move || {
@@ -2433,6 +2499,9 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
 struct AccountHostImpl(Weak<Shared>);
 
 impl AccountHost for AccountHostImpl {
+    fn mark_account_used(&self) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        mark_account_used(&self.0)
+    }
     fn closing(&self) -> bool {
         self.0
             .upgrade()
@@ -2509,6 +2578,9 @@ impl AccountHost for AccountHostImpl {
 struct PairHostImpl(Weak<Shared>);
 
 impl PairHost for PairHostImpl {
+    fn mark_account_used(&self) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        mark_account_used(&self.0)
+    }
     fn closing(&self) -> bool {
         self.0
             .upgrade()

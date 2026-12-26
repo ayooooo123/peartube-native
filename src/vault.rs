@@ -18,6 +18,7 @@ use zeroize::Zeroize;
 use crate::app_settings::{js_number, js_string_or_empty};
 use crate::mnemonic::{seal_for_public_key, unseal_with_keypair};
 use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64, is_hex144};
+use crate::saved_account::AccountChannels;
 use crate::storage_format::{VAULT_PAYLOAD_FIELDS, unknown_fields};
 
 pub const VAULT_VERSION: u32 = 1;
@@ -334,6 +335,8 @@ pub struct VaultEnvelope {
     pub founded: String,
     #[serde(default)]
     pub seal_public_key: String,
+    #[serde(default)]
+    pub account: AccountChannels,
     pub nonce: String,
     pub ct: String,
     #[serde(default)]
@@ -348,6 +351,8 @@ pub struct VaultMetadata {
     pub owner_public_key: String,
     pub founded: String,
     pub seal_public_key: String,
+    #[serde(default)]
+    pub account: AccountChannels,
 }
 
 /// `vaultStatus()` reply shape.
@@ -736,6 +741,7 @@ impl VaultManager {
             owner_public_key: env.owner_public_key.clone(),
             founded: env.founded.clone(),
             seal_public_key: env.seal_public_key.clone(),
+            account: env.account.clone(),
         })
     }
 
@@ -790,6 +796,7 @@ impl VaultManager {
                 owner_public_key: meta.owner_public_key,
                 founded: meta.founded,
                 seal_public_key: meta.seal_public_key,
+                account: meta.account,
                 nonce,
                 ct,
                 slots,
@@ -862,6 +869,7 @@ impl VaultManager {
             next.owner_public_key = patch.owner_public_key;
             next.founded = patch.founded;
             next.seal_public_key = patch.seal_public_key;
+            next.account = patch.account;
         }
         next.nonce = nonce;
         next.ct = ct;
@@ -1189,6 +1197,7 @@ mod tests {
                     owner_public_key: id.owner_public_key.clone(),
                     founded: id.channel_key.clone(),
                     seal_public_key: id.seal_public_key_hex.clone(),
+                    account: Default::default(),
                 },
                 "",
                 Some(&json!({
