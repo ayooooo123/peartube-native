@@ -11,6 +11,12 @@
 //! WHY A RATCHET AND NOT "one helper": the one-shared-read premise is false today. There is a
 //! guarded helper (`gc_unreferenced_slot_blob`) and a set of other removal paths, and at least
 //! one of them reaches a purge with no ledger check at all.
+//!
+//! LIMITS OF THE SCAN, so its green is not read as more than it is. It is line-based, so it
+//! matches a call written on one line; a call split across lines is invisible to it, and only
+//! `keep_copy` has the joined-text cross-check that catches one. A comment-only line is not a
+//! call. `(` must follow the name (whitespace allowed), so `.purge_with(` is not counted as
+//! `.purge(`. A call written inside a string literal is still counted.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,6 +24,9 @@ use std::path::{Path, PathBuf};
 
 /// A named site: `"relative/path.rs::trimmed source line"`, how many times it occurs, and why.
 type Site = (&'static str, usize, &'static str);
+
+/// A site that is present but not in the allowlist, or the other way round.
+type Rows = Vec<(String, usize)>;
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -58,36 +67,75 @@ fn sites_matching(matches: fn(&str) -> bool) -> BTreeMap<String, usize> {
     counts
 }
 
-/// `.purge(` on a core store: the removal itself.
+/// True when `needle` appears in `t` followed only by whitespace and then `(`.
+fn call_after(t: &str, needle: &str) -> bool {
+    let mut rest = t;
+    while let Some(at) = rest.find(needle) {
+        let after = rest[at + needle.len()..].trim_start();
+        if after.starts_with('(') {
+            return true;
+        }
+        rest = &rest[at + needle.len()..];
+    }
+    false
+}
+
+/// True when the line is a call to `needle`. A comment-only line is not a call.
+fn is_call(t: &str, needle: &str) -> bool {
+    !t.starts_with("//") && call_after(t, needle)
+}
+
+/// `.purge(` on a core store: the removal itself. `.purge_with(` does not match: the character
+/// after `.purge` is `_`, not `(`.
 fn is_purge(t: &str) -> bool {
-    t.contains(".purge(")
+    is_call(t, ".purge")
 }
 
 /// `keep_copy(<arg>, false)`: a saved-copy hold released. The `true` calls and the definitions
-/// (`on: bool`) are deliberately not matched.
+/// (`on: bool`) are deliberately not matched. The `, false)` must follow the call on the same
+/// line, so `keep_copy(key, true); log(key, false);` is not a match.
 fn is_keep_copy_release(t: &str) -> bool {
-    t.contains("keep_copy(") && t.contains(", false)")
+    if !is_call(t, "keep_copy") {
+        return false;
+    }
+    let at = t.find("keep_copy").expect("checked by is_call");
+    t[at..].contains(", false)")
 }
 
-/// `.purge_with(`: the same removal as `.purge(`, with the alias/beacon flag set.
+/// The `keep_copy(` calls in one file's text with all whitespace collapsed, so a call split
+/// across lines is counted. The line-based families cannot see those.
+fn keep_copy_releases_in_joined_text(text: &str) -> usize {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut n = 0;
+    let mut rest = joined.as_str();
+    while let Some(at) = rest.find("keep_copy(") {
+        let call = &rest[at + "keep_copy(".len()..];
+        let end = call.find(')').unwrap_or(call.len());
+        if call[..end].contains(", false") {
+            n += 1;
+        }
+        rest = call;
+    }
+    n
+}
+
+/// `.purge_with(`: the same removal as `.purge(`, with the force argument set. The force
+/// argument closes a core another session still holds, so the removal goes through.
 fn is_purge_with(t: &str) -> bool {
-    t.contains(".purge_with(")
+    is_call(t, ".purge_with")
 }
 
 /// `prune_unreferenced(`: the gap-clearing path that runs outside the catalog.
 fn is_prune(t: &str) -> bool {
-    t.contains("prune_unreferenced(")
+    is_call(t, "prune_unreferenced")
 }
 
 /// `purge_dir_contents_safe(`: a directory whose contents are deleted.
 fn is_dir_purge(t: &str) -> bool {
-    t.contains("purge_dir_contents_safe(")
+    is_call(t, "purge_dir_contents_safe")
 }
 
-fn diff_sites(
-    actual: &BTreeMap<String, usize>,
-    named: &[Site],
-) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+fn diff_sites(actual: &BTreeMap<String, usize>, named: &[Site]) -> (Rows, Rows) {
     let want: BTreeMap<String, usize> = named
         .iter()
         .map(|(k, n, _)| ((*k).to_owned(), *n))
@@ -146,11 +194,6 @@ const PURGE_SITES: &[Site] = &[
         "Two paths. gc_unreferenced_slot_blob drops a per-video core that no entry points at, after is_owned_blob and has_live_blob_reference. The other drops a re-chunked copy whose sha256 or size did not match the source. UNGATED: neither consults the kept-copies ledger.",
     ),
     (
-        "src/node/blobs.rs::/// an empty core, and any session still on it is closed first (`store.purge(key, { force: true })`).",
-        1,
-        "Documentation only: a doc comment that quotes store.purge(key, { force: true }). It removes nothing.",
-    ),
-    (
         "src/node/channel.rs::let _ = self.store.purge(&discovery).await;",
         1,
         "A channel's discovery core, purged when the channel is closed or re-keyed. It removes the discovery core only, never the channel's saved blobs.",
@@ -158,7 +201,7 @@ const PURGE_SITES: &[Site] = &[
     (
         "src/node/migrate.rs::let _ = shared.storage.store().purge(&disc).await;",
         1,
-        "A legacy shared core whose contents a migration has already copied. It removes the source core after the copy, not the saved media.",
+        "A migration's own bad copy: when the new copy's sha256 does not match the legacy entry, the new core is purged and the migration returns an error. It removes the copy this call just made, never the legacy source.",
     ),
 ];
 
@@ -166,12 +209,12 @@ const KEEP_COPY_RELEASES: &[Site] = &[
     (
         "src/acquire.rs::self.node.keep_copy(blobs, false);",
         2,
-        "The job-store releases at acquire.rs:2047 and :2562, when a job is discarded or fails. UNGATED: neither verifies that another owner still holds the copy.",
+        "acquire.rs:2047 - the copy produced no announce, so the hold taken for it is released. acquire.rs:2562 - a cancelled or failed job that never announced releases its hold. UNGATED: neither checks another owner.",
     ),
     (
         "src/acquire.rs::self.node.keep_copy(&blobs, false);",
         1,
-        "acquire.rs:2286, a discarded job's release. UNGATED: it consults no ledger and verifies no current ownership.",
+        "acquire.rs:2286 - the existing copy did not match, so the hold taken at :2261 is released. UNGATED: it consults no ledger.",
     ),
     (
         "src/acquire.rs::inner.node.keep_copy(&blobs, false);",
@@ -186,7 +229,7 @@ const KEEP_COPY_RELEASES: &[Site] = &[
     (
         "src/node/core.rs::self.blobs().keep_copy(&previous.blobs, false);",
         1,
-        "core.rs:3562, when a channel's announce is replaced: the previous blob is released after gc_unreferenced_slot_blob. UNGATED: that helper checks owned and live references but consults NO ledger - the third door.",
+        "core.rs:3562, the REMOVE path: after a video's announce is removed and its core dropped, its saved-copy hold is released. It consults no ledger - the third door.",
     ),
 ];
 
@@ -194,12 +237,12 @@ const PURGE_WITH_SITES: &[Site] = &[
     (
         "src/node/blobs.rs::let _ = store.purge_with(&discovery, true).await;",
         1,
-        "The hiverelay beacon alias core, purged in a spawned task after get_alias. It removes the relay beacon record, not saved media, and only runs when the alias resolves.",
+        "purge_beacon: the hiverelay beacon core, found through the alias. The `true` argument forces the removal, so a beacon core another session still holds is closed and removed too. It removes the beacon record, not saved media.",
     ),
     (
         "src/node/blobs.rs::self.inner.store.purge_with(&discovery, true).await?;",
         4,
-        "Four paths, all removing a core this call just created or found unusable: a core whose private key is missing, an empty or non-streamable announce's core, a failed put's core, and drop_store - the half-written core of a cancelled, dead-lettered or restarted job, which is the DELETE /v1/jobs/:id path. UNGATED: drop_store unsets an existing hold without checking another owner - the second door.",
+        "Four paths, each removing a core this call just created or found unusable: a core whose private key is missing, an empty or non-streamable announce's core, a failed put's core, and drop_store - the half-written core of a cancelled, dead-lettered or restarted job. These remove the job's own scratch core; the hold release is a separate call at acquire.rs:2844-47 and :2887.",
     ),
 ];
 
@@ -220,17 +263,17 @@ const DIR_PURGE_SITES: &[Site] = &[
     (
         "src/adapters.rs::freed.saturating_add(crate::node::safe_dir_scan::purge_dir_contents_safe(",
         1,
-        "A per-adapter scratch directory, emptied after its job ends. It removes job scratch, not saved media.",
+        "clearCache: a provider's work folders, emptied once no save is live.",
     ),
     (
         "src/external/torrent.rs::crate::node::safe_dir_scan::purge_dir_contents_safe(&dir, 8)",
         1,
-        "The torrent adapter's temporary directory, emptied when the download is abandoned. It removes scratch, not saved media.",
+        "clearCache: the torrent adapter's own directory, emptied with the rest of the cache.",
     ),
     (
         "src/node/meta.rs::freed = freed.saturating_add(super::safe_dir_scan::purge_dir_contents_safe(",
         1,
-        "A metadata scratch directory, emptied after the scan that used it. It removes scratch, not saved media.",
+        "clearCache: the metadata work folder, emptied with the rest of the cache.",
     ),
     (
         "src/node/safe_dir_scan.rs::imp::purge_dir_contents_safe(path, max_depth)",
@@ -240,7 +283,7 @@ const DIR_PURGE_SITES: &[Site] = &[
     (
         "src/node/safe_dir_scan.rs::pub fn purge_dir_contents_safe(path: &Path, max_depth: usize) -> u64 {",
         3,
-        "The three platform definitions of the directory purge (one per target). Each walks a directory and deletes its contents, bounded by max_depth.",
+        "The two platform implementations and the public wrapper that calls them. Each walks a directory and deletes its contents, bounded by max_depth.",
     ),
 ];
 
@@ -291,6 +334,37 @@ fn every_directory_purge_site_is_named() {
         sites_matching(is_dir_purge),
         DIR_PURGE_SITES,
         "\nA directory purge deletes whatever is inside it.",
+    );
+}
+
+/// The line-based families cannot see a `keep_copy(..., false)` split across lines, so this
+/// compares the joined-text count against the line count for every file. A gap fails here.
+#[test]
+fn every_keep_copy_release_is_visible_to_the_line_scan() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rs_files(&root.join("src"), &mut files);
+    let mut blind: Vec<String> = Vec::new();
+    for path in &files {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let joined = keep_copy_releases_in_joined_text(&text);
+        let lines = text
+            .lines()
+            .filter(|line| is_keep_copy_release(line.trim()))
+            .count();
+        if joined != lines {
+            blind.push(format!(
+                "{}: {joined} in the joined text, {lines} by line",
+                path.strip_prefix(root).unwrap_or(path).display()
+            ));
+        }
+    }
+    assert!(
+        blind.is_empty(),
+        "keep_copy(..., false) calls the line scan cannot see:\n{}",
+        blind.join("\n")
     );
 }
 
