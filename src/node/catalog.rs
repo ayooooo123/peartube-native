@@ -343,16 +343,15 @@ impl Catalog {
         if self.channel.closing() {
             return Ok(());
         }
+        let Some(auto) = self.channel.auto() else {
+            return Ok(());
+        };
+        let view = auto.view.view();
         if force {
-            self.channel.auto().wakeup.request_lookup();
+            auto.wakeup.request_lookup();
             // A timeout is a benign budget expiry; a rejection means the update failed and must
             // surface instead of silently trusting a stale primary set.
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                self.channel.auto().update(),
-            )
-            .await
-            {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), auto.update()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => return Err(error.to_string()),
                 Err(_elapsed) => {}
@@ -360,16 +359,14 @@ impl Catalog {
         } else {
             self.channel.try_applied().await?;
         }
-        let head = self.channel.view().head();
+        let head = view.head();
         if head.is_some() && lock(&self.primary).head == head {
             return Ok(());
         }
         // A landed view whose blocks nobody serves ends at the read timeout: the last complete
         // scan stands, and the head is left unrecorded so the next tick rescans.
         let primary_key = self.channel.primary_key();
-        let Ok((entries, discovered)) =
-            super::sources::scan_view(self.channel.view(), &primary_key).await
-        else {
+        let Ok((entries, discovered)) = super::sources::scan_view(view, &primary_key).await else {
             return Err("primary channel view scan failed".to_owned());
         };
         let scope = format!("channel:{primary_key}");
@@ -399,7 +396,7 @@ impl Catalog {
             primary.entries = entries;
             primary.discovered = discovered;
             // A sparse/failed walk must be retried, and an apply during the walk invalidates it.
-            primary.head = head.filter(|head| Some(*head) == self.channel.view().head());
+            primary.head = head.filter(|head| Some(*head) == view.head());
         }
         if let Some((local_db, projection)) = persist_snapshot {
             let _done = tokio::task::spawn_blocking(move || {
@@ -528,18 +525,14 @@ impl Catalog {
 
         let mut raw: Vec<Raw> = Vec::new();
         let mut seen_keys: HashSet<String> = HashSet::new();
-        if primary_used && primary_wanted {
+        if primary_used
+            && primary_wanted
+            && let Some(view) = self.channel.view()
+        {
             let primary_key = self.channel.primary_key();
             if let Some(id) = id {
-                self.read_view_range(
-                    self.channel.view(),
-                    &primary_key,
-                    None,
-                    id,
-                    &mut raw,
-                    &mut seen_keys,
-                )
-                .await;
+                self.read_view_range(view, &primary_key, None, id, &mut raw, &mut seen_keys)
+                    .await;
             } else {
                 let items = lock(&self.primary).entries.clone();
                 for item in items {

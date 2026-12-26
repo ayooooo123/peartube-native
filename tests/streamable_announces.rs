@@ -1267,7 +1267,7 @@ async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
     writer_rep.register_topic(source_disc, &scope_id);
     tokio::time::timeout(
         TIMEOUT,
-        writer_rep.register_bee(&scope_id, writer_channel.auto().clone()),
+        writer_rep.register_bee(&scope_id, writer_channel.auto().expect("open").clone()),
     )
     .await
     .expect("writer register_bee timeout");
@@ -1383,7 +1383,7 @@ async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
         .expect("batch2 applied timeout");
     tokio::time::timeout(
         TIMEOUT,
-        writer_rep.sync_bee_cores(&scope_id, writer_channel.auto()),
+        writer_rep.sync_bee_cores(&scope_id, writer_channel.auto().expect("open")),
     )
     .await
     .expect("writer sync_bee_cores timeout");
@@ -1529,8 +1529,8 @@ struct FakeChannelHandle(Arc<FakeChannelView>);
 impl ChannelView for FakeChannelHandle {
     type Error = FakeChannelError;
 
-    fn local_writer(&self) -> [u8; 32] {
-        self.0.writer
+    fn local_writer(&self) -> Option<[u8; 32]> {
+        Some(self.0.writer)
     }
 
     fn primary_key(&self) -> [u8; 32] {

@@ -155,8 +155,8 @@ impl TestChannel {
 impl ChannelView for TestChannel {
     type Error = std::io::Error;
 
-    fn local_writer(&self) -> [u8; 32] {
-        self.0.writer
+    fn local_writer(&self) -> Option<[u8; 32]> {
+        Some(self.0.writer)
     }
     fn primary_key(&self) -> [u8; 32] {
         self.0.primary

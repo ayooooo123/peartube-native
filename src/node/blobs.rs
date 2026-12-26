@@ -421,7 +421,7 @@ pub trait ChannelView: Send + Sync {
         false
     }
 
-    fn local_writer(&self) -> [u8; 32];
+    fn local_writer(&self) -> Option<[u8; 32]>;
     fn primary_key(&self) -> [u8; 32];
     fn current_epoch(&self) -> SendFuture<'_, u64>;
     fn local_role(&self) -> SendFuture<'_, String>;
@@ -2540,7 +2540,10 @@ where
     /// `hydrateOwned`: registers every core this writer announced that is already on disk.
     pub async fn hydrate_owned(&self) -> Result<(), BlobsError> {
         let channel = &self.inner.channel;
-        let writer_hex = hex(&channel.local_writer());
+        let Some(writer) = channel.local_writer() else {
+            return Ok(());
+        };
+        let writer_hex = hex(&writer);
         let mut candidates: Vec<[u8; 32]> = Vec::new();
         let mut seen = HashSet::new();
         for (raw_key, value) in channel
@@ -4248,8 +4251,15 @@ where
         Ok(())
     }
 
-    fn published(&self, op: Announce) -> Published {
-        let writer_hex = hex(&self.inner.channel.local_writer());
+    fn writer_hex(&self) -> Result<String, BlobsError> {
+        self.inner
+            .channel
+            .local_writer()
+            .map(|writer| hex(&writer))
+            .ok_or_else(|| BlobsError::Channel("Vault is locked".into()))
+    }
+
+    fn published(&self, op: Announce, writer_hex: String) -> Published {
         Published {
             key: format!(
                 "{}/{}/{}:{}",
@@ -4268,9 +4278,10 @@ where
         meta: PutMeta,
         source: P,
     ) -> Result<Published, BlobsError> {
+        let writer = self.writer_hex()?;
         let op = self.put(meta, source).await?;
         self.append_op(&op).await?;
-        Ok(self.published(op))
+        Ok(self.published(op, writer))
     }
 
     /// `publishChannel`: the same, from a source or an already-built announce op.
@@ -4279,6 +4290,7 @@ where
         meta_or_op: Value,
         source: Option<P>,
     ) -> Result<Published, BlobsError> {
+        let writer = self.writer_hex()?;
         let op = match source {
             Some(source) => {
                 let meta: PutMeta = serde_json::from_value(meta_or_op)?;
@@ -4299,7 +4311,7 @@ where
         if self.is_owned_blob(&blobs) {
             self.inner.swarm.announce(blobs);
         }
-        Ok(self.published(op))
+        Ok(self.published(op, writer))
     }
 
     async fn append_op(&self, op: &Announce) -> Result<(), BlobsError> {
@@ -4418,7 +4430,7 @@ where
         &self,
         mut opts: RechunkOptions,
     ) -> Result<RechunkResult, BlobsError> {
-        let writer_hex = hex(&self.inner.channel.local_writer());
+        let writer_hex = self.writer_hex()?;
         let role = self.inner.channel.local_role().await;
         let owner = role == "owner";
         let mut uniform_by_hash: HashMap<String, ([u8; 32], BlobId)> = HashMap::new();

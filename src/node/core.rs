@@ -673,6 +673,10 @@ pub struct Shared {
     pub changes: Mutex<Option<watch::Sender<u64>>>,
     /// Counts the vault unlocks. Each one wakes the `on_vault_unlock` receivers.
     pub vault_unlocks: watch::Sender<u64>,
+    /// Serialize the first real channel open with a second unlock, relock or close.
+    vault_transition: tokio::sync::Mutex<()>,
+    channel_ready: AtomicBool,
+    ready_hooks: Mutex<Vec<Box<dyn Fn() -> bool + Send>>>,
     pub primary_alias: Mutex<String>,
     pub close_started: Mutex<bool>,
     /// The record of an explicit replacement start (`replaceAccount`), kept on the node until the
@@ -967,6 +971,15 @@ impl CoreNode {
         self.inner.channel.get().cloned().expect("channel open")
     }
 
+    /// Resolve synchronously before unlock returns: a caller may immediately wipe the keys.
+    /// A hook that still lacks a usable writer stays subscribed until the next unlock.
+    pub(crate) fn on_channel_ready(&self, hook: impl Fn() -> bool + Send + 'static) {
+        let mut hooks = lock(&self.inner.ready_hooks);
+        if !self.channel_ready() || self.inner.is_vault_locked() || !hook() {
+            hooks.push(Box::new(hook));
+        }
+    }
+
     /// The swarm, the connection set and the traffic sample.
     pub fn net(&self) -> Arc<Network> {
         self.inner.net.get().cloned().expect("network open")
@@ -1185,7 +1198,9 @@ impl CoreNode {
         let account = lock(&self.inner.account_status).clone();
         // A guest shows no channel and no primary source, and is never writable.
         let guest = channel.is_guest();
-        let waits_for_copy = channel.waits_for_copy(vault_channel.as_deref());
+        let deferred = channel.auto().is_none();
+        let waits_for_copy =
+            channel.waits_for_copy(vault_channel.as_deref().or(Some(&account.account_channel)));
         let mut sources = self.list_sources_value();
         if guest {
             sources.retain(|source| !source.primary);
@@ -1206,11 +1221,14 @@ impl CoreNode {
             settings_account: account.settings_account.to_owned(),
             account_channel: account.account_channel,
             writable: !guest
+                && !deferred
                 && !waits_for_copy
                 && (channel.writable()
                     || writer_hex == channel.primary_key()
                     || vault_channel.as_deref() == Some(channel.primary_key().as_str())),
-            channel_problem: if waits_for_copy {
+            channel_problem: if deferred {
+                "waits-for-vault-unlock".to_owned()
+            } else if waits_for_copy {
                 "waits-for-channel-copy".to_owned()
             } else {
                 String::new()
@@ -1379,8 +1397,8 @@ impl CoreNode {
                     || lock(&self.inner.vault)
                         .as_ref()
                         .is_some_and(|vault| vault.channel_key == channel.primary_key());
-                if owner {
-                    for (key, length) in channel.view_cores().await {
+                if owner && let Some(views) = channel.view_cores().await {
+                    for (key, length) in views {
                         push(
                             &mut out,
                             hex(&key),
@@ -1780,6 +1798,9 @@ async fn open_node(
         handle: handle.clone(),
         changes: Mutex::new(None),
         vault_unlocks: watch::channel(0u64).0,
+        vault_transition: tokio::sync::Mutex::new(()),
+        channel_ready: AtomicBool::new(false),
+        ready_hooks: Mutex::default(),
         primary_alias: Mutex::new(String::new()),
         close_started: Mutex::new(false),
         start_replacement: Mutex::new(replacement),
@@ -1870,8 +1891,7 @@ async fn open_node(
 
     let mut target_key: Option<[u8; 32]> = tracker_opt.as_deref().and_then(parse_hex32);
     let mut explicit_tracker = target_key.is_some();
-    let mut founder_key_pair = None;
-    let mut created_here = false;
+    let mut deferred = false;
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
@@ -1886,9 +1906,9 @@ async fn open_node(
         join_requested &= !identity.seed_is_new();
         let joining = join_requested && explicit_tracker;
         if identity.is_vault_locked() {
+            let meta = identity.vault_metadata().unwrap_or_default();
             if target_key.is_none() {
                 // A link may have left the founder record of the previous account behind.
-                let meta = identity.vault_metadata().unwrap_or_default();
                 target_key = [
                     meta.channel_key.as_str(),
                     identity.founded_key(),
@@ -1898,6 +1918,10 @@ async fn open_node(
                 .find(|key| !key.is_empty())
                 .and_then(parse_hex32);
             }
+            deferred = target_key.is_some()
+                && target_key == parse_hex32(&meta.channel_key)
+                && identity.new_channel_key() == meta.channel_key
+                && !founder::holds_blocks(shared.storage.store(), &meta.channel_key).await?;
         } else if target_key.is_none() {
             target_key = identity
                 .ensure_vault()
@@ -1905,38 +1929,7 @@ async fn open_node(
         } else if !joining {
             identity.ensure_vault();
         }
-        if let Some(target) = &target_key {
-            let target_hex = hex_encode(target);
-            let store = shared.storage.store();
-            // Runs for every open by key too: it repairs the own-log record that a faulty start
-            // replaced.
-            let opened = founder::store_signs_genesis(
-                store,
-                &founder::channel_namespaces(&target_hex),
-                &target_hex,
-                std::future::ready(Ok(true)),
-            )
-            .await?;
-            created_here = opened.signs_genesis;
-            if !joining
-                && !opened.joined
-                && let Some(vault) = identity
-                    .id_vault()
-                    .filter(|vault| vault.channel_key == target_hex)
-            {
-                // A store that joined this channel before must not found it now, not even with no
-                // blocks in it: the join is the record of the person following the channel, and a
-                // second writer forks it for everyone.
-                if !created_here && identity.seed_is_new() {
-                    created_here = founder::can_found_here(store, &target_hex).await?;
-                }
-                founder_key_pair = created_here.then(|| vault.genesis_key_pair.clone());
-            }
-        }
     }
-    let founding = founder_key_pair.is_some();
-    // The founder's key pair names the channel itself.
-    let open_key = if founding { None } else { target_key };
 
     let tracker_store = if is_guest {
         shared.storage.store().namespace("channel:guest")
@@ -1960,43 +1953,6 @@ async fn open_node(
             key
         }
     };
-    let primary_hex = hex_encode(&primary);
-
-    let channel_slot: Arc<Mutex<Option<Arc<Channel>>>> = Arc::new(Mutex::new(None));
-    let apply_mirror = weak.clone();
-    let apply_writer_sync = weak.clone();
-    let apply = Apply::new(primary_hex.clone()).with_mirror(Mirror::new(
-        Arc::new(move |changes| {
-            // `update: (view, changes) => { mirrorLanding(changes); syncWriterCores(); ctx.update() }`
-            let Some(shared) = apply_mirror.upgrade() else {
-                return;
-            };
-            let Some(channel) = shared.channel.get().cloned() else {
-                return;
-            };
-            let hex = channel.primary_key();
-            channel.landings().mirror_landing(changes, &hex);
-            let repl = shared.replication.clone();
-            let scope_id = format!("channel:{hex}");
-            let bee = channel.auto().clone();
-            tokio::spawn(async move {
-                repl.sync_bee_cores(&scope_id, &bee).await;
-            });
-            if let Some(shared) = apply_writer_sync.upgrade()
-                && let Some(channel) = shared.channel.get().cloned()
-            {
-                tokio::spawn(async move { channel.sync_writer_cores().await });
-            }
-        }) as Arc<dyn Fn(autobee::updates::Changes) + Send + Sync>,
-        {
-            let mirror = weak.clone();
-            Arc::new(move || {
-                if let Some(shared) = mirror.upgrade() {
-                    shared.changed();
-                }
-            })
-        },
-    ));
     let hooks = Hooks {
         fixture,
         update: {
@@ -2019,101 +1975,28 @@ async fn open_node(
             }) as Arc<dyn Fn(&str) + Send + Sync>)
         },
     };
-    let primary_scope = format!("channel:{primary_hex}");
-    let primary_wakeup = replication.wakeup_for(&primary_scope);
-    let channel = Channel::open_with_replication(
+    let channel = Channel::pending(
         tracker_store,
-        open_key,
         primary,
-        founder_key_pair,
-        apply,
         hooks,
-        primary_wakeup,
         closing.clone(),
         worklet,
         Some(replication.clone()),
-    )
-    .await?;
+    );
     channel.set_guest(is_guest);
-    channel.set_created_here(created_here);
-    replication.register_topic(
-        hypercore::crypto::discovery_key(&channel.auto().key),
-        &primary_scope,
-    );
-    replication
-        .register_bee(&primary_scope, channel.auto().clone())
-        .await;
-    shared.watch_core_anomalies(channel.auto().bootstrap.core());
-    shared.watch_core_anomalies(&channel.auto().local);
-    // `settleChannelFounder`: the active identity's genesis writer founds the channel, also over
-    // an earlier seed's channel (first launch); an older channel whose genesis key is still in the
-    // store must not take the record from the active identity.
-    let genesis = !is_guest && channel.signs_genesis();
-    if founding && genesis {
-        founder::record_creator(channel.auto()).await?;
-    }
-    let mut own_channel = false;
-    if !is_guest {
-        let mut guard = shared.identity.lock().await;
-        let identity = guard.as_mut().expect("identity constructed");
-        own_channel = identity
-            .id_vault()
-            .is_some_and(|vault| vault.channel_key == primary_hex);
-        let owns_record = identity.founded_key().is_empty() || own_channel;
-        if genesis && owns_record {
-            identity.mark_founded(&primary_hex);
-        }
-        identity.note_opened(&primary_hex);
-        // Best effort for the founder record, never for the words of this start: the app drops them
-        // once it answers.
-        if identity.is_dirty()
-            && let Err(error) = identity.save_identity()
-            && identity.words_unsaved()
-        {
-            return Err(error.into());
-        }
-        shared.refresh_from(identity);
-    }
-    handle.set(channel.clone());
-    *lock(&channel_slot) = Some(channel.clone());
-    let _ = shared.channel.set(channel.clone());
     channel.set_authority(Arc::new(Authority(weak.clone())));
-
-    // `founding`: opened as its founder, not by key. The own channel can also be opened by key while
-    // this store signs its genesis core (a join); it still owes the channel its init then.
-    if genesis && (founding || own_channel) && channel.local_length() == 0 {
-        let owner = lock(&shared.vault)
-            .as_ref()
-            .map(|vault| vault.owner_public_key.clone());
-        let mut op = Map::new();
-        op.insert("type".to_owned(), Value::String("init".to_owned()));
-        if let Some(owner) = owner {
-            op.insert("owner".to_owned(), Value::String(owner));
-        }
-        op.insert("epoch".to_owned(), json!(1));
-        channel.append(Value::Object(op)).await?;
-    }
-
-    let has_local_ops = !is_guest && channel.local_length() > 1;
-    let has_view_records = !is_guest && !channel.records().await.is_empty();
-    if has_view_records {
-        channel.mark_has_entries();
-    }
-    channel.set_use_primary(
-        !is_guest
-            && (explicit_tracker
-                || open_key.is_some()
-                || initial_sources.is_empty()
-                || has_local_ops
-                || has_view_records),
-    );
-
-    channel.prime().await;
-    if !is_guest && !channel.has_entries() && !channel.records().await.is_empty() {
-        channel.mark_has_entries();
-    }
-    if !is_guest {
-        ensure_owner_and_claim(&shared, &channel).await?;
+    handle.set(channel.clone());
+    let _ = shared.channel.set(channel.clone());
+    if !deferred {
+        activate_primary(
+            &shared,
+            &channel,
+            target_key,
+            join_requested && explicit_tracker,
+            explicit_tracker,
+            initial_sources.is_empty(),
+        )
+        .await?;
     }
 
     let private_host = options
@@ -2332,7 +2215,7 @@ async fn open_node(
     let account_opts = AccountOptions {
         storage: PathBuf::from(&storage_path),
         wal,
-        join: join_requested && !created_here,
+        join: join_requested && !channel.created_here() && !deferred,
         blind_mirror_account: options.get("blindMirrorAccount").is_some_and(js_truthy),
         account_key: options
             .get("accountKey")
@@ -2511,28 +2394,7 @@ async fn open_node(
     .map_err(NodeError)?;
     let _ = shared.meta.set(meta);
 
-    // A primary channel is hydrated once the update that follows the swarm's join has run.
-    if channel.use_primary() {
-        // `network.js`: the tracker's own `findingPeers` is held until the swarm's flush answers
-        // (3 s cap, public routing only), so its first update does not conclude with no peer.
-        if !net.private_routing() {
-            let done = channel.finding_peers();
-            let net = net.clone();
-            tokio::spawn(async move {
-                net.flush(Duration::from_secs(3)).await;
-                done.release();
-            });
-        }
-        let bee = channel.auto().clone();
-        let blobs = blobs.clone();
-        let closing = closing.clone();
-        tokio::spawn(async move {
-            let _ = bee.update().await;
-            if !closing.load(Ordering::Acquire) {
-                let _ = blobs.hydrate_owned().await;
-            }
-        });
-    }
+    hydrate_primary(&shared, &channel);
 
     net.set_inflight_range(if shared.storage.is_mobile_worklet() {
         (6, 8)
@@ -2543,6 +2405,157 @@ async fn open_node(
     });
 
     Ok(node)
+}
+
+/// Startup and same-process unlock use the same writer decision, init and replication.
+async fn activate_primary(
+    shared: &Arc<Shared>,
+    channel: &Arc<Channel>,
+    target: Option<[u8; 32]>,
+    joining: bool,
+    explicit: bool,
+    no_sources: bool,
+) -> Result<(), NodeError> {
+    let primary = channel.primary_key();
+    let guest = channel.is_guest();
+    let (created_here, signer) = if target.is_some() {
+        let mut guard = shared.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        founder::decide_channel_founder(shared.storage.store(), identity, &primary, joining).await?
+    } else {
+        (false, None)
+    };
+    let founding = signer.is_some();
+    let open_key = if founding { None } else { target };
+    let scope = format!("channel:{primary}");
+    let replication = &shared.replication;
+    let auto = channel
+        .boot(
+            open_key,
+            signer,
+            primary_apply(shared, &primary),
+            replication.wakeup_for(&scope),
+        )
+        .await?;
+    channel.set_created_here(created_here);
+    replication.register_topic(hypercore::crypto::discovery_key(&auto.key), &scope);
+    replication.register_bee(&scope, auto.clone()).await;
+    shared.watch_core_anomalies(auto.bootstrap.core());
+    shared.watch_core_anomalies(&auto.local);
+
+    let genesis = !guest && channel.signs_genesis();
+    if founding && genesis {
+        founder::record_creator(auto).await?;
+    }
+    let mut own = false;
+    if !guest {
+        let mut guard = shared.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        own = identity
+            .id_vault()
+            .is_some_and(|vault| vault.channel_key == primary);
+        if genesis && (own || identity.founded_key().is_empty()) {
+            identity.mark_founded(&primary);
+        }
+        identity.note_opened(&primary);
+        // Saving a founder record is best effort, but the app drops the words after start.
+        if identity.is_dirty()
+            && let Err(error) = identity.save_identity()
+            && identity.words_unsaved()
+        {
+            return Err(error.into());
+        }
+        shared.refresh_from(identity);
+    }
+    if genesis && (founding || own) && channel.local_length() == 0 {
+        let owner = lock(&shared.vault)
+            .as_ref()
+            .map(|vault| vault.owner_public_key.clone());
+        let mut op = Map::new();
+        op.insert("type".to_owned(), Value::String("init".to_owned()));
+        if let Some(owner) = owner {
+            op.insert("owner".to_owned(), Value::String(owner));
+        }
+        op.insert("epoch".to_owned(), json!(1));
+        channel.append(Value::Object(op)).await?;
+    }
+    if !guest && !channel.records().await.is_empty() {
+        channel.mark_has_entries();
+    }
+    if !guest
+        && (explicit
+            || open_key.is_some()
+            || no_sources
+            || channel.local_length() > 1
+            || channel.has_entries())
+    {
+        channel.mark_use_primary();
+    }
+    channel.prime().await;
+    if !guest && !channel.has_entries() && !channel.records().await.is_empty() {
+        channel.mark_has_entries();
+    }
+    if !guest {
+        ensure_owner_and_claim(shared, channel).await?;
+    }
+    shared.channel_ready.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn primary_apply(shared: &Arc<Shared>, primary: &str) -> Apply {
+    let mirror = Arc::downgrade(shared);
+    let update = mirror.clone();
+    Apply::new(primary.to_owned()).with_mirror(Mirror::new(
+        Arc::new(move |changes| {
+            let Some(shared) = mirror.upgrade() else {
+                return;
+            };
+            let Some(channel) = shared.channel.get().cloned() else {
+                return;
+            };
+            let Some(bee) = channel.auto().cloned() else {
+                return;
+            };
+            let hex = channel.primary_key();
+            channel.landings().mirror_landing(changes, &hex);
+            let repl = shared.replication.clone();
+            tokio::spawn(async move {
+                repl.sync_bee_cores(&format!("channel:{hex}"), &bee).await;
+            });
+            tokio::spawn(async move { channel.sync_writer_cores().await });
+        }),
+        Arc::new(move || {
+            if let Some(shared) = update.upgrade() {
+                shared.changed();
+            }
+        }),
+    ))
+}
+
+fn hydrate_primary(shared: &Shared, channel: &Channel) {
+    if channel.use_primary()
+        && let Some(bee) = channel.auto().cloned()
+    {
+        let net = shared.net.get().expect("network open");
+        // `network.js`: the tracker's own `findingPeers` is held until the swarm's flush answers
+        // (3 s cap, public routing only), so its first update does not conclude with no peer.
+        if !net.private_routing() {
+            let done = channel.finding_peers();
+            let net = net.clone();
+            tokio::spawn(async move {
+                net.flush(Duration::from_secs(3)).await;
+                done.release();
+            });
+        }
+        let blobs = shared.blobs.get().expect("blobs open").clone();
+        let closing = shared.closing.clone();
+        tokio::spawn(async move {
+            let _ = bee.update().await;
+            if !closing.load(Ordering::Acquire) {
+                let _ = blobs.hydrate_owned().await;
+            }
+        });
+    }
 }
 
 /// What `AccountSync` reads from the node.
@@ -3989,7 +4002,12 @@ impl Node for CoreNode {
         let vault_channel = lock(&self.inner.vault)
             .as_ref()
             .map(|vault| vault.channel_key.clone());
-        if self.channel().waits_for_copy(vault_channel.as_deref()) {
+        let account = lock(&self.inner.account_status).account_channel.clone();
+        if self.channel().auto().is_none()
+            || self
+                .channel()
+                .waits_for_copy(vault_channel.as_deref().or(Some(&account)))
+        {
             value["writable"] = Value::Bool(false);
         }
         if let Some(account) = self.inner.account.get()
@@ -4084,6 +4102,7 @@ impl Node for CoreNode {
     }
 
     async fn unlock_vault(&self, creds: Value) -> Result<VaultUnlockResult, String> {
+        let _transition = self.inner.vault_transition.lock().await;
         if self.inner.closing.load(Ordering::Acquire) {
             return Err("Node closing".to_owned());
         }
@@ -4097,6 +4116,41 @@ impl Node for CoreNode {
             self.inner.refresh_from(identity);
             res
         };
+        let channel = self.channel();
+        let deferred = channel.auto().is_none();
+        if deferred {
+            if self.inner.closing.load(Ordering::Acquire) {
+                return Err("Node closing".into());
+            }
+            let opts = &self.inner.opts;
+            let explicit = opts
+                .get("tracker")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let no_sources = opts
+                .get("sources")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            activate_primary(
+                &self.inner,
+                &channel,
+                Some(channel.primary_buf()),
+                false,
+                explicit,
+                no_sources,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if channel.use_primary() {
+                self.net().join_overlay_topic(
+                    &format!("channel:{}", channel.primary_key()),
+                    channel.key(),
+                );
+            }
+            hydrate_primary(&self.inner, &channel);
+            self.inner.changed();
+        }
+        lock(&self.inner.ready_hooks).retain(|hook| !hook());
         if let Some(sources) = self.inner.sources.get().cloned() {
             let _reloaded = tokio::task::spawn_blocking(move || {
                 sources.reload_from_local_db();
@@ -4109,9 +4163,7 @@ impl Node for CoreNode {
         self.inner
             .vault_unlocks
             .send_modify(|count| *count = count.wrapping_add(1));
-        if let Some(channel) = self.inner.channel.get().cloned()
-            && !channel.is_guest()
-        {
+        if !deferred && !channel.is_guest() {
             let shared = Arc::clone(&self.inner);
             tokio::spawn(async move {
                 if let Err(error) = ensure_owner_and_claim(&shared, &channel).await {
@@ -4127,6 +4179,7 @@ impl Node for CoreNode {
     }
 
     async fn lock_vault(&self) -> VaultStatus {
+        let _transition = self.inner.vault_transition.lock().await;
         let st = {
             let mut guard = self.inner.identity.lock().await;
             let Some(identity) = guard.as_mut() else {
@@ -4224,6 +4277,10 @@ impl Node for CoreNode {
             .get()
             .map(|account| account.onchange())
             .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
+    fn channel_ready(&self) -> bool {
+        self.inner.channel_ready.load(Ordering::Acquire)
     }
 
     fn on_vault_unlock(&self) -> watch::Receiver<u64> {
@@ -5011,11 +5068,16 @@ mod tests {
         next.close().await.expect("close");
     }
 
-    /// `Create over a vault, killed after the save of vault.enc` in app
-    /// `test/create-keeps-words.test.js`: identity.json still names the old channel. The next
-    /// start, with the vault key and no words, founds the new channel and its account.
+    /// Both write orders have shipped. A legacy store proves creation by its creator
+    /// record; the current app saves the marker and the vault before opening any core.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_create_killed_between_the_vault_and_the_identity_is_founded_at_the_next_start() {
+        for legacy in [false, true] {
+            recover_vault_create(legacy).await;
+        }
+    }
+
+    async fn recover_vault_create(legacy: bool) {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = create_node(offline(dir.path(), json!({})))
             .await
@@ -5030,11 +5092,9 @@ mod tests {
         let identity_file = dir.path().join("identity.json");
         let old_identity = std::fs::read(&identity_file).expect("identity.json");
 
-        // What the killed start did: it opened the new channel as its founder, saved vault.enc, and
-        // wrote neither identity.json nor a record in the channel's log.
         let created = crate::mnemonic::derive_identity(CREATED_WORDS).expect("derive");
         let channel_key = created.channel_key.clone();
-        {
+        if legacy {
             let storage = Storage::open(dir.path(), true, true).expect("storage");
             let namespace = storage.store().namespace(format!("channel:{channel_key}"));
             let channel = Channel::open(
@@ -5052,11 +5112,13 @@ mod tests {
             .expect("founder open");
             assert!(channel.signs_genesis(), "the store signs the genesis core");
             assert_eq!(channel.local_length(), 0, "the log holds no record");
-            founder::record_creator(channel.auto())
+            founder::record_creator(channel.auto().expect("open"))
                 .await
                 .expect("creator mark");
             channel.close().await;
             storage.close().await;
+        }
+        {
             let mut identity = IdentityStore::new(IdentityContext {
                 storage: dir.path().to_path_buf(),
                 mnemonic: Some(CREATED_WORDS.to_owned()),
@@ -5065,19 +5127,25 @@ mod tests {
                 best_effort_vault_key: false,
                 replace_account: true,
                 guest: false,
-                found: false,
+                found: !legacy,
                 channel: ChannelHandle::default(),
             })
             .expect("identity");
-            identity.mark_founded(&channel_key);
-            identity.save_identity().expect("save");
+            if legacy {
+                identity.mark_founded(&channel_key);
+                identity.save_identity().expect("save");
+                std::fs::write(&identity_file, &old_identity).expect("old identity.json");
+            }
         }
-        std::fs::write(&identity_file, &old_identity).expect("old identity.json");
         let saved = || -> Value {
             serde_json::from_slice(&std::fs::read(&identity_file).expect("identity.json"))
                 .expect("identity json")
         };
         assert_eq!(saved()["founded"], first_channel.as_str());
+        if !legacy {
+            assert_eq!(saved()["newChannel"], channel_key);
+            assert_eq!(saved()["masterSeed"], "");
+        }
 
         let next = create_node(offline(dir.path(), json!({ "vaultKey": vault_key })))
             .await
