@@ -51,6 +51,7 @@ const ALLOWED_STORAGE_ENTRIES: &[&str] = &[
     "discover.enc",
     "cache-lru.json",
     "kept-copies.json",
+    "kept-copies.json.bak",
     "pins.json",
     "identity.json",
     "storage-format.json",

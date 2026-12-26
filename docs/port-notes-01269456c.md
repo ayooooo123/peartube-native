@@ -8,6 +8,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 
 | JS | Rust | Why |
 | --- | --- | --- |
+| App #1061 opens inactive Hypercore sessions to replay this device's channel logs. | Rust reads the saved heads, `referrer` and local blocks directly from the store, and decodes Autobee values. | The same evidence is available without joining peers, reopening former channels or requiring a vault key. An incomplete scan cannot authorize deletion. |
 | `rangesKnown(core, found)` checks that every peer has sent its sync, that no peer is longer than the local core, and that every peer discovery found has opened the core's channel. | `rangesKnown = peers >= found && (peers == 0 \|\| whole > 0)` | `hypercore-rs` keeps each peer's `remoteSynced` and remote key private. The stand-in never reports `true` with fewer peers than discovery found. |
 | A lookup round that fails leaves `isDiscoverySettled` false. | A round settles when peeroxide's `refresh` returns `Ok`, the swarm is not suspended, and the round is the latest. | peeroxide's `SwarmHandle::refresh` returns `Ok` after a failed lookup, so a failure cannot be seen. |
 | The stall guard checks every entry of `core.peers` and counts `rawBytesRead + bytesReceived` as received. | A core peer with no live connection on this node is left out, and `received` counts transport reads (`WireBytes` rx). | The peer stats come from `hypercore-rs` `Core::peer_stats` joined by remote key with `Network::stall_peers`. `hypercore-rs` counts data as processing from the channel reader until it is stored, which includes data queued for the core's actor. |
@@ -240,6 +241,13 @@ start, the fallback folder when the drive is offline: it names no other folder.
   multicast; `tests/js/search-mixed.mjs` has a JS relay but no TV side).
 
 ## Evidence
+
+- 2026-12-25: app #1061 (`26fab68e0`): an empty primary, a backup, or a missing file in a store we
+  reopened cannot prove that there are no saves. A log truncated to zero can look unused. If the scan
+  names no copies, a log has a hole, or a guest has no channel history, the ceiling evicts nothing
+  and Clear Cache reports that it deleted nothing. A complete recovery protects the listed copies
+  but still reclaims streamed blocks. The fresh-store fixtures still reclaim 2,457,600 bytes;
+  `fixtures/gen/check.mjs` matches all 16 references.
 
 - 2026-12-16: `PEARTUBE_APP=<app at 01269456c> node fixtures/gen/check.mjs`: before the bump, 12 match and 3 differ
   (`http` and `js`: watch results list `peers`, app #899; `identity`: `finalFile` lists `formerFounded`, app #894);

@@ -1,17 +1,13 @@
-//! Free-space helpers, the low-disk receiver reclaim and the peer-storage probe, ported from
-//! `freeDiskBytes`, `reclaimLowDiskReceiverStorage` and `resolvePeerStorage` in `src/cast.js`.
+//! Free-space helpers and the peer-storage probe from `src/cast.js`.
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use hypercore::crypto::KeyPair;
 use hypercore::storage::Store;
 use hypercore::{Core, CoreOptions};
-
-use super::LOW_DISK_BOOT_BYTES;
 
 /// Free bytes for non-root users on the filesystem holding `dir`, as `statfsSync` reports
 /// `bavail * bsize`. A syscall, not `df`: the relay image has no shell tools.
@@ -25,50 +21,9 @@ pub fn free_disk_bytes_or_unbounded(dir: &Path) -> u64 {
     free_disk_bytes(dir).unwrap_or(u64::MAX)
 }
 
-/// `openReceiverStorage`: the TV receiver's peer folder, through the one storage gate. A folder a
-/// newer engine wrote is refused before the low-disk purge (or anything else) writes in it.
+/// Only an open node can distinguish saved copies from cache, even on a full disk.
 pub fn open_receiver_storage(storage: &Path) -> Result<(), String> {
-    crate::storage_format::open_storage_folder(storage, || {
-        reclaim_low_disk_receiver_storage(storage);
-        Ok(())
-    })
-}
-
-/// `reclaimLowDiskReceiverStorage`: under 2 GiB free, drop stale Corestores but keep the pairing
-/// identity. Answers whether anything was removed.
-pub fn reclaim_low_disk_receiver_storage(storage: &Path) -> bool {
-    if storage.as_os_str().is_empty() {
-        return false;
-    }
-    if fs::create_dir_all(storage).is_err() {
-        return false;
-    }
-    let _ = fs::set_permissions(storage, fs::Permissions::from_mode(0o700));
-    let free = match free_disk_bytes(storage) {
-        Some(bytes) => bytes,
-        None => return false,
-    };
-    if free >= LOW_DISK_BOOT_BYTES {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(storage) else {
-        return false;
-    };
-    let mut removed = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == "corestore" || name.starts_with("peer-") {
-            let path = entry.path();
-            let ok = if path.is_dir() {
-                fs::remove_dir_all(&path).is_ok()
-            } else {
-                fs::remove_file(&path).is_ok()
-            };
-            removed |= ok;
-        }
-    }
-    removed
+    crate::storage_format::open_storage_folder(storage, || Ok(()))
 }
 
 static PROBE_CACHE: LazyLock<Mutex<HashMap<PathBuf, bool>>> =
@@ -170,6 +125,26 @@ mod tests {
             Ok(root.path().to_path_buf()),
             "an unwritable candidate falls back"
         );
+    }
+
+    #[test]
+    fn receiver_open_preserves_stores_and_refuses_newer_formats() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        for name in ["corestore", "peer-old"] {
+            let dir = storage.join(name);
+            fs::create_dir(&dir).expect("create store");
+            fs::write(dir.join("saved"), b"film").expect("save film");
+        }
+        open_receiver_storage(storage).expect("open storage");
+        let marker = storage.join(crate::storage_format::STORAGE_FORMAT_FILE);
+        fs::write(&marker, br#"{"format":9999}"#).expect("write newer format");
+        let error = open_receiver_storage(storage).unwrap_err();
+        assert!(error.starts_with("STORAGE_FORMAT_TOO_NEW"));
+        assert_eq!(fs::read(marker).expect("marker"), br#"{"format":9999}"#);
+        for name in ["corestore", "peer-old"] {
+            assert_eq!(fs::read(storage.join(name).join("saved")).unwrap(), b"film");
+        }
     }
 
     #[test]

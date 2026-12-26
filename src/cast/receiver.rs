@@ -749,7 +749,8 @@ impl Inner {
             None
         };
         let playhead = direct.unwrap_or_else(|| media.lead_byte(&state, duration_ms));
-        media.steer_window(free, rate, playhead);
+        let room = self.peer.cache_room_bytes().await;
+        media.steer_window_with_room(free, rate, playhead, room);
         let Some(plan) = super::media::evict_plan(free, rate, playhead) else {
             return;
         };

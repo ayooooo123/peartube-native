@@ -101,6 +101,9 @@ pub struct ClearCacheOptions {
 
 /// The P2P node a receiver or controller drives, as the cast stack uses it.
 pub trait CastPeer: Send + Sync {
+    fn cache_room_bytes(&self) -> BoxFuture<'_, u64> {
+        Box::pin(async { u64::MAX })
+    }
     fn memory_cache_bytes(&self) -> Option<u64> {
         None
     }

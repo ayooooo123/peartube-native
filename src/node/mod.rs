@@ -264,7 +264,10 @@ pub trait Node: Send + Sync + 'static {
     fn held_bytes(&self, _entry: &Announce) -> impl Future<Output = u64> + Send {
         async { 0 }
     }
-    fn keep_copy(&self, _blobs: &str, _on: bool) {}
+    fn hold_copy(&self, _blobs: &str) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err("Saving an existing copy is not supported".into()) }
+    }
+    fn release_copy(&self, _blobs: &str) {}
     #[allow(clippy::too_many_arguments)]
     fn copy_existing(
         &self,
@@ -579,6 +582,7 @@ pub mod dht_cache;
 pub mod factory;
 mod founder;
 pub mod hash_state;
+mod kept_copies;
 mod key_order;
 pub mod local_db;
 pub mod meta;

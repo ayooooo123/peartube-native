@@ -15,7 +15,7 @@
 //! document and its transitions), [`pairing`] (the receiver identity file, pair codes and the
 //! receiver's node key), [`records`] (saved receivers and the merged listing), [`http`] (Range
 //! parsing, CORS, the loopback server), [`media`] (the windowed P2P stream and its read-ahead),
-//! [`mdns`] (advertising and discovery), [`disk`] (free space, the low-disk reclaim and the
+//! [`mdns`] (advertising and discovery), [`disk`] (free space and the
 //! peer-storage probe), [`qr`] and [`traits`] (the seams the host fills).
 //!
 //! `docs/port-notes-cast.md` records the deliberate differences and what is deferred.
@@ -45,7 +45,7 @@ use std::fmt;
 pub use chromecast::{ChromecastDevice, ChromecastManager, ChromecastPlayError};
 pub use controller::{CastController, ControllerOptions};
 pub use device_profile::{DeviceProfile, profile_for_device};
-pub use disk::{free_disk_bytes, reclaim_low_disk_receiver_storage, resolve_peer_storage};
+pub use disk::{free_disk_bytes, resolve_peer_storage};
 pub use pairing::{
     PairLimiter, ReceiverIdentity, code_from_bytes, generate_pair_code, normalize_pair_code,
     random_hex, receiver_key_pair, safe_equal,
@@ -65,7 +65,7 @@ pub use state::{CastState, Plan};
 pub const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 /// mDNS service type advertised by a receiver.
 pub const CAST_SERVICE_TYPE: &str = "peartube-cast";
-/// Below this free space a receiver purges its stale Corestores on boot.
+/// Below this free space a receiver requests guarded cleanup before loading a film.
 pub const LOW_DISK_BOOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Below this free space a load clears blocks for other videos.
 pub const LOW_DISK_STREAM_BYTES: u64 = 1536 * 1024 * 1024;

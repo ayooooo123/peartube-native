@@ -136,6 +136,9 @@ impl NodePeer {
 }
 
 impl CastPeer for NodePeer {
+    fn cache_room_bytes(&self) -> BoxFuture<'_, u64> {
+        Box::pin(self.node.blobs().cache_room_bytes())
+    }
     fn memory_cache_bytes(&self) -> Option<u64> {
         self.node.memory_cache_bytes()
     }

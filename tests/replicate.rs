@@ -144,6 +144,77 @@ async fn a_follower_replicates_a_title_and_respects_the_disk_reserve() {
     seeder.close().await.expect("seeder closes");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_disk_skips_a_replica_without_pruning_the_unlisted_saved_tail() {
+    let udx = libudx::UdxRuntime::new().unwrap();
+    let bootstrap = testnet(&udx).await;
+    let seed_dir = tempfile::tempdir().unwrap();
+    let replica_dir = tempfile::tempdir().unwrap();
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    let block = 512 * 1024;
+    let title = seeder
+        .publish(
+            PutMeta {
+                id: "imdb:tt9900003".into(),
+                title: "Listed".into(),
+                private_entry: None,
+                epoch: None,
+                store: None,
+                expected_size: Some(Some(3 * block as u64)),
+                extra: serde_json::Map::new(),
+            },
+            NodeSource::bytes(vec![1; 3 * block]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(title.announce.blob.block_length, 3);
+    let hex = &title.announce.blobs;
+    let writer = seeder.blob_core(hex).await.unwrap();
+    writer.append(&vec![vec![2u8; block]; 3]).await.unwrap();
+    assert_eq!(writer.length(), 6);
+    let replica = node(replica_dir.path(), &bootstrap, Some(&title.channel)).await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let entries = replica
+                .search(None, SearchOptions::default())
+                .await
+                .unwrap();
+            if entries.iter().any(|e| e.id == title.announce.id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let core = replica.blob_core(hex).await.unwrap();
+    replica.hold_copy(hex).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), core.download(3, Some(6), true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(core.count_local(3, 6), 3);
+    assert_eq!(core.count_local(0, 3), 0);
+    let (traffic, detach) = replica.traffic_gate(0.0);
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        traffic.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 0.0),
+        None,
+    );
+    let result = replicator
+        .replicate(json!({"once":true,"minFreeBytes":u64::MAX as f64}))
+        .await;
+    assert_eq!(result["skippedDiskFull"], 1, "{result}");
+    assert_eq!(core.count_local(3, 6), 3);
+    assert_eq!(core.count_local(0, 3), 0);
+    detach();
+    traffic.stop();
+    replica.close().await.unwrap();
+    seeder.close().await.unwrap();
+}
+
 /// A relay wires `hiverelay-seed` on every connection with HiveRelay recruiting off, as the app
 /// does, so it marks a replica relay bulk. Before, the source counted the replica's backfill as a
 /// viewer and answered it over `peartube/bulk-busy`, and the replica's backfill then waited on its
