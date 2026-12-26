@@ -185,6 +185,7 @@ struct DiskHost(Arc<DiskHostInner>);
 
 struct DiskHostInner {
     storage_dir: PathBuf,
+    guest: bool,
     store: Corestore,
     now_ms: AtomicU64,
     closing: AtomicBool,
@@ -193,9 +194,20 @@ struct DiskHostInner {
 }
 
 impl DiskHost {
+    // These tests exercise reclaim on a known list, independent of list recovery.
+    fn with_saved_list(storage_dir: PathBuf, store: Corestore, now: u64) -> Self {
+        std::fs::write(
+            storage_dir.join("kept-copies.json"),
+            json!(["ef".repeat(32)]).to_string(),
+        )
+        .unwrap();
+        Self::new(storage_dir, store, now)
+    }
+
     fn new(storage_dir: PathBuf, store: Corestore, now: u64) -> Self {
         Self(Arc::new(DiskHostInner {
             storage_dir,
+            guest: false,
             store,
             now_ms: AtomicU64::new(now),
             closing: AtomicBool::new(false),
@@ -210,6 +222,9 @@ impl DiskHost {
 }
 
 impl BlobHost for DiskHost {
+    fn guest_store(&self) -> bool {
+        self.0.guest
+    }
     fn closing(&self) -> bool {
         self.0.closing.load(Ordering::Acquire)
     }
@@ -292,6 +307,241 @@ fn open_disk_store(storage_dir: &Path) -> Corestore {
     .expect("open disk corestore")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavedList {
+    Intact,
+    Empty,
+    Unreadable,
+    SparseLog,
+    TruncatedLog,
+    GuestJob,
+    BackupOnly,
+}
+
+async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
+    use autobee::encoding::{Oplog, OplogMessageV4, encode_oplog};
+
+    let dir = tempfile::tempdir().unwrap();
+    let writer_dir = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(writer_dir.path()).unwrap();
+    let store = open_disk_store(dir.path());
+    let blocks = [
+        payload_block(1, BLOCK),
+        payload_block(2, BLOCK),
+        payload_block(3, BLOCK),
+    ];
+    let saved = replicate_readonly_core(&writer, &store, "saved", &blocks).await;
+    let pending = replicate_readonly_core(&writer, &store, "pending", &blocks).await;
+    let cache = replicate_readonly_core(&writer, &store, "streamed", &blocks).await;
+    writer.close().await;
+
+    let log = store
+        .get(StoreGetOptions::name("former-channel"))
+        .await
+        .unwrap();
+    log.set_user_data("referrer", Some(&[9; 32])).await.unwrap();
+    let size = 3 * BLOCK;
+    let announce = json!({
+        "type": "announce", "id": "film:one", "title": "One", "size": size,
+        "blobs": hex_encode(&saved), "sha256": "ab".repeat(32),
+        "blob": {"blockOffset": 0, "blockLength": 3, "byteOffset": 0, "byteLength": size}
+    });
+    let block = encode_oplog(&mut Oplog::V4(OplogMessageV4 {
+        timestamp: 0,
+        links: vec![],
+        batch: None,
+        views: None,
+        trusted: None,
+        witness: None,
+        approvals: None,
+        optimistic: false,
+        value: Some(announce.to_string().into()),
+        hash: None,
+        weight_hint: None,
+        drift: None,
+    }));
+    if !matches!(list, SavedList::GuestJob | SavedList::BackupOnly) {
+        log.append(&[block]).await.unwrap();
+    }
+    if list == SavedList::SparseLog {
+        log.clear(0, 1).await.unwrap();
+        assert_eq!(log.length(), 1);
+        assert!(log.get_local(0).unwrap().is_none());
+    } else if list == SavedList::TruncatedLog {
+        log.truncate(0, None).await.unwrap();
+        assert_eq!(log.length(), 0);
+        assert!(log.fork() > 0);
+    }
+    log.close();
+    store.close().await;
+
+    let path = dir.path().join("kept-copies.json");
+    match list {
+        SavedList::Intact => std::fs::write(
+            &path,
+            json!([hex_encode(&saved), hex_encode(&pending)]).to_string(),
+        )
+        .unwrap(),
+        SavedList::Empty => std::fs::write(&path, "[]").unwrap(),
+        SavedList::Unreadable => {
+            std::fs::create_dir(&path).unwrap();
+            std::fs::create_dir(dir.path().join("kept-copies.json.bak")).unwrap();
+        }
+        SavedList::BackupOnly => {
+            std::fs::write(&path, "[]").unwrap();
+            std::fs::write(
+                dir.path().join("kept-copies.json.bak"),
+                json!([hex_encode(&saved)]).to_string(),
+            )
+            .unwrap();
+        }
+        SavedList::SparseLog | SavedList::TruncatedLog | SavedList::GuestJob => {}
+    }
+    if !matches!(list, SavedList::TruncatedLog | SavedList::BackupOnly) {
+        std::fs::write(
+            dir.path().join("jobs.json"),
+            json!([{"status":"running","existing":{"blobs":hex_encode(&pending)}}]).to_string(),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.path().join("cache-lru.json"),
+        json!({hex_encode(&saved):1,hex_encode(&pending):2,hex_encode(&cache):3}).to_string(),
+    )
+    .unwrap();
+
+    let store = open_disk_store(dir.path());
+    let mut host = DiskHost::new(dir.path().to_path_buf(), store.clone(), 2_000_000);
+    Arc::get_mut(&mut host.0).unwrap().guest = list == SavedList::GuestJob;
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host,
+        true,
+    )
+    .await
+    .unwrap();
+    let freed = if ceiling {
+        blobs.set_cache_max_bytes(1.0);
+        Ok(blobs.enforce_cache_ceiling(None).await.evicted)
+    } else {
+        blobs.clear_cache(None, None).await.map(|c| c.cleared_bytes)
+    };
+    let mut held = [0; 3];
+    for (count, key) in held.iter_mut().zip([saved, pending, cache]) {
+        let core = store.get(StoreGetOptions::key(key)).await.unwrap();
+        *count = core.count_local(0, 3);
+        core.close();
+    }
+    let path_name = if ceiling { "ceiling" } else { "Clear Cache" };
+    println!(
+        "{list:?} {path_name}: [saved, pending, streamed] [3, 3, 3] -> {held:?}, bytes={freed:?}"
+    );
+    if matches!(
+        list,
+        SavedList::SparseLog
+            | SavedList::TruncatedLog
+            | SavedList::GuestJob
+            | SavedList::BackupOnly
+    ) {
+        assert_eq!(held, [3, 3, 3]);
+        if ceiling {
+            assert_eq!(freed.unwrap(), 0);
+        } else {
+            assert!(freed.unwrap_err().to_string().contains("deleted nothing"));
+        }
+        if list == SavedList::BackupOnly {
+            assert!(blobs.is_kept(&saved));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+        } else {
+            assert!(!path.exists());
+        }
+    } else {
+        assert_eq!(held, [3, 3, 0]);
+        assert_eq!(freed.unwrap(), size as u64);
+        assert!(blobs.is_kept(&saved) && blobs.is_kept(&pending));
+    }
+    store.close().await;
+}
+
+#[tokio::test]
+async fn saved_list_empty_without_backup_ceiling() {
+    saved_list_cleanup(SavedList::Empty, true).await;
+}
+
+#[tokio::test]
+async fn saved_list_empty_without_backup_clear_cache() {
+    saved_list_cleanup(SavedList::Empty, false).await;
+}
+
+#[tokio::test]
+async fn saved_list_read_failure_ceiling() {
+    saved_list_cleanup(SavedList::Unreadable, true).await;
+}
+
+#[tokio::test]
+async fn saved_list_read_failure_clear_cache() {
+    saved_list_cleanup(SavedList::Unreadable, false).await;
+}
+
+#[tokio::test]
+async fn saved_list_incomplete_log_ceiling() {
+    saved_list_cleanup(SavedList::SparseLog, true).await;
+}
+
+#[tokio::test]
+async fn saved_list_incomplete_log_clear_cache() {
+    saved_list_cleanup(SavedList::SparseLog, false).await;
+}
+
+#[tokio::test]
+async fn saved_list_truncated_log_ceiling() {
+    saved_list_cleanup(SavedList::TruncatedLog, true).await;
+}
+
+#[tokio::test]
+async fn saved_list_truncated_log_clear_cache() {
+    saved_list_cleanup(SavedList::TruncatedLog, false).await;
+}
+
+#[tokio::test]
+async fn saved_list_only_the_store_creator_can_start_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("viewer");
+    let options = json!({
+        "storage": storage, "bootstrap": ["127.0.0.1:9"], "guest": true,
+        "worklet": true, "streamServer": false
+    });
+    let first = create_node(options.clone()).await.unwrap();
+    first.clear_cache(None, None).await.unwrap();
+    first.close().await.unwrap();
+    drop(first);
+    for name in ["kept-copies.json", "kept-copies.json.bak"] {
+        std::fs::remove_file(storage.join(name)).unwrap();
+    }
+    let reopened = create_node(options).await.unwrap();
+    let err = reopened.clear_cache(None, None).await.unwrap_err();
+    assert!(err.to_string().contains("deleted nothing"));
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_list_guest_job_and_backup_alone_cannot_authorize_deletion() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::GuestJob, ceiling).await;
+        saved_list_cleanup(SavedList::BackupOnly, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_control_reclaims_only_streamed_blocks() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::Intact, ceiling).await;
+    }
+}
+
 #[tokio::test]
 async fn boot_lru_hydration_counts_and_clears_unindexed_cached_core_and_reclaims_disk_bytes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -324,7 +574,7 @@ async fn boot_lru_hydration_counts_and_clears_unindexed_cached_core_and_reclaims
 
     // Cold-boot Blobs on the existing store with an empty catalog.
     let store2 = open_disk_store(dir.path());
-    let host = DiskHost::new(dir.path().to_path_buf(), store2.clone(), 2_000_000);
+    let host = DiskHost::with_saved_list(dir.path().to_path_buf(), store2.clone(), 2_000_000);
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store2.clone(),
@@ -408,7 +658,7 @@ async fn orphan_readonly_media_core_adopted_and_reclaimed_while_small_and_writab
     let disk_before = db_bytes(dir.path());
 
     let store2 = open_disk_store(dir.path());
-    let host = DiskHost::new(dir.path().to_path_buf(), store2.clone(), 3_000_000);
+    let host = DiskHost::with_saved_list(dir.path().to_path_buf(), store2.clone(), 3_000_000);
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store2.clone(),
@@ -491,7 +741,7 @@ async fn clear_cache_compacts_dead_disk_garbage_even_when_cached_bytes_is_zero()
         "dead .blob files should still occupy >= 4 MiB before compaction: {disk_with_garbage}"
     );
 
-    let host = DiskHost::new(dir.path().to_path_buf(), store.clone(), 4_000_000);
+    let host = DiskHost::with_saved_list(dir.path().to_path_buf(), store.clone(), 4_000_000);
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store.clone(),
@@ -553,7 +803,7 @@ async fn cold_boot_ceiling_evicts_idle_recent_cores_and_reclaims_disk_space() {
 
     let disk_before = db_bytes(dir.path());
     let store2 = open_disk_store(dir.path());
-    let host = DiskHost::new(dir.path().to_path_buf(), store2.clone(), 10_000_000);
+    let host = DiskHost::with_saved_list(dir.path().to_path_buf(), store2.clone(), 10_000_000);
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store2.clone(),
@@ -595,7 +845,7 @@ async fn pinned_downloads_survive_ceiling_and_clear_cache_until_unpinned() {
         replicate_readonly_core(&writer_store, &store, "cache-vid", &cache_blocks).await;
     writer_store.close().await;
 
-    let host = DiskHost::new(dir.path().to_path_buf(), store.clone(), 5_000_000);
+    let host = DiskHost::with_saved_list(dir.path().to_path_buf(), store.clone(), 5_000_000);
     let entry_key = "imdb:tt1111111/writer/pin";
     let size = (pinned_blocks.len() * BLOCK) as u64;
     host.0.announces.lock().unwrap().insert(

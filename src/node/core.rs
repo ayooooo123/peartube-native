@@ -396,6 +396,19 @@ impl AppendAuthority for Authority {
 pub struct Host(Weak<Shared>);
 
 impl BlobHost for Host {
+    fn guest_store(&self) -> bool {
+        self.0.upgrade().is_some_and(|shared| {
+            shared
+                .channel
+                .get()
+                .is_some_and(|channel| channel.is_guest())
+        })
+    }
+
+    fn new_store(&self) -> bool {
+        self.0.upgrade().is_some_and(|shared| shared.storage.is_new)
+    }
+
     fn closing(&self) -> bool {
         self.0
             .upgrade()

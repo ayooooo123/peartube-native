@@ -563,6 +563,7 @@ pub mod core;
 pub mod dht_cache;
 pub mod factory;
 pub mod hash_state;
+mod kept_copies;
 mod key_order;
 pub mod local_db;
 pub mod meta;

@@ -112,6 +112,7 @@ pub fn read_core_stats_from_store(store: &Store, discovery_key: &[u8; 32]) -> Op
 pub struct Storage {
     path: PathBuf,
     store: Corestore,
+    pub(super) is_new: bool,
     worklet: bool,
     mobile_worklet: bool,
 }
@@ -122,8 +123,16 @@ impl Storage {
         // Split large Hypercore replication want ranges into bounded 4096-block chunks.
         hypercore::enable_small_wants(true);
         let path = path.as_ref().to_path_buf();
+        let dir = path.join("corestore");
+        std::fs::create_dir_all(&path)?;
+        // Only this opener's exclusive creation proves an empty store.
+        let is_new = match std::fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e.into()),
+        };
         let store = Corestore::open_with_options(
-            &path.join("corestore"),
+            &dir,
             hypercore::storage::StoreOptions {
                 wal,
                 extra_column_families: vec![LOCAL_DB_CF.to_owned()],
@@ -134,6 +143,7 @@ impl Storage {
         Ok(Self {
             path,
             store,
+            is_new,
             worklet,
             mobile_worklet,
         })

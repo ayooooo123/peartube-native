@@ -49,6 +49,7 @@ use crate::node::api::{
     Published, PutMeta, RechunkResult, StorageGc, SyncResult,
 };
 use crate::node::hash_state::{SHA256_STATE_BYTES, Sha256State, base64_decode};
+use crate::node::kept_copies::{self, KeptCopies};
 use crate::node::storage::{STORE_VERSION, read_core_stats_from_store};
 use crate::protocol::{
     BLOB_BLOCK_SIZE, BlobSize, clean_text, decode_op, format_watch_uri, is_hex64,
@@ -116,7 +117,7 @@ fn hex(bytes: &[u8]) -> String {
     crate::protocol::hex_encode(bytes)
 }
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+pub(super) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
     }
@@ -173,6 +174,7 @@ pub enum BlobsError {
         got: String,
     },
     Closing,
+    KeptUnknown,
     Core(CoreError),
     Store(corestore::Error),
     Bee(hyperbee::Error),
@@ -215,6 +217,10 @@ impl std::fmt::Display for BlobsError {
                 )
             }
             Self::Closing => write!(f, "Node closing"),
+            Self::KeptUnknown => write!(
+                f,
+                "PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute."
+            ),
             Self::Core(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
             Self::Bee(e) => write!(f, "{e}"),
@@ -264,6 +270,12 @@ pub type SendFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = 
 /// What the blob store reads from the node besides the channel: the catalog, the vault's epoch
 /// keys, the storage engine's maintenance calls, the clock and the closing flag.
 pub trait BlobHost: Send + Sync {
+    fn guest_store(&self) -> bool {
+        false
+    }
+    fn new_store(&self) -> bool {
+        false
+    }
     fn closing(&self) -> bool;
     /// Something the app shows changed (the JS `ctx.update()`).
     fn update(&self);
@@ -730,7 +742,8 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// `sourcePeers`: peers that have sent this node verified blocks, forgotten with the peer's
     /// last connection. Only their `peartube/bulk-busy` claims count.
     source_peers: Mutex<HashSet<[u8; 32]>>,
-    kept: Mutex<Vec<[u8; 32]>>,
+    kept: Mutex<KeptCopies>,
+    rebuilding_kept: tokio::sync::Mutex<()>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
@@ -810,6 +823,10 @@ where
             });
         }
         let slot_set: HashSet<[u8; 32]> = slots.iter().map(|s| s.key).collect();
+        let mut kept = KeptCopies::load(&storage);
+        if host.new_store() && !kept.known {
+            kept.settle(&storage, HashSet::new());
+        }
         let inner = Arc::new(Inner {
             store,
             storage,
@@ -825,7 +842,8 @@ where
             warm: Mutex::new(Warm::default()),
             block_counts: Mutex::new(HashMap::new()),
             source_peers: Mutex::new(HashSet::new()),
-            kept: Mutex::new(Vec::new()),
+            kept: Mutex::new(kept),
+            rebuilding_kept: tokio::sync::Mutex::new(()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
@@ -876,7 +894,6 @@ where
             blobs.ensure_block_counter(&session).await;
         }
         blobs.load_lru();
-        blobs.load_kept();
         blobs.load_pins();
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
@@ -908,7 +925,7 @@ where
     }
 
     pub fn is_kept(&self, key: &[u8; 32]) -> bool {
-        lock(&self.inner.kept).contains(key)
+        lock(&self.inner.kept).keys.contains(key)
     }
 
     pub fn is_pinned_key(&self, key: &str) -> bool {
@@ -925,7 +942,7 @@ where
     }
 
     pub fn kept_keys(&self) -> HashSet<[u8; 32]> {
-        lock(&self.inner.kept).iter().copied().collect()
+        lock(&self.inner.kept).keys.clone()
     }
 
     pub fn pinned_blob_keys(&self) -> HashSet<[u8; 32]> {
@@ -993,42 +1010,38 @@ where
         let Some(key) = parse_hex32(hex_key) else {
             return;
         };
-        let mut kept = lock(&self.inner.kept);
-        let has = kept.contains(&key);
-        if has == on {
-            return;
-        }
-        let mut next = kept.clone();
-        if on {
-            next.push(key);
-        } else {
-            next.retain(|k| *k != key);
-        }
-        let list: Vec<Value> = next.iter().map(|k| Value::String(hex(k))).collect();
-        let payload = Value::Array(list).to_string();
-        let path = self.inner.storage.join("kept-copies.json");
-        if write_private_atomic(&path, payload.as_bytes()).is_ok() {
-            *kept = next;
-        }
+        lock(&self.inner.kept).set(&self.inner.storage, key, on);
     }
 
-    fn load_kept(&self) {
-        let path = self.inner.storage.join("kept-copies.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
-            return;
-        };
-        let mut kept = lock(&self.inner.kept);
-        for item in list {
-            if is_hex64(&item)
-                && let Some(key) = parse_hex32(&item)
-                && !kept.contains(&key)
-            {
-                kept.push(key);
-            }
+    async fn settle_kept(&self) -> bool {
+        if lock(&self.inner.kept).known {
+            return true;
         }
+        let _scan = self.inner.rebuilding_kept.lock().await;
+        if lock(&self.inner.kept).known {
+            return true;
+        }
+        if self.inner.host.guest_store() {
+            return false;
+        }
+        let inner = self.inner.clone();
+        let Ok(Some(mut found)) = tokio::task::spawn_blocking(move || {
+            kept_copies::rebuild(inner.store.store(), &inner.storage, || inner.host.closing())
+        })
+        .await
+        else {
+            return false;
+        };
+        if self.inner.host.closing() {
+            return false;
+        }
+        found.retain(|key| !self.is_owned_blob(key));
+        // A log cut short can look exactly like one that never held a save.
+        if found.is_empty() {
+            return false;
+        }
+        lock(&self.inner.kept).settle(&self.inner.storage, found);
+        true
     }
 
     fn load_pins(&self) {
@@ -1082,7 +1095,7 @@ where
 
     /// Total local bytes of non-owned pinned and kept copies ("Saved on device").
     pub fn held_total_bytes(&self) -> u64 {
-        let mut held_keys: HashSet<[u8; 32]> = lock(&self.inner.kept).iter().copied().collect();
+        let mut held_keys = self.kept_keys();
         held_keys.extend(lock(&self.inner.pins).by_blob.keys().copied());
         let cores = lock(&self.inner.cores);
         let ledger = lock(&self.inner.ledger);
@@ -2962,7 +2975,7 @@ where
             let has_local_blobs = {
                 let ledger = lock(&self.inner.ledger);
                 !ledger.owned.is_empty() || ledger.cached.values().any(|meta| meta.blocks > 0)
-            } || !lock(&self.inner.kept).is_empty()
+            } || !lock(&self.inner.kept).keys.is_empty()
                 || !lock(&self.inner.pins).by_blob.is_empty()
                 || self
                     .inner
@@ -3128,7 +3141,11 @@ where
 
     /// Drains spent blocks behind the playhead, oldest first, and reclaims the space once.
     pub async fn evict_behind(&self, key: &[u8; 32], blob: BlobId, opts: EvictOptions) -> u64 {
-        if blob.block_length <= 16 || self.is_owned_blob(key) || self.is_held(key) {
+        if blob.block_length <= 16
+            || self.is_owned_blob(key)
+            || !self.settle_kept().await
+            || self.is_held(key)
+        {
             return 0;
         }
         let _gate = self.hex_gate(*key).lock_owned().await;
@@ -3314,6 +3331,7 @@ where
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
             || self.is_owned_blob(key)
+            || !self.settle_kept().await
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
@@ -3447,8 +3465,15 @@ where
         let _pass = self.inner.ceiling_pass.lock().await;
         let _ = self.hydrate_cached_lru().await;
         let _ = self.adopt_orphan_cores(false).await;
+        let known = self.settle_kept().await;
         let budget = self.cache_max_bytes();
         let mut total = self.cached_total_bytes().await;
+        if !known {
+            return CacheCeiling {
+                evicted: 0,
+                cached_bytes: total,
+            };
+        }
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
         let limit = if budget > 0 {
             match self.cache_floor_bytes() {
@@ -3777,6 +3802,9 @@ where
         key: Option<&str>,
         keep_blobs_hex: Option<[u8; 32]>,
     ) -> Result<CacheCleared, BlobsError> {
+        if !self.settle_kept().await {
+            return Err(BlobsError::KeptUnknown);
+        }
         if let Some(key) = key {
             return self.clear_cache_entry(key).await;
         }

@@ -189,6 +189,7 @@ impl ChannelView for TestChannel {
 #[derive(Default)]
 struct HostState {
     clock: AtomicU64,
+    new_store: bool,
     closing: AtomicBool,
     vault: AtomicBool,
     epoch_key: Mutex<Option<[u8; 32]>>,
@@ -203,8 +204,9 @@ struct HostState {
 struct TestHost(Arc<HostState>);
 
 impl TestHost {
-    fn new(clock: u64) -> Self {
+    fn new(clock: u64, new_store: bool) -> Self {
         let state = HostState {
+            new_store,
             clock: AtomicU64::new(clock),
             ..Default::default()
         };
@@ -230,6 +232,9 @@ impl TestHost {
 }
 
 impl BlobHost for TestHost {
+    fn new_store(&self) -> bool {
+        self.0.new_store
+    }
     fn closing(&self) -> bool {
         self.0.closing.load(Ordering::Acquire)
     }
@@ -367,7 +372,7 @@ async fn harness(primary: [u8; 32], writer: [u8; 32], clock: u64) -> Harness {
     let store = Corestore::open_with_primary_key(dir.path(), primary).expect("corestore");
     let channel = TestChannel::new(primary, writer);
     let swarm = TestSwarm::default();
-    let host = TestHost::new(clock);
+    let host = TestHost::new(clock, true);
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store.clone(),
@@ -1246,7 +1251,7 @@ async fn receiver_evicts_behind_and_drops_future_data_on_a_backward_seek() {
             &vec![data(block_size); blocks as usize],
         )
         .await;
-        let host = TestHost::new(0);
+        let host = TestHost::new(0, true);
         *lock(&host.0.storage) = Some(store.clone());
         let blobs = Blobs::open(
             dir.path().to_owned(),
@@ -1358,6 +1363,7 @@ async fn cache_ceiling_matches_the_app() {
     h.blobs.install_streams(installed);
     h.blobs.set_cache_max_bytes(budget as f64);
     let ceiling = h.blobs.enforce_cache_ceiling(keep).await;
+    assert!(ceiling.evicted > 0, "the fixture must reclaim idle media");
 
     assert_eq!(
         ceiling.evicted,
@@ -1675,7 +1681,13 @@ async fn cold_clear_removes_only_the_selected_title() {
     drop(store);
 
     let store = Corestore::open_with_primary_key(dir.path(), primary).unwrap();
-    let host = TestHost::new(1);
+    // Reopened store: an intact list names neither of the two cached files.
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!(["ef".repeat(32)]).to_string(),
+    )
+    .unwrap();
+    let host = TestHost::new(1, false);
     let entry = serde_json::from_value(json!({
         "type": "announce", "id": "clip:selected", "title": "Selected",
         "size": 4096, "sha256": hex(&[0; 32]), "blobs": hex(&selected),
