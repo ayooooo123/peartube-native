@@ -1033,7 +1033,7 @@ impl CoreNode {
         self.inner.blobs.get().expect("blobs open")
     }
 
-    fn catalog(&self) -> Arc<Catalog> {
+    pub(crate) fn catalog(&self) -> Arc<Catalog> {
         self.inner.catalog.get().cloned().expect("catalog open")
     }
 
@@ -3680,6 +3680,18 @@ impl Node for CoreNode {
 
     fn keep_copy(&self, blobs_hex: &str, on: bool) {
         self.blobs().keep_copy(blobs_hex, on);
+    }
+
+    async fn library_has_blobs(&self, blobs_hex: &str) -> bool {
+        let Some(key) = parse_hex32(blobs_hex) else {
+            return false;
+        };
+        self.catalog().has_local_announce(blobs_hex)
+            || self
+                .blobs()
+                .has_live_blob_reference(&key, None)
+                .await
+                .unwrap_or(true)
     }
 
     #[allow(clippy::too_many_arguments)]

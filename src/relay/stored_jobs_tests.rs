@@ -11,6 +11,7 @@ use super::Relay;
 use crate::acquire::{
     AcquireOptions, Acquirer, HyperHttp, JobFiles, LocalJobFiles, OsRandom, UbitPages,
 };
+use crate::node::Node;
 use crate::node::core::{CoreNode, NodeStreams};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -428,6 +429,117 @@ async fn a_dismissal_that_meets_a_closed_acquirer_keeps_the_job() {
     assert_eq!(listed(addr).await, [FAILED, DONE]);
     assert_eq!(status_of(addr, DONE).await.as_deref(), Some("done"));
     drop(open);
+    relay.shutdown().await;
+}
+
+/// A job that reads the file from the copy in the core `blobs`.
+fn copying(job_id: &str, status: &str, blobs: &str) -> Value {
+    let mut job = job(job_id, status);
+    job["existing"] = json!({
+        "key": null,
+        "size": 4,
+        "sha256": "c".repeat(64),
+        "blobs": blobs,
+        "blob": { "byteOffset": 0, "blockOffset": 0, "blockLength": 1, "byteLength": 4 }
+    });
+    job
+}
+
+/// The cores that `kept-copies.json` holds, in order.
+fn kept(storage: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(storage.join("kept-copies.json")).expect("the kept copies");
+    serde_json::from_str(&text).expect("a JSON list")
+}
+
+async fn wait_for_kept(storage: &Path, expected: &[&str]) {
+    let reached = tokio::time::timeout(Duration::from_secs(10), async {
+        while kept(storage) != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "kept {:?}, not {expected:?}",
+        kept(storage)
+    );
+}
+
+/// The hold on a kept copy is one flag per core, whoever took it. A DELETE of a job that once read a
+/// copy must not drop the hold while a library title or another job still needs that core, or the
+/// next cache clean deletes the only bytes of a saved title. The last job to need a core ends its hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_job_leaves_the_kept_copy_that_a_title_or_another_job_needs() {
+    const UNAPPLIED: &str = "00000000-0000-4000-8000-000000000005";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (saved, unapplied, shared) = ("a".repeat(64), "d".repeat(64), "b".repeat(64));
+    let mut copier = copying(RUNNING, "running", &shared);
+    copier["source"] = json!({ "url": NEVER_FETCHED });
+    let seeded = [
+        copying(FAILED, "failed", &saved),
+        copying(UNAPPLIED, "failed", &unapplied),
+        copying(STALE, "failed", &shared),
+        copier,
+    ];
+    write_jobs(dir.path(), &seeded);
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!([saved, unapplied]).to_string(),
+    )
+    .expect("write kept-copies.json");
+    let relay = Relay::listen(env(dir.path()))
+        .await
+        .expect("the relay listens");
+    relay.start().await.expect("the node opens");
+    let addr = relay.addresses()[0];
+    let node = {
+        let open = relay.0.open.lock().await;
+        open.as_ref().expect("an open node").node.clone()
+    };
+    let title = |id: &str, blobs: &str| {
+        json!({
+            "type": "announce",
+            "id": id,
+            "title": "A saved title",
+            "size": 4,
+            "sha256": "c".repeat(64),
+            "blobs": blobs,
+            "blob": { "byteOffset": 0, "blockOffset": 0, "blockLength": 1, "byteLength": 4 }
+        })
+    };
+    let write = node.append(title("imdb:tt0000001", &saved));
+    tokio::time::timeout(Duration::from_secs(30), write)
+        .await
+        .expect("the title lands within 30 s")
+        .expect("the title is saved");
+    // The channel view does not show this title yet; the catalog lists it from its saved announces.
+    node.catalog()
+        .record_local_announce(&title("imdb:tt0000002", &unapplied));
+    // The running job took its hold on the shared core.
+    wait_for_kept(dir.path(), &[&saved, &unapplied, &shared]).await;
+
+    for id in [FAILED, UNAPPLIED, STALE] {
+        let (status, removed) = request(addr, "DELETE", &format!("/v1/jobs/{id}")).await;
+        assert_eq!((status, removed["status"].as_str()), (200, Some("removed")));
+    }
+    // A release runs after the answer, so the holds must also last a while.
+    for _ in 0..50 {
+        assert_eq!(
+            kept(dir.path()),
+            [saved.as_str(), unapplied.as_str(), shared.as_str()],
+            "a DELETE dropped a hold that another owner needs"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A control: the last job that needs the shared core takes its hold along.
+    let (status, cancelled) = request(addr, "DELETE", &format!("/v1/jobs/{RUNNING}")).await;
+    assert_eq!(
+        (status, cancelled["status"].as_str()),
+        (200, Some("cancelled"))
+    );
+    wait_for_kept(dir.path(), &[&saved, &unapplied]).await;
+    drop(node);
     relay.shutdown().await;
 }
 

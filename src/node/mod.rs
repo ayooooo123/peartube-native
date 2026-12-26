@@ -265,6 +265,11 @@ pub trait Node: Send + Sync + 'static {
         async { 0 }
     }
     fn keep_copy(&self, _blobs: &str, _on: bool) {}
+    /// Whether a title in this node's own library is stored in the core `blobs`. An unreadable
+    /// library answers true, so a caller never gives up a copy that a title may need.
+    fn library_has_blobs(&self, _blobs: &str) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     #[allow(clippy::too_many_arguments)]
     fn copy_existing(
         &self,

@@ -515,6 +515,24 @@ impl Job {
         out
     }
 
+    /// The core this job still refers to while it is unfinished: the one its announce names, else the
+    /// `existing` copy it reads. A done job's core belongs to the library.
+    fn needed_copy(&self) -> Option<&str> {
+        let ended = match self.status {
+            JobStatus::Done | JobStatus::Cancelled | JobStatus::Removed => true,
+            JobStatus::Failed => self.source.is_none(),
+            _ => false,
+        };
+        if ended {
+            return None;
+        }
+        self.announce
+            .as_ref()
+            .or(self.existing.as_ref())?
+            .get("blobs")?
+            .as_str()
+    }
+
     /// `job.retryAt > now`: the wait after a failed announce has not ended.
     fn waits_for_retry(&self, now: u64) -> bool {
         self.retry_at() > now as f64
@@ -1789,6 +1807,8 @@ impl Default for AcquireOptions {
 /// A job's channel write (`joinedWrites` entry): the bounded attempt every caller joins, and its refusal once the
 /// attempt ended with `CHANNEL_NOT_WRITABLE` while the write still runs.
 struct JoinedWrite {
+    /// The core that the announce names. A dismissed job leaves the list, and its write can still land.
+    blobs: Option<String>,
     attempt: Attempt,
     refused: Arc<Mutex<Option<AcquireError>>>,
 }
@@ -1914,6 +1934,39 @@ where
         tokio::spawn(async move {
             let _ = inner.node.drop_store(&store).await;
         });
+    }
+
+    /// [`Self::release_copy`] on its own task, for a cancel that answers at once.
+    fn drop_copy(self: &Arc<Self>, blobs: String) {
+        let inner = self.clone();
+        tokio::spawn(async move { inner.release_copy(&blobs).await });
+    }
+
+    /// Ends the hold on a copied core for a job that will never run again, unless the library or another job
+    /// still needs it. The hold is one flag per core with no owner in it, so `Blobs::is_held` cannot tell the
+    /// ending job's hold from another owner's.
+    async fn release_copy(&self, blobs: &str) {
+        let needed = self.copy_needed(&self.jobs.lock().expect("acquirer jobs"), blobs);
+        if needed || self.node.library_has_blobs(blobs).await {
+            return;
+        }
+        // A job can start on the core during the library read. It is listed before it takes its hold, so this
+        // lock either shows the job or lets it take the hold after the release.
+        let jobs = self.jobs.lock().expect("acquirer jobs");
+        if !self.copy_needed(&jobs, blobs) {
+            self.node.keep_copy(blobs, false);
+        }
+    }
+
+    /// Whether an unfinished job, or an announce still being written, refers to the core `blobs`.
+    fn copy_needed(&self, jobs: &[Job], blobs: &str) -> bool {
+        jobs.iter().any(|job| job.needed_copy() == Some(blobs))
+            || self
+                .writes
+                .lock()
+                .expect("acquirer writes")
+                .values()
+                .any(|write| write.blobs.as_deref() == Some(blobs))
     }
 
     /// Start every job that fits. The synchronous head of the app's `run` (durable store, status, error) happens
@@ -2122,6 +2175,7 @@ where
                 }
                 None => {
                     let node = self.node.clone();
+                    let blobs = op.get("blobs").and_then(Value::as_str).map(str::to_owned);
                     let task =
                         tokio::spawn(async move { node.append_within(op, UNADMITTED_WAIT).await });
                     let attempt: Attempt = async move {
@@ -2134,6 +2188,7 @@ where
                     writes.insert(
                         id.to_owned(),
                         JoinedWrite {
+                            blobs,
                             attempt: attempt.clone(),
                             refused: refused.clone(),
                         },
@@ -2559,7 +2614,7 @@ where
                 && let Some(existing) = &job.existing
                 && let Some(blobs) = existing.get("blobs").and_then(Value::as_str)
             {
-                self.node.keep_copy(blobs, false);
+                self.release_copy(blobs).await;
             }
         }
         if closed
@@ -2844,7 +2899,7 @@ where
                 inner.drop_core(store);
             }
             if let Some(blobs) = drop_existing {
-                inner.node.keep_copy(&blobs, false);
+                inner.drop_copy(blobs);
             }
             diagnostics::event(
                 Level::Info,
@@ -2884,7 +2939,7 @@ where
                     .and_then(|e| e.get("blobs"))
                     .and_then(Value::as_str)
                 {
-                    inner.node.keep_copy(blobs, false);
+                    inner.drop_copy(blobs.to_owned());
                 }
             }
             return Ok(Some(removed.public_json()));
