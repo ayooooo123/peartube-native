@@ -108,7 +108,7 @@ const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 /// compaction.
 const COPY_FREE_MARGIN: u64 = 512 * 1024 * 1024;
 
-/// Maximum local writer oplog blocks scanned when checking a changed legacy v2 marker.
+/// Maximum local writer oplog blocks scanned when upgrading a released v2 marker.
 const MAX_V2_LOG_BLOCKS: u64 = 100_000;
 
 /// One regular file entry inside `<old>/corestore` for the cross-engine store stamp.
@@ -272,22 +272,8 @@ impl Marker {
                 marker.finished = true;
             }
         } else if number("version") == Some(2) && unmigrated == Some(0) {
-            let saved_at = number("at").filter(|at| *at <= MAX_SAFE_INTEGER);
-            let unchanged = matches!(
-                (saved_at, read_store_stamp(dir)),
-                (Some(at), Some(stamp)) if stamp.max_mtime_ms <= at as i64
-            );
-            if unchanged {
-                marker.result = Some(CopyResult {
-                    copied: number("copied").unwrap_or(0),
-                    locked: number("locked").unwrap_or(0),
-                    unmigrated: 0,
-                    missing: rows("missing").cloned().unwrap_or_default(),
-                });
-                marker.finished = true;
-            } else {
-                marker.legacy_v2 = true;
-            }
+            // A late save can have an mtime at or before `at`. Check the local log once before upgrading.
+            marker.legacy_v2 = true;
         }
         marker
     }
@@ -1408,13 +1394,13 @@ struct OldTitles {
     plan: Vec<PlannedCopy>,
     /// Retryable titles (`incomplete` or `checksum`) that could not be copied on this pass.
     missing: Vec<(String, Value)>,
-    /// Titles from a changed v2 marker whose history could not be proven (`unknown`).
+    /// Titles from a released v2 folder whose history could not be proven (`unknown`).
     unknown: Vec<(String, Value)>,
     /// Channels with a title that stays only in the old folder.
     unclean: HashSet<[u8; 32]>,
-    /// Complete active-channel oplog announce fingerprints when rescanning a changed v2 marker.
+    /// Complete active-channel oplog announce fingerprints when upgrading a released v2 marker.
     known_history: Option<HashSet<String>>,
-    /// True when rescanning a changed v2 marker whose local active-channel log is incomplete.
+    /// True when upgrading a released v2 marker whose local active-channel log is incomplete.
     v2_unknown: bool,
     locked: u64,
     skipped: u64,
@@ -2144,14 +2130,13 @@ mod tests {
         }
         std::fs::create_dir_all(&empty).expect("empty dir");
         let primary = "ab".repeat(32);
-        // A valid version-2 marker for *this* destination whose store has not changed since `at`
-        // excuses the dir from a fresh scan.
+        // Only a finished marker for this destination with a matching stamp skips the scan.
         std::fs::write(
             marked.join(format!(".migrated-to-{}", "ab".repeat(8))),
             serde_json::json!({
-                "version": 2,
+                "version": 3,
                 "to": primary,
-                "at": 9007199254740000_u64,
+                "store": read_store_stamp(&marked).expect("store stamp").hash,
                 "locked": 0,
                 "holdsActive": false,
                 "unmigrated": 0
@@ -2180,7 +2165,8 @@ mod tests {
         std::fs::write(
             wrong.join(format!(".migrated-to-{}", "ab".repeat(8))),
             serde_json::json!({
-                "version": 2, "to": "cd".repeat(32), "locked": 0, "holdsActive": false,
+                "version": 3, "to": "cd".repeat(32), "locked": 0, "holdsActive": false,
+                "store": read_store_stamp(&wrong).expect("store stamp").hash,
                 "unmigrated": 0
             })
             .to_string(),
@@ -2256,7 +2242,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_marker_requires_version_2_and_destination() {
+    fn migration_marker_requires_matching_v3_stamp_and_destination() {
         let dir = tempfile::tempdir().expect("tempdir");
         let primary = "ab".repeat(32);
         let marker = dir.path().join(format!(".migrated-to-{}", "ab".repeat(8)));
@@ -2276,7 +2262,7 @@ mod tests {
         assert!(finished().is_none());
         assert!(Marker::read(dir.path(), &primary).legacy_v2);
 
-        // A version=2 marker with `at` covering an unchanged store is trusted.
+        // Even when every mtime predates `at`, v2 needs one scan using the local log.
         std::fs::create_dir_all(dir.path().join("corestore")).expect("corestore dir");
         std::fs::write(
             &marker,
@@ -2284,7 +2270,8 @@ mod tests {
                 .to_string(),
         )
         .expect("write unchanged v2 marker");
-        assert_eq!(finished().map(|result| result.locked), Some(1));
+        let released = Marker::read(dir.path(), &primary);
+        assert!(released.legacy_v2 && !released.finished && released.result.is_none());
 
         // A version=3 marker with matching store stamp is trusted.
         let store_hash = read_store_stamp(dir.path()).expect("stamp").hash;

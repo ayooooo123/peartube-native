@@ -5676,93 +5676,126 @@ async fn refused_marker_write_keeps_deleted_titles_gone_and_retries_incomplete()
     owner.close().await.expect("close 2");
 }
 
-/// Released v2 marker: store changed after `at`, complete active channel oplog copies late title
-/// without resurrecting a deleted title; incomplete local oplog never resurrects either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn released_v2_late_save_with_equal_mtime_upgrades_once() {
+    check_v2_late_save(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn released_v2_late_save_after_clock_rollback_upgrades_once() {
+    check_v2_late_save(60_000).await;
+}
+
+async fn check_v2_late_save(offset: i64) {
+    use peartube_native::node::migrate::read_store_stamp;
+    use sha2::{Digest, Sha256};
+    let del_id = "imdb:tt9400028";
+    let late_id = "imdb:tt9400029";
+    let late_bytes = b"late-v2-rust-title-bytes".repeat(64);
+    let late_hash = local_hex(Sha256::digest(&late_bytes));
+    let (old, _) = old_folder(del_id, &[]).await;
+    let owner_dir = tempfile::tempdir().expect("owner");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    let primary = owner.status().await.channel;
+    let marker_path = old.path().join(format!(
+        ".migrated-to-{}",
+        primary.get(..16).expect("prefix")
+    ));
+    assert_eq!(
+        owner
+            .reclaim_legacy_storage(vec![storage(old.path())], None)
+            .await
+            .expect("initial")
+            .migrated,
+        1
+    );
+    remove_title(&owner, del_id).await;
+    owner.close().await.expect("close 1");
+
+    let late_bytes_c = late_bytes.clone();
+    in_old_guest(old.path(), |node| async move {
+        let op = node
+            .put(
+                PutMeta {
+                    id: late_id.to_owned(),
+                    title: "Late V2 Rust".to_owned(),
+                    private_entry: None,
+                    epoch: None,
+                    store: None,
+                    expected_size: None,
+                    extra: serde_json::Map::new(),
+                },
+                NodeSource::bytes(late_bytes_c),
+            )
+            .await
+            .expect("put late");
+        node.channel()
+            .append(serde_json::to_value(&op).expect("json"))
+            .await
+            .expect("append late");
+    })
+    .await;
+
+    // Use the closed store's actual timestamp, even on coarse filesystems.
+    let at = read_store_stamp(old.path())
+        .expect("late stamp")
+        .max_mtime_ms
+        + offset;
+    std::fs::write(
+        &marker_path,
+        json!({
+            "version": 2, "to": primary, "at": at, "copied": 1, "locked": 0,
+            "holdsActive": false, "unmigrated": 0
+        })
+        .to_string(),
+    )
+    .expect("v2 marker");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    let r = owner
+        .reclaim_legacy_storage(vec![storage(old.path())], None)
+        .await
+        .expect("v2 rescan");
+    assert_eq!(r.migrated, 1);
+    assert_eq!(
+        count_title(&owner, del_id).await,
+        0,
+        "deleted title stays gone"
+    );
+    let (got, sha) = read_title_bytes(&owner, late_id).await;
+    assert_eq!(got, late_bytes);
+    assert_eq!(sha, late_hash);
+    let m: Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path).expect("m")).expect("m json");
+    assert_eq!(m["version"], json!(3));
+    assert_eq!(m["unmigrated"], json!(0));
+    assert_eq!(
+        m["store"],
+        read_store_stamp(old.path()).expect("stamp").hash
+    );
+    owner.close().await.expect("close 2");
+
+    // A rescan would read the broken identity and report a failure.
+    std::fs::write(old.path().join("identity.json"), "{").expect("break identity");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    owner
+        .migrate_local_library(MigrateOptions {
+            legacy_dirs: vec![storage(old.path())],
+            ..Default::default()
+        })
+        .await
+        .expect("skip unchanged v3 store");
+    assert_eq!(count_title(&owner, del_id).await, 0);
+    assert_eq!(count_title(&owner, late_id).await, 1);
+    owner.close().await.expect("close 3");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn released_v2_marker_uses_active_oplog_and_never_resurrects_deleted_titles() {
     use corestore::{Corestore, GetOptions as StoreGetOptions};
-    use sha2::{Digest, Sha256};
 
-    // Case 1: complete local channel log -> late title copied, deleted title stays gone.
-    {
-        let del_id = "imdb:tt9400028";
-        let late_id = "imdb:tt9400029";
-        let late_bytes = b"late-v2-rust-title-bytes".repeat(64);
-        let late_hash = local_hex(Sha256::digest(&late_bytes));
-        let (old, _) = old_folder(del_id, &[]).await;
-        let owner_dir = tempfile::tempdir().expect("owner");
-        let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
-        let primary = owner.status().await.channel;
-        let marker_path = old.path().join(format!(
-            ".migrated-to-{}",
-            primary.get(..16).expect("prefix")
-        ));
-        assert_eq!(
-            owner
-                .reclaim_legacy_storage(vec![storage(old.path())], None)
-                .await
-                .expect("initial")
-                .migrated,
-            1
-        );
-        remove_title(&owner, del_id).await;
-        std::fs::write(
-            &marker_path,
-            json!({
-                "version": 2, "to": primary, "at": 1, "copied": 1, "locked": 0,
-                "holdsActive": false, "unmigrated": 0
-            })
-            .to_string(),
-        )
-        .expect("v2 marker");
-        owner.close().await.expect("close 1");
+    check_v2_late_save(-1).await;
 
-        let late_bytes_c = late_bytes.clone();
-        in_old_guest(old.path(), |node| async move {
-            let op = node
-                .put(
-                    PutMeta {
-                        id: late_id.to_owned(),
-                        title: "Late V2 Rust".to_owned(),
-                        private_entry: None,
-                        epoch: None,
-                        store: None,
-                        expected_size: None,
-                        extra: serde_json::Map::new(),
-                    },
-                    NodeSource::bytes(late_bytes_c),
-                )
-                .await
-                .expect("put late");
-            node.channel()
-                .append(serde_json::to_value(&op).expect("json"))
-                .await
-                .expect("append late");
-        })
-        .await;
-
-        let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
-        let r = owner
-            .reclaim_legacy_storage(vec![storage(old.path())], None)
-            .await
-            .expect("v2 rescan");
-        assert_eq!(r.migrated, 1);
-        assert_eq!(
-            count_title(&owner, del_id).await,
-            0,
-            "deleted title stays gone"
-        );
-        let (got, sha) = read_title_bytes(&owner, late_id).await;
-        assert_eq!(got, late_bytes);
-        assert_eq!(sha, late_hash);
-        let m: Value = serde_json::from_str(&std::fs::read_to_string(&marker_path).expect("m"))
-            .expect("m json");
-        assert_eq!(m["version"], json!(3));
-        assert!(m["store"].as_str().is_some_and(|s| s.len() == 64));
-        owner.close().await.expect("close 2");
-    }
-
-    // Case 2: incomplete local channel log -> unknown titles never listed, named once, no loop.
+    // Incomplete local channel log -> unknown titles never listed, named once, no loop.
     {
         let del_id = "imdb:tt9400030";
         let late_id = "imdb:tt9400031";

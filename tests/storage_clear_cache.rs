@@ -946,13 +946,23 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     let primary = node.status().await.channel;
     let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
 
-    let marker = |locked: u64, holds_active: bool| {
-        json!({"version":2,"to":primary,"at":9007199254740000_u64,"copied":0,"locked":locked,"holdsActive":holds_active,"unmigrated":0})
-            .to_string()
-    };
-    std::fs::write(valid_dir.join(&marker_name), marker(0, false)).expect("valid marker");
-    std::fs::write(holds_active.join(&marker_name), marker(0, true)).expect("holdsActive marker");
-    std::fs::write(locked_dir.join(&marker_name), marker(3, false)).expect("locked marker");
+    let mut markers = Vec::new();
+    for (dir, locked, holds_active) in [
+        (&valid_dir, 0, false),
+        (&holds_active, 0, true),
+        (&locked_dir, 3, false),
+    ] {
+        let store = peartube_native::node::migrate::read_store_stamp(dir)
+            .expect("store stamp")
+            .hash;
+        let marker = json!({
+            "version": 3, "to": primary, "store": store, "copied": 0, "locked": locked,
+            "holdsActive": holds_active, "unmigrated": 0
+        })
+        .to_string();
+        std::fs::write(dir.join(&marker_name), &marker).expect("finished marker");
+        markers.push((dir, marker));
+    }
 
     let res = node
         .reclaim_legacy_storage(
@@ -980,14 +990,10 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     assert!(locked_dir.exists(), "locked dir must survive");
 
     // Each marker proves a finished copy, so no folder is scanned again and no marker is rewritten.
-    for (dir, locked, holds_active) in [
-        (&valid_dir, 0, false),
-        (&holds_active, 0, true),
-        (&locked_dir, 3, false),
-    ] {
+    for (dir, marker) in markers {
         assert_eq!(
             std::fs::read_to_string(dir.join(&marker_name)).expect("marker stays"),
-            marker(locked, holds_active),
+            marker,
             "{}: a finished marker is not written again",
             dir.display()
         );
