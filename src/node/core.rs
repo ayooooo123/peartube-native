@@ -976,9 +976,10 @@ impl CoreNode {
         (gate, detach)
     }
 
-    /// The HTTP blob server served a viewer within the last 3 s.
+    /// The HTTP blob server served a viewer within the last 3 s, or still streams to one.
     fn viewing_now(&self) -> bool {
         now_ms().saturating_sub(self.blobs().last_http_view_at()) < 3_000
+            || self.blobs().http_streaming()
     }
 
     /// Resolves a P2P blob core for direct HRPC `MediaSession` playback.
