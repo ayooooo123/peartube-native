@@ -79,12 +79,13 @@ struct MockUnifiedNode {
 
 async fn wait_for_publish(node: &MockUnifiedNode) {
     // On timeout, let the caller's assertion report the missing publish.
-    let _ = tokio::time::timeout(TEST_TIMEOUT, async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         while lock(&node.published_magnets).is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await;
+    .await
+    .ok();
 }
 
 impl ExternalNode for MockUnifiedNode {
