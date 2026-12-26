@@ -850,26 +850,36 @@ impl CatalogService {
         let ours = done.clone();
         tokio::spawn(async move {
             let index = match node.search(None, SearchOptions::default()).await {
-                Ok(entries) => {
-                    let index = Arc::new(library_index(&entries));
-                    *lock(&state.cache) = Some(CachedLibraryIndex {
-                        node_id,
-                        at: Instant::now(),
-                        index: Arc::clone(&index),
-                    });
-                    index
-                }
+                Ok(entries) => Some(Arc::new(library_index(&entries))),
                 // A failed listing must not erase the last good index: leave the cache alone, and
                 // clear the listing slot below so a later search lists again.
-                Err(_) => LibraryIndex::default(),
+                Err(_) => None,
             };
-            {
+            // Whether this listing still owns the node is decided under the listing lock alone,
+            // and the cache is written under its own lock afterwards, so the two locks are never
+            // nested and the cache -> listing order holds everywhere.
+            let current = {
                 let mut listing = lock(&state.listing);
                 if listing.as_ref().is_some_and(|l| l.done.same_channel(&ours)) {
                     *listing = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            // Only the listing that still owns the node publishes into the cache: a slow listing
+            // for a node the caller has already left must not overwrite the index of the node
+            // that replaced it.
+            if current {
+                if let Some(index) = &index {
+                    *lock(&state.cache) = Some(CachedLibraryIndex {
+                        node_id,
+                        at: Instant::now(),
+                        index: Arc::clone(index),
+                    });
                 }
             }
-            tx.send_replace(Some(index));
+            tx.send_replace(Some(index.unwrap_or_default()));
         });
         Some((done, started))
     }
@@ -2410,6 +2420,77 @@ mod tests {
         .expect("badges from the finished listing");
         assert!(badged.items[1].saved_locally);
         assert_eq!(badged.items[1].library_copies, 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_lost_its_node_does_not_evict_the_node_that_replaced_it() {
+        let (cinemeta, _answered, handle) = delayed_cinemeta().await;
+        // A's listing waits for its release, as one with an unreachable followed channel does.
+        let (a_release, a_released) = tokio::sync::watch::channel(false);
+        let a = Arc::new(StalledListingNode {
+            entries: vec![mk_entry("imdb:tt0000001:s01e01", true)],
+            release: a_released,
+            search_calls: AtomicUsize::new(0),
+        });
+        // B answers at once, so its index reaches the cache while A is still stuck.
+        let (_b_release, b_released) = tokio::sync::watch::channel(true);
+        let b = Arc::new(StalledListingNode {
+            entries: vec![mk_entry("imdb:tt0000002:s01e01", true)],
+            release: b_released,
+            search_calls: AtomicUsize::new(0),
+        });
+        let current: Arc<Mutex<Arc<dyn ExternalNode>>> = Arc::new(Mutex::new(a.clone()));
+        let getter = Arc::clone(&current);
+        let svc = CatalogService::new(true)
+            .with_node_getter(Arc::new(move || Some(Arc::clone(&lock(&getter)))));
+        let settings = StaticSettings {
+            cinemeta,
+            p2p_only: false,
+        };
+        let query = || CatalogBrowseQuery {
+            media_type: "series".to_owned(),
+            query: "waltons".to_owned(),
+            ..Default::default()
+        };
+
+        // A's listing starts and stalls.
+        let _ = svc.browse(query(), Some(a.as_ref()), &settings).await;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while lock(&svc.library_index.listing).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("A's listing registers");
+
+        // The caller moves to B, whose listing finishes and fills the cache.
+        *lock(&current) = b.clone();
+        let _ = svc.browse(query(), Some(b.as_ref()), &settings).await;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while svc.fresh_library_index(node_identity(b.as_ref())).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("B's index reaches the cache");
+
+        // A's stalled listing finishes after B's. It no longer owns the node, so it must not
+        // overwrite the index that B published.
+        a_release.send_replace(true);
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while a.search_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("A's listing runs");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            svc.fresh_library_index(node_identity(b.as_ref())).is_some(),
+            "a listing that lost its node must not evict the node that replaced it"
+        );
 
         handle.abort();
     }
