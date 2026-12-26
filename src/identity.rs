@@ -2345,7 +2345,10 @@ mod tests {
         assert!(opened.id_vault().is_none());
         std::fs::remove_dir(&file).expect("unblock marker");
         std::fs::rename(saved, &file).expect("restore original");
-        opened.unlock_vault(&creds).expect("retry");
+        // The invalid file blocked writes. Reopening validates the restored identity.
+        drop(opened);
+        let mut recovered = Identity::new(context(dir.path())).expect("reopen");
+        recovered.unlock_vault(&creds).expect("retry");
         assert_eq!(identity_json(dir.path())["masterSeed"], "");
     }
 
