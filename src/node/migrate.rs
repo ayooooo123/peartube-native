@@ -1529,7 +1529,7 @@ async fn copy_old_titles(
         unmigrated: missing.len() as u64,
         missing,
     });
-    save_marker_or_history(&marker, shared.storage.path(), &marker.titles, &[])?;
+    save_marker_or_history(marker, shared.storage.path(), &marker.titles, &[])?;
     report.complete = true;
     channels.retain(|key| !found.unclean.contains(key));
     report.failed_channels.extend(found.unclean);

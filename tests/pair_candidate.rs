@@ -3839,8 +3839,53 @@ async fn a_same_store_channel_with_an_uncopied_entry_keeps_its_follow() {
     }
 }
 
-/// The app's `migrate.js` at 6524efcea7: a plan with nothing to copy still writes the marker, so a
-/// title that is in the library but not in the marker is not lost when the write is refused.
+/// The user deletes a title while the old folder refuses its marker: the title must not come back,
+/// whether this run copied it or the library held it before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_title_deleted_after_a_refused_marker_write_stays_deleted() {
+    for held_before in [false, true] {
+        let (old, _) = old_folder("imdb:tt9400005", &[]).await;
+        let owner_dir = tempfile::tempdir().expect("owner");
+        let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+        let primary = owner.status().await.channel;
+        let marker = old.path().join(format!(
+            ".migrated-to-{}",
+            primary.get(..16).expect("prefix")
+        ));
+        let options = || MigrateOptions {
+            legacy_dirs: vec![storage(old.path())],
+            cleanup_ghosts: true,
+            force: false,
+        };
+        if held_before {
+            let copy = owner.migrate_local_library(options()).await.expect("copy");
+            assert_eq!(copy.copied, 1, "{copy:?}");
+            std::fs::remove_file(&marker).expect("drop the marker");
+        }
+        // A directory sits where the marker file goes.
+        std::fs::create_dir_all(&marker).expect("marker dir");
+        for (run, expected) in [1, 0, 0].into_iter().enumerate() {
+            let res = owner.migrate_local_library(options()).await;
+            assert!(res.is_err(), "the marker write is refused: {res:?}");
+            let rows = owner
+                .search(Some("imdb:tt9400005"), SearchOptions::default())
+                .await
+                .expect("search");
+            assert_eq!(
+                rows.len(),
+                expected,
+                "held before: {held_before}, run {run}: {rows:?}"
+            );
+            for film in rows {
+                owner.remove(&film.key).await.expect("remove");
+            }
+        }
+        owner.close().await.expect("close owner");
+    }
+}
+
+/// App #1056: a plan with nothing to copy still writes the marker, so a title that is in the
+/// library but not in the marker is not lost when the write is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_copy_plan_still_keeps_the_history_when_the_marker_write_is_refused() {
     let (old, _key) = followed_store(2).await;
