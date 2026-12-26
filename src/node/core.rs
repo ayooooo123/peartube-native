@@ -681,8 +681,6 @@ pub struct Shared {
     account_unused: AtomicBool,
     account_status: Mutex<crate::identity::AccountStatus>,
     pub founded_key: Mutex<String>,
-    /// `seedIsNew()` of the active vault. Written and read under the `vault` lock.
-    seed_is_new: AtomicBool,
     pub access_keys: Mutex<Map<String, Value>>,
     pub handle: ChannelHandle,
     pub changes: Mutex<Option<watch::Sender<u64>>>,
@@ -782,8 +780,6 @@ impl Shared {
             old.zeroize();
         }
         *slot = next;
-        self.seed_is_new
-            .store(identity.seed_is_new(), Ordering::Release);
         self.vault_locked
             .store(identity.is_vault_locked(), Ordering::Release);
         self.account_unused
@@ -1822,7 +1818,6 @@ async fn open_node(
         account_status: Mutex::default(),
         vault_keys_held: AtomicBool::new(false),
         founded_key: Mutex::new(String::new()),
-        seed_is_new: AtomicBool::new(false),
         access_keys: Mutex::new(Map::new()),
         handle: handle.clone(),
         changes: Mutex::new(None),
@@ -1946,10 +1941,12 @@ async fn open_node(
                 .find(|key| !key.is_empty())
                 .and_then(parse_hex32);
             }
-            deferred = target_key.is_some()
-                && target_key == parse_hex32(&meta.channel_key)
+            if let Some(key) = target_key
                 && identity.new_channel_key() == meta.channel_key
-                && !founder::holds_blocks(shared.storage.store(), &meta.channel_key).await?;
+                && Some(key) == parse_hex32(&meta.channel_key)
+            {
+                deferred = !founder::has_core(shared.storage.store(), &key)?;
+            }
         } else if target_key.is_none() {
             target_key = identity
                 .ensure_vault()
@@ -2644,16 +2641,10 @@ impl AccountHost for AccountHostImpl {
             };
             // Never through `identity`: a seed switch can hold that lock while it waits for the
             // account.
-            let active = {
-                let vault = lock(&shared.vault);
-                vault.as_ref().map(|vault| {
-                    (
-                        vault.channel_key.clone(),
-                        shared.seed_is_new.load(Ordering::Acquire),
-                    )
-                })
-            };
-            let Some((channel_key, seed_is_new)) = active else {
+            let active = lock(&shared.vault)
+                .as_ref()
+                .map(|vault| vault.channel_key.clone());
+            let Some(channel_key) = active else {
                 return Ok(false);
             };
             if let Some(channel) = shared.channel.get()
@@ -2661,11 +2652,8 @@ impl AccountHost for AccountHostImpl {
             {
                 return Ok(channel.created_here());
             }
-            if seed_is_new {
-                return Ok(true);
-            }
-            // The same answer `create_node` takes from the store: a store that joined the base
-            // signs no genesis, so `signs_genesis` is what "created here" means.
+            // When following a tracker the account's own channel may not exist yet.
+            // Only the store's prior decision counts, not an unverified `newChannel`.
             founder::store_signs_genesis(
                 shared.storage.store(),
                 &founder::channel_namespaces(&channel_key),
@@ -2673,7 +2661,7 @@ impl AccountHost for AccountHostImpl {
                 std::future::ready(Ok(true)),
             )
             .await
-            .map(|opened| opened.signs_genesis)
+            .map(|opened| opened.signs_genesis || opened.founding)
         })
     }
 

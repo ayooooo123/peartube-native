@@ -1385,8 +1385,8 @@ impl<C: Channel> Identity<C> {
         self.current_seed_hex = std::mem::take(&mut *next_seed);
         self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
         load_access_map(&mut self.access_keys, payload.get("accessKeys"));
-        // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
-        if payload.get("mnemonic").is_some_and(js_truthy) {
+        // A locked by-key open can discard a stale newChannel but cannot persist it until now.
+        if self.dirty || payload.get("mnemonic").is_some_and(js_truthy) {
             let _ = self.save_identity();
         }
         let pending = self

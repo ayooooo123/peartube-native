@@ -43,14 +43,16 @@ pub(super) fn channel_namespaces(key_hex: &str) -> Vec<String> {
     ]
 }
 
-/// Opens the log `key` only when the store has it: a probe must not create it, because a core
-/// created by key never learns its signer.
-async fn open_stored(store: &Corestore, key: [u8; 32]) -> Result<Option<Session>, String> {
-    let stored = store
+/// An empty core still exists. Never create a missing one by probing it with `get`.
+pub(super) fn has_core(store: &Corestore, key: &[u8; 32]) -> Result<bool, String> {
+    store
         .storage()
-        .has_core(&crypto::discovery_key(&key))
-        .map_err(text)?;
-    if !stored {
+        .has_core(&crypto::discovery_key(key))
+        .map_err(text)
+}
+
+async fn open_stored(store: &Corestore, key: [u8; 32]) -> Result<Option<Session>, String> {
+    if !has_core(store, &key)? {
         return Ok(None);
     }
     let mut opts = GetOptions::key(key);
@@ -81,8 +83,8 @@ const UNOPENED: StoreGenesis = StoreGenesis {
 /// store that joined the base records its own log there instead.
 ///
 /// Opening as the creator also replaced the record of a linked device's own log, so such a store is
-/// repaired here: an own log that refers to this base outranks the record, unless this store founded
-/// the base (`CREATED`). When nothing is proven, the base opens by key with an own log: that can
+/// repaired here: an own log that refers to this base outranks a conflicting creator record.
+/// When nothing is proven, the base opens by key with an own log: that can
 /// never fork, and it waits until the base admits it.
 ///
 /// `store` is the root corestore. `unproven` decides for a store that wrote in the genesis core and
@@ -97,8 +99,8 @@ pub(super) async fn store_signs_genesis(
     let Some(genesis) = open_stored(store, key).await? else {
         let logs = own_logs(store, namespaces, &key).await?;
         return Ok(StoreGenesis {
-            joined: logs.joined.is_some() && !logs.founding,
-            founding: logs.founding,
+            joined: logs.joined.is_some(),
+            founding: logs.founding && logs.joined.is_none(),
             ..UNOPENED
         });
     };
@@ -114,12 +116,6 @@ async fn signs_or_repair(
     genesis: &Session,
     unproven: impl Future<Output = Result<bool, String>> + Send,
 ) -> Result<StoreGenesis, String> {
-    if genesis.user_data(CREATED).map_err(text)?.is_some() {
-        return Ok(StoreGenesis {
-            signs_genesis: true,
-            ..UNOPENED
-        });
-    }
     let logs = own_logs(store, namespaces, key).await?;
     let local = genesis.user_data(LOCAL).map_err(text)?;
     let legacy = genesis.user_data("autobase/local").map_err(text)?;
@@ -129,18 +125,27 @@ async fn signs_or_repair(
         .into_iter()
         .flatten()
         .find(|writer| *writer != key);
-    let evidence = logs.joined.is_some() || other.is_some() || !genesis.writable();
-    if recorded.is_some_and(|writer| writer != key) || (recorded.is_none() && !genesis.writable()) {
+    let writable = genesis.writable();
+    let evidence = logs.joined.is_some() || other.is_some() || !writable;
+    if recorded.is_some_and(|writer| writer != key) || (recorded.is_none() && !writable) {
+        // Only a durable decision that predates an empty by-key open can authorize recovery.
+        let recover = logs.founding && genesis.length() == 0;
         return Ok(StoreGenesis {
-            joined: !logs.founding,
-            founding: logs.founding,
+            joined: !recover,
+            founding: recover,
             ..UNOPENED
         });
     }
-    if local.is_none() && legacy.is_some() && !evidence {
+    if logs.founding && !writable && genesis.length() == 0 {
+        // A signerless self-pointer is neither a usable signer nor a by-key recovery target.
         return Ok(UNOPENED);
     }
-    if logs.founding || (local.is_some() && !evidence && genesis.length() > 0 && unproven.await?) {
+    if !evidence
+        && (logs.founding
+            || (local.is_some()
+                && (genesis.user_data(CREATED).map_err(text)?.is_some()
+                    || (genesis.length() > 0 && unproven.await?))))
+    {
         return Ok(StoreGenesis {
             signs_genesis: true,
             founding: logs.founding,
@@ -257,24 +262,21 @@ async fn record_new_channel<C: crate::identity::Channel>(
     if hex.is_empty() {
         return Ok(());
     }
-    let names = channel_namespaces(hex);
-    let opened = store_signs_genesis(store, &names, hex, std::future::ready(Ok(true))).await?;
-    if opened.joined {
+    let key = parse_key(hex)?;
+    if has_core(store, &key)? {
+        // An existing bootstrap must stand on its own store records, never a settings mark.
         identity.drop_new_channel();
-    } else if !opened.founding && !holds_blocks(store, hex).await? {
-        let key = parse_key(hex)?;
-        if store
-            .storage()
-            .has_core(&crypto::discovery_key(&key))
-            .map_err(text)?
-        {
-            identity.drop_new_channel();
-        } else {
-            let log = own_log(&store.namespace(&names[0])).await?;
-            let saved = log.set_user_data(FOUNDING, Some(&key)).await.map_err(text);
-            log.close();
-            saved?;
-        }
+        return Ok(());
+    }
+    let names = channel_namespaces(hex);
+    let logs = own_logs(store, &names, &key).await?;
+    if logs.joined.is_some() {
+        identity.drop_new_channel();
+    } else if !logs.founding {
+        let log = own_log(&store.namespace(&names[0])).await?;
+        let saved = log.set_user_data(FOUNDING, Some(&key)).await.map_err(text);
+        log.close();
+        saved?;
     }
     Ok(())
 }
