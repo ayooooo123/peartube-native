@@ -5133,6 +5133,18 @@ mod tests {
         let booted = channel.booted().expect("booted");
         assert!(!node.channel_ready());
         assert!(!unlocks.has_changed().expect("subscribed"));
+        let movie = || BlobPutMeta {
+            id: "imdb:tt0920008".to_owned(),
+            title: "First upload".to_owned(),
+            private_entry: None,
+            epoch: None,
+            store: None,
+            expected_size: None,
+            extra: Map::new(),
+        };
+        let result = node.publish(movie(), NodeSource::bytes(vec![7; 64])).await;
+        assert!(result.is_err(), "publish succeeded before channel init");
+        assert_eq!(booted.local.length(), 0, "publish wrote before init");
         let status = node.status_value().await;
         assert!(
             !status.writable,
@@ -5162,6 +5174,10 @@ mod tests {
             Some(channel.primary_buf())
         );
         assert_eq!(channel.local_length(), 1, "one init");
+        node.publish(movie(), NodeSource::bytes(vec![7; 64]))
+            .await
+            .expect("publish after retry");
+        assert_eq!(channel.local_length(), 2, "one init and one publish");
         node.close().await.expect("close");
     }
 

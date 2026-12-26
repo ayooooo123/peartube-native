@@ -952,14 +952,7 @@ impl Channel {
 
     /// `view.get` under a write timeout so a read never hangs on a sparse record.
     pub async fn view_get_timeout(&self, key: &[u8]) -> Option<Value> {
-        Self::read_timeout(self.view()?, key).await
-    }
-
-    pub(super) async fn read_timeout(view: &Bee, key: &[u8]) -> Option<Value> {
-        match tokio::time::timeout(Duration::from_secs(5), view.get(key)).await {
-            Ok(Ok(Some(entry))) => decode_op(entry.value),
-            _ => None,
-        }
+        decode_op(self.view_get_raw_timeout(key).await?)
     }
 
     /// Every non-system view key and value.
@@ -1018,7 +1011,12 @@ impl Channel {
 
     /// Raw bytes for `key` under a timeout so sparse reads never hang.
     pub async fn view_get_raw_timeout(&self, key: &[u8]) -> Option<Bytes> {
-        match tokio::time::timeout(Duration::from_secs(5), self.view()?.get(key)).await {
+        Self::read_timeout(self.view()?, key).await
+    }
+
+    // Startup checks for the raw owner key, not a JSON channel operation.
+    pub(super) async fn read_timeout(view: &Bee, key: &[u8]) -> Option<Bytes> {
+        match tokio::time::timeout(Duration::from_secs(5), view.get(key)).await {
             Ok(Ok(Some(entry))) => Some(entry.value),
             _ => None,
         }
