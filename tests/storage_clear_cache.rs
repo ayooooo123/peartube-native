@@ -1522,7 +1522,7 @@ fn app_settings_enforces_5gb_minimum_non_zero_cache_cap() {
 }
 
 #[tokio::test]
-async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_dir() {
+async fn reclaim_legacy_storage_deletes_nothing_and_reports_the_bytes_that_stay() {
     let root = tempfile::tempdir().expect("root");
     let active_dir = root.path().join("default");
     let legacy_dir = root.path().join("old-store");
@@ -1540,7 +1540,6 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
         vec![0x24; 8192],
     )
     .expect("write cast dummy");
-    // Reclaim deletes only folders of the active account: the old install held the same seed.
     let account = "33".repeat(32);
     std::fs::write(
         legacy_dir.join("identity.json"),
@@ -1560,12 +1559,24 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
 
     let primary = node.status().await.channel;
     let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
-    // Mark both legacy_dir and cast_dir as cleanly migrated; cast_dir is protected so must survive.
-    let marker_payload =
-        json!({ "version": 2, "to": primary, "at": 1, "copied": 0, "locked": 0, "holdsActive": false, "unmigrated": 0 })
-            .to_string();
-    std::fs::write(legacy_dir.join(&marker), &marker_payload).expect("write legacy marker");
-    std::fs::write(cast_dir.join(&marker), &marker_payload).expect("write cast marker");
+    for dir in [&legacy_dir, &cast_dir] {
+        let store = peartube_native::node::migrate::read_store_stamp(dir)
+            .expect("store stamp")
+            .hash;
+        let marker_payload = json!({
+            "version": 3,
+            "to": primary,
+            "at": 1,
+            "copied": 0,
+            "locked": 0,
+            "unmigrated": 0,
+            "missing": [],
+            "store": store,
+            "titles": []
+        })
+        .to_string();
+        std::fs::write(dir.join(&marker), &marker_payload).expect("write finished marker");
+    }
 
     let res = node
         .reclaim_legacy_storage(
@@ -1574,23 +1585,21 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
                 cast_dir.display().to_string(),
                 active_dir.display().to_string(),
             ],
-            vec![cast_dir.display().to_string()],
             None,
         )
         .await
         .expect("reclaim_legacy_storage");
 
-    assert_eq!(res.removed, 1, "only legacy_dir should be removed: {res:?}");
-    assert!(
-        res.freed_bytes >= 65_536,
-        "freed bytes should count legacy dir"
+    // The active store is not an old folder.
+    assert_eq!(
+        (res.removed, res.freed_bytes, res.kept),
+        (0, 0, 2),
+        "{res:?}"
     );
-    assert!(!legacy_dir.exists(), "legacy_dir should be deleted");
-    assert!(
-        cast_dir.exists(),
-        "protected cast_dir must never be deleted"
-    );
-    assert!(active_dir.exists(), "active_dir must never be deleted");
+    assert!(res.kept_bytes >= 65_536 + 8192, "{res:?}");
+    assert!(legacy_dir.join("corestore").join("dummy.bin").exists());
+    assert!(cast_dir.join("corestore").join("keep.bin").exists());
+    assert!(active_dir.exists());
 
     node.close().await.expect("close node");
 }
@@ -1603,7 +1612,7 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     let holds_active = root.path().join("holds-active");
     let locked_dir = root.path().join("locked");
     std::fs::create_dir_all(&active_dir).expect("mkdir active");
-    // Reclaim deletes only folders of the active account: each old install held the same seed.
+    // Reclaim reads only folders of the active account: each old install held the same seed.
     let account = "33".repeat(32);
     for dir in [&valid_dir, &holds_active, &locked_dir] {
         std::fs::create_dir_all(dir.join("corestore")).expect("mkdir corestore");
@@ -1612,6 +1621,8 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
             json!({ "masterSeed": account }).to_string(),
         )
         .expect("write legacy identity");
+        std::fs::write(dir.join("corestore").join("dummy.bin"), vec![0x42; 4096])
+            .expect("write legacy dummy");
     }
 
     let node = create_node(json!({
@@ -1626,13 +1637,23 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     let primary = node.status().await.channel;
     let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
 
-    let base = |locked: u64, holds_active: bool| {
-        json!({"version":2,"to":primary,"at":1,"copied":0,"locked":locked,"holdsActive":holds_active,"unmigrated":0})
-            .to_string()
-    };
-    std::fs::write(valid_dir.join(&marker_name), base(0, false)).expect("valid marker");
-    std::fs::write(holds_active.join(&marker_name), base(0, true)).expect("holdsActive marker");
-    std::fs::write(locked_dir.join(&marker_name), base(3, false)).expect("locked marker");
+    let mut markers = Vec::new();
+    for (dir, locked, holds_active) in [
+        (&valid_dir, 0, false),
+        (&holds_active, 0, true),
+        (&locked_dir, 3, false),
+    ] {
+        let store = peartube_native::node::migrate::read_store_stamp(dir)
+            .expect("store stamp")
+            .hash;
+        let marker = json!({
+            "version": 3, "to": primary, "store": store, "copied": 0, "locked": locked,
+            "holdsActive": holds_active, "unmigrated": 0
+        })
+        .to_string();
+        std::fs::write(dir.join(&marker_name), &marker).expect("finished marker");
+        markers.push((dir, marker));
+    }
 
     let res = node
         .reclaim_legacy_storage(
@@ -1641,21 +1662,33 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
                 holds_active.display().to_string(),
                 locked_dir.display().to_string(),
             ],
-            vec![],
             None,
         )
         .await
         .expect("reclaim_legacy_storage");
 
-    // Only the dir whose marker proves a safe, complete scan is removed. `holdsActive` (a channel
-    // still live in that dir) and `locked` (private entries left behind) both keep their dir.
+    // No folder goes, whatever its marker says: the one whose channel is still live in it
+    // (`holdsActive`) and the one that left private entries behind (`locked`) survive beside the
+    // finished one, and every folder's bytes stay.
     assert_eq!(
-        res.removed, 1,
-        "only the fully-migrated dir may be removed: {res:?}"
+        (res.removed, res.freed_bytes, res.kept),
+        (0, 0, 3),
+        "{res:?}"
     );
-    assert!(!valid_dir.exists(), "valid dir should be removed");
+    assert!(res.kept_bytes >= 3 * 4096, "{res:?}");
+    assert!(valid_dir.exists(), "valid dir must survive");
     assert!(holds_active.exists(), "holdsActive dir must survive");
     assert!(locked_dir.exists(), "locked dir must survive");
+
+    // Each marker proves a finished copy, so no folder is scanned again and no marker is rewritten.
+    for (dir, marker) in markers {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&marker_name)).expect("marker stays"),
+            marker,
+            "{}: a finished marker is not written again",
+            dir.display()
+        );
+    }
 
     node.close().await.expect("close node");
 }
@@ -1668,7 +1701,7 @@ async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety()
     let old_marker = root.path().join("old-marker");
     std::fs::create_dir_all(&active_dir).expect("mkdir active");
     // Each invalid-marker dir has a corestore that is a regular file, so the fresh scan cannot
-    // open the store and must fail closed instead of deleting the dir.
+    // open the store and must fail closed.
     for dir in [&wrong_dest, &old_marker] {
         std::fs::create_dir_all(dir).expect("mkdir dir");
         std::fs::write(dir.join("corestore"), b"not a store").expect("unreadable store");
@@ -1685,14 +1718,14 @@ async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety()
     let primary = node.status().await.channel;
     let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
 
-    // A version-2 marker naming a different destination must not authorize removal.
+    // A marker that names a different destination does not prove a copy.
     std::fs::write(
         wrong_dest.join(&marker_name),
-        json!({"version":2,"to":"cd".repeat(32),"at":1,"copied":0,"locked":0,"holdsActive":false,"unmigrated":0})
+        json!({"version":3,"to":"cd".repeat(32),"at":1,"copied":0,"locked":0,"holdsActive":false,"unmigrated":0})
             .to_string(),
     )
     .expect("wrong-dest marker");
-    // An unversioned pre-fix marker must not authorize removal either.
+    // An unversioned pre-fix marker does not either.
     std::fs::write(old_marker.join(&marker_name), "{}").expect("old marker");
 
     let err = node
@@ -1701,7 +1734,6 @@ async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety()
                 wrong_dest.display().to_string(),
                 old_marker.display().to_string(),
             ],
-            vec![],
             None,
         )
         .await
@@ -1738,7 +1770,7 @@ async fn reclaim_legacy_storage_keeps_a_dir_whose_identity_was_quarantined() {
     .expect("create_node");
 
     let result = node
-        .reclaim_legacy_storage(vec![legacy.display().to_string()], vec![], None)
+        .reclaim_legacy_storage(vec![legacy.display().to_string()], None)
         .await;
 
     assert!(legacy.exists(), "the legacy dir must survive: {result:?}");
