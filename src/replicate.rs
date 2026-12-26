@@ -544,7 +544,7 @@ impl Replicator {
     }
 
     /// Clears cached spans of replica cores that no live catalog entry points at, so fresh
-    /// titles can take their place.
+    /// titles can take their place. Kept copies and user pins stay whole.
     async fn prune_unreferenced(&self) {
         let mut keep: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
         for slice in self.slices_all().await {
@@ -557,6 +557,12 @@ impl Replicator {
             let Ok(core) = self.0.node.blob_core(&hex).await else {
                 continue;
             };
+            // A kept copy or a user pin outranks the catalog, the same protection `clear_cache`
+            // honours: a title that left the catalog must still keep its bytes when the user
+            // saved it.
+            if self.0.node.blobs().is_held(core.key()) {
+                continue;
+            }
             if core.writable() || core.length() == 0 {
                 continue;
             }

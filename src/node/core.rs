@@ -1029,7 +1029,7 @@ impl CoreNode {
         self.blobs().on_stream_idle();
     }
 
-    fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
+    pub(crate) fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
     }
 
