@@ -80,13 +80,25 @@ fn without_comments(text: &str) -> String {
     while i < b.len() {
         let n = b.get(i + 1).copied().unwrap_or(0);
         match b[i] {
-            b'"' | b'\'' => {
-                let quote = b[i];
+            b'"' => {
                 i += 1;
                 while i < b.len() {
                     match b[i] {
                         b'\\' => i += 2,
-                        c if c == quote => break,
+                        b'"' => break,
+                        _ => i += 1,
+                    }
+                }
+            }
+            // A char literal is `'x'` or `'\n'`. A quote followed by anything else opens a
+            // LIFETIME (`&'static str`), which is code, not a literal, and must not start a
+            // scan that swallows the rest of the line looking for a closing quote.
+            b'\'' if n == b'\\' || b.get(i + 2) == Some(&b'\'') => {
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'\'' => break,
                         _ => i += 1,
                     }
                 }
@@ -98,16 +110,27 @@ fn without_comments(text: &str) -> String {
                 }
                 continue;
             }
+            // Block comments nest in Rust, so `/* a /* b */ c */` is one comment and the scan
+            // must not stop at the inner close.
             b'/' if n == b'*' => {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
+                let mut depth = 0usize;
                 while i < b.len() {
-                    if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        depth += 1;
                         out[i] = b' ';
                         out[i + 1] = b' ';
                         i += 2;
-                        break;
+                        continue;
+                    }
+                    if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        out[i] = b' ';
+                        out[i + 1] = b' ';
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
                     }
                     if b[i] != b'\n' {
                         out[i] = b' ';
@@ -222,8 +245,13 @@ fn keep_copy_release_in(t: &str) -> bool {
         .is_some_and(|arg| without_comments(arg).trim() == "false")
 }
 
+
 /// True when the line is a call to `needle`. A comment-only line is not a call.
 fn is_call(t: &str, needle: &str) -> bool {
+    // Read the comment-stripped line: a `)` inside a comment must not close an argument list
+    // early, and a call hidden behind a comment is still a call.
+    let code = without_comments(t);
+    let t = code.trim();
     !t.starts_with("//") && call_after(t, needle)
 }
 
@@ -237,6 +265,8 @@ fn is_purge(t: &str) -> bool {
 /// (`on: bool`) are deliberately not matched. The `, false)` must follow the call on the same
 /// line, so `keep_copy(key, true); log(key, false);` is not a match.
 fn is_keep_copy_release(t: &str) -> bool {
+    let code = without_comments(t);
+    let t = code.trim();
     !t.starts_with("//") && keep_copy_release_in(t)
 }
 
@@ -584,6 +614,40 @@ fn a_multiline_block_comment_is_not_code() {
         keep_copy_releases_in_joined_text(text),
         1,
         "only the real call counts"
+    );
+}
+
+/// A Rust lifetime is not a character literal. `&'static str` used to open a scan for a closing
+/// quote, which then swallowed the rest of the line and hid a release behind a comment.
+#[test]
+fn a_lifetime_is_not_a_character_literal() {
+    assert!(
+        is_keep_copy_release("fn f(k: &'static str) { self.node.keep_copy(k, /* ) */ false); }"),
+        "the release after a lifetime and a comment is still a release"
+    );
+    assert!(
+        is_keep_copy_release("self.node.keep_copy('x', false);"),
+        "a real char literal argument does not stop the reader"
+    );
+    assert!(
+        !is_keep_copy_release("fn f(k: &'static str) { self.node.keep_copy(k, true); }"),
+        "a keep behind a lifetime is still a keep"
+    );
+}
+
+/// Rust block comments nest, so a scan that stops at the first `*/` reads the tail of a comment
+/// as code and counts a call that is not there.
+#[test]
+fn a_nested_block_comment_is_one_comment() {
+    let text = "/* outer /* nested */ store.purge(key); */\nlet x = 1;\n";
+    let code = without_comments(text);
+    assert!(
+        !code.contains("store.purge"),
+        "the nested comment is one comment: {code:?}"
+    );
+    assert!(
+        code.contains("let x = 1;"),
+        "code after the comment survives: {code:?}"
     );
 }
 
