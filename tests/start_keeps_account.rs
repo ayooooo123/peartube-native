@@ -751,7 +751,10 @@ async fn channel_blocks(device: &Device, account: &Account) -> Option<u64> {
         .has_core(&hypercore::crypto::discovery_key(&key))
         .expect("probe");
     let length = if present {
-        let log = store.get(corestore::GetOptions::key(key)).await.expect("log");
+        let log = store
+            .get(corestore::GetOptions::key(key))
+            .await
+            .expect("log");
         let length = log.length();
         log.close();
         Some(length)
