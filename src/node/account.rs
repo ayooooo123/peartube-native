@@ -1086,7 +1086,10 @@ impl AccountSync {
         }
         // A linked device could write in the creator's account log before this rule: the log alone
         // proves nothing.
-        if founder::store_signs_genesis(store, &names, target, self.host.created_channel()).await? {
+        if founder::store_signs_genesis(store, &names, target, self.host.created_channel())
+            .await?
+            .signs_genesis
+        {
             return Ok(true);
         }
         if found.has_local || opening.joining {

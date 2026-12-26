@@ -56,8 +56,25 @@ async fn open_stored(store: &Corestore, key: [u8; 32]) -> Result<Option<Session>
     store.get(opts).await.map(Some).map_err(text)
 }
 
-/// `storeSignsGenesis`: true when this store created the base `key_hex`. A store that joined it
-/// records its own log there instead.
+/// What this store knows about a base's genesis core, as `storeSignsGenesis` in
+/// `src/node/founder.js` answers it: `signs_genesis` (the base's genesis core is this store's own
+/// writer) and `joined` (a log of this store opened the base by key after a join). A bare false
+/// cannot tell a channel this store only follows from one it never opened, and a caller that cannot
+/// tell them apart founds the channel the person joined, which gives that channel a second writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StoreGenesis {
+    pub signs_genesis: bool,
+    pub joined: bool,
+}
+
+/// `unopened` in the JS: a base this store holds no core of.
+const UNOPENED: StoreGenesis = StoreGenesis {
+    signs_genesis: false,
+    joined: false,
+};
+
+/// `storeSignsGenesis`: whether this store created the base `key_hex`, and whether it joined it. A
+/// store that joined the base records its own log there instead.
 ///
 /// Opening as the creator also replaced the record of a linked device's own log, so such a store is
 /// repaired here: an own log that refers to this base outranks the record, unless this store founded
@@ -71,10 +88,10 @@ pub(super) async fn store_signs_genesis(
     namespaces: &[String],
     key_hex: &str,
     unproven: impl Future<Output = Result<bool, String>> + Send,
-) -> Result<bool, String> {
+) -> Result<StoreGenesis, String> {
     let key = parse_key(key_hex)?;
     let Some(genesis) = open_stored(store, key).await? else {
-        return Ok(false);
+        return Ok(UNOPENED);
     };
     let signs = signs_or_repair(store, namespaces, &key, &genesis, unproven).await;
     genesis.close();
@@ -87,39 +104,56 @@ async fn signs_or_repair(
     key: &[u8; 32],
     genesis: &Session,
     unproven: impl Future<Output = Result<bool, String>> + Send,
-) -> Result<bool, String> {
+) -> Result<StoreGenesis, String> {
     // `storeSignsGenesis` in `src/node/founder.js`: only a record that names the genesis core itself
-    // lets this store found the base. A record that names another log decides nothing here, and the
-    // JS twin writes nothing then either.
+    // lets this store found the base. A record that names another log is this store's own joined
+    // device log: it decides nothing here, and the JS twin writes nothing then either.
     match genesis.user_data(LOCAL).map_err(text)? {
         Some(local) if local[..] == key[..] => {}
-        Some(_) => return Ok(false),
+        Some(_) => {
+            let joined = joined_log(store, namespaces, key).await?.is_some();
+            return Ok(StoreGenesis {
+                signs_genesis: false,
+                joined,
+            });
+        }
         // No record. The JS corestore keeps no signer for a log that a faulty start opened by key,
         // so its Autobee falls back to an own log; ours keeps the signer, and Autobee would take
         // that writable genesis core as this store's local writer. Record the own log that refers to
         // this base instead, as the repair below does, and decide nothing: the JS writes nothing
         // here, and a store with no own log of its own keeps the core Autobee would have taken.
         None => {
-            if genesis.writable() {
-                let joined = joined_log(store, namespaces, key).await?;
-                if let Some(own) = joined {
-                    genesis
-                        .set_user_data(LOCAL, Some(&own))
-                        .await
-                        .map_err(text)?;
-                    // `logger.event('warn', 'channel', 'own log restored', { joined: true })`.
-                    eprintln!("channel own log restored: joined=true");
-                }
+            let joined = if genesis.writable() {
+                joined_log(store, namespaces, key).await?
+            } else {
+                None
+            };
+            if let Some(own) = &joined {
+                genesis
+                    .set_user_data(LOCAL, Some(own))
+                    .await
+                    .map_err(text)?;
+                // `logger.event('warn', 'channel', 'own log restored', { joined: true })`.
+                eprintln!("channel own log restored: joined=true");
             }
-            return Ok(false);
+            return Ok(StoreGenesis {
+                signs_genesis: false,
+                joined: joined.is_some(),
+            });
         }
     }
     if genesis.user_data(CREATED).map_err(text)?.is_some() {
-        return Ok(true);
+        return Ok(StoreGenesis {
+            signs_genesis: true,
+            joined: false,
+        });
     }
     let joined = joined_log(store, namespaces, key).await?;
     if joined.is_none() && genesis.length() > 0 && unproven.await? {
-        return Ok(true);
+        return Ok(StoreGenesis {
+            signs_genesis: true,
+            joined: false,
+        });
     }
     let own = match joined {
         Some(own) => own,
@@ -131,7 +165,10 @@ async fn signs_or_repair(
         .map_err(text)?;
     // `logger.event('warn', 'channel', 'own log restored', { joined })` in the JS.
     eprintln!("channel own log restored: joined={}", joined.is_some());
-    Ok(false)
+    Ok(StoreGenesis {
+        signs_genesis: false,
+        joined: joined.is_some(),
+    })
 }
 
 /// The log this store used after it opened the base by key, the longest when there are more. None
@@ -318,8 +355,19 @@ mod tests {
         own
     }
 
+    /// The answer of a store that created the base.
+    const SIGNS_GENESIS: StoreGenesis = StoreGenesis {
+        signs_genesis: true,
+        joined: false,
+    };
+    /// The answer of a store that opened the base by key after a join.
+    const JOINED_ONLY: StoreGenesis = StoreGenesis {
+        signs_genesis: false,
+        joined: true,
+    };
+
     /// `store_signs_genesis` that must not ask `unproven`: asking ends in this error.
-    async fn signs(store: &Corestore, key: [u8; 32]) -> Result<bool, String> {
+    async fn signs(store: &Corestore, key: [u8; 32]) -> Result<StoreGenesis, String> {
         let hex = hex_encode(&key);
         let asked = ready(Err("unproven was asked".to_owned()));
         store_signs_genesis(store, &channel_namespaces(&hex), &hex, asked).await
@@ -333,9 +381,33 @@ mod tests {
         joined(&store, &format!("channel:{}", hex_encode(&key)), key, 0).await;
         let longest = joined(&store, "tracker", key, 2).await;
         joined(&store, "channel:primary", [3; 32], 3).await;
-        assert_eq!(signs(&store, key).await, Ok(false));
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
         assert_eq!(record(&store, key).await, Some(longest.to_vec()));
-        assert_eq!(signs(&store, key).await, Ok(false));
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
+    }
+
+    /// A record that names another log is this store's joined device log. Without an own log that
+    /// refers back to the base, the store answers that it neither signs nor joined it, and it leaves
+    /// the record alone.
+    #[tokio::test]
+    async fn a_record_that_names_another_log_reports_no_join() {
+        let (_dir, store) = store();
+        let key = genesis(&store, 1).await;
+        set(&store, key, LOCAL, &[4; 32]).await;
+        assert_eq!(signs(&store, key).await, Ok(UNOPENED));
+        assert_eq!(record(&store, key).await, Some(vec![4; 32]));
+    }
+
+    /// The join is visible with no block of the base here, which is the case a caller cannot tell
+    /// from a store that never opened the base: `holds_blocks` is false for both.
+    #[tokio::test]
+    async fn a_joined_store_with_no_blocks_reports_the_join() {
+        let (_dir, store) = store();
+        let key = genesis(&store, 0).await;
+        let own = joined(&store, &format!("channel:{}", hex_encode(&key)), key, 0).await;
+        set(&store, key, LOCAL, &own).await;
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
+        assert_eq!(record(&store, key).await, Some(own.to_vec()));
     }
 
     #[tokio::test]
@@ -345,7 +417,7 @@ mod tests {
         set(&store, key, LOCAL, &key).await;
         set(&store, key, CREATED, MARK).await;
         joined(&store, "tracker", key, 1).await;
-        assert_eq!(signs(&store, key).await, Ok(true));
+        assert_eq!(signs(&store, key).await, Ok(SIGNS_GENESIS));
         assert_eq!(record(&store, key).await, Some(key.to_vec()));
     }
 
@@ -353,7 +425,7 @@ mod tests {
     async fn a_probe_creates_no_core() {
         let (_dir, store) = store();
         let hex = "ab".repeat(32);
-        assert_eq!(signs(&store, [0xab; 32]).await, Ok(false));
+        assert_eq!(signs(&store, [0xab; 32]).await, Ok(UNOPENED));
         assert_eq!(holds_blocks(&store, &hex).await, Ok(false));
         assert_eq!(is_marked_damaged(&store, &hex).await, Ok(false));
         assert!(store.list().expect("cores").is_empty());
@@ -364,7 +436,7 @@ mod tests {
         let hex = hex_encode(&key);
         let names = channel_namespaces(&hex);
         let signs = store_signs_genesis(&store, &names, &hex, ready(Ok(true))).await;
-        assert_eq!(signs, Ok(true));
+        assert_eq!(signs, Ok(SIGNS_GENESIS));
         assert_eq!(store.list().expect("cores").len(), 1);
     }
 
@@ -379,7 +451,7 @@ mod tests {
             let hex = hex_encode(&key);
             let names = channel_namespaces(&hex);
             let signs = store_signs_genesis(&store, &names, &hex, ready(Ok(answer))).await;
-            assert_eq!(signs, Ok(answer));
+            assert_eq!(signs, Ok(if answer { SIGNS_GENESIS } else { UNOPENED }));
             let own = if answer {
                 key
             } else {
@@ -394,7 +466,7 @@ mod tests {
     async fn a_saved_key_pair_without_a_record_proves_nothing() {
         let (_dir, store) = store();
         let key = genesis(&store, 1).await;
-        assert_eq!(signs(&store, key).await, Ok(false));
+        assert_eq!(signs(&store, key).await, Ok(UNOPENED));
         assert_eq!(record(&store, key).await, None);
 
         // Without a secret key there is nothing to repair.
@@ -404,7 +476,7 @@ mod tests {
             .await
             .expect("followed")
             .close();
-        assert_eq!(signs(&store, followed).await, Ok(false));
+        assert_eq!(signs(&store, followed).await, Ok(UNOPENED));
         assert_eq!(record(&store, followed).await, None);
     }
 
@@ -416,9 +488,9 @@ mod tests {
         let (_dir, store) = store();
         let key = genesis(&store, 1).await;
         let own = joined(&store, &format!("channel:{}", hex_encode(&key)), key, 1).await;
-        assert_eq!(signs(&store, key).await, Ok(false));
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
         assert_eq!(record(&store, key).await, Some(own.to_vec()));
-        assert_eq!(signs(&store, key).await, Ok(false));
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
     }
 
     #[tokio::test]

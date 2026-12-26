@@ -27,6 +27,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+/// The app's `OTHER` in `test/create-channel-starts.test.js`: the words of the second device.
+const OTHER_PHRASE: &str =
+    "letter advice cage absurd amount doctor acoustic avoid letter advice cage above";
 /// The linked device's own log in the `linked` store.
 const LINKED_LOG: &str = "6b7b75111c88be0e3eebf641d44340c00eba639f236448770eeacdaf86d2b718";
 /// The items that both stores hold: the first from the creator, the second from the linked device.
@@ -38,6 +41,8 @@ const POLL: Duration = Duration::from_millis(50);
 
 static IDENTITY: LazyLock<Identity> =
     LazyLock::new(|| derive_identity(PHRASE).expect("the test words are valid"));
+static OTHER: LazyLock<Identity> =
+    LazyLock::new(|| derive_identity(OTHER_PHRASE).expect("the other words are valid"));
 
 macro_rules! wait_until {
     ($label:expr, $cond:expr) => {
@@ -657,6 +662,96 @@ async fn assert_waits_with_its_own_log(storage: &Path, options: Value) {
     assert_ne!(status.writer, channel_key(), "it opens a log of its own");
     assert!(!node.channel().writable(), "it waits to be admitted");
     close(node).await;
+}
+
+/// The app's `test/create-channel-starts.test.js`: a channel this store only joined is not founded
+/// again when its words come back with the mark. Another device founds the channel; this store links
+/// it with no peer and no blocks, then creates a channel of its own; the linked words then return
+/// with the mark. The join is the record of the person following the channel, and founding it again
+/// makes this device a second writer of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_this_store_joined_is_not_founded_again_when_its_words_return_with_the_mark() {
+    let creator = empty_store();
+    let linked = empty_store();
+    // Another device founds and publishes the channel.
+    let (channel, writer) = start(
+        creator.path(),
+        json!({ "tracker": channel_key(), "mnemonic": PHRASE, "found": true }),
+    )
+    .await;
+    assert_eq!(channel, channel_key());
+    assert_eq!(writer, channel_key(), "the first device founds the channel");
+
+    // This device links the channel with no peer and no blocks, then creates its own.
+    assert_waits_with_its_own_log(
+        linked.path(),
+        json!({ "tracker": channel_key(), "mnemonic": PHRASE, "join": true }),
+    )
+    .await;
+    let (channel, writer) = start(
+        linked.path(),
+        json!({ "found": true, "masterSeed": OTHER.master_seed_hex() }),
+    )
+    .await;
+    assert_eq!(channel, OTHER.channel_key);
+    assert_eq!(
+        writer, OTHER.channel_key,
+        "this device founded its own channel"
+    );
+
+    // The linked words come back with the mark: they must not found the channel this store joined.
+    let node = open(
+        linked.path(),
+        json!({
+            "tracker": channel_key(),
+            "found": true,
+            "masterSeed": IDENTITY.master_seed_hex(),
+        }),
+    )
+    .await;
+    let status = node.status_value().await;
+    assert_eq!(status.channel, channel_key());
+    assert_ne!(
+        status.writer,
+        channel_key(),
+        "never a second writer of a channel this store joined"
+    );
+    assert!(!status.writable);
+    close(node).await;
+}
+
+/// The app's `test/create-killed.test.js` at the state a kill leaves: "Create channel" saved its
+/// words and the mark, and no store holds the channel yet. Every retry the app sends — Create again,
+/// the channel alone, empty settings — still founds the channel here, because the store holds no
+/// core of it and no join of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_creator_killed_before_its_store_still_founds_the_channel() {
+    for options in [
+        json!({ "tracker": channel_key(), "mnemonic": PHRASE, "found": true }), // "Create channel"
+        json!({ "tracker": channel_key() }),                                    // the channel alone
+        json!({}),                                                              // empty settings
+    ] {
+        let dir = empty_store();
+        // What write 1 of `identity.json` leaves: the words, the new channel, no founder record.
+        let identity = json!({ "mnemonic": PHRASE, "newChannel": channel_key() });
+        fs::write(dir.path().join("identity.json"), identity.to_string()).expect("write identity");
+
+        let node = open(dir.path(), options).await;
+        let status = node.status_value().await;
+        assert_eq!(status.channel, channel_key());
+        assert_eq!(
+            status.writer,
+            channel_key(),
+            "this device founded the channel"
+        );
+        wait_until!("the creator may write", node.channel().writable());
+        close(node).await;
+        assert_eq!(
+            founded(dir.path()),
+            channel_key(),
+            "and keeps the founder record"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

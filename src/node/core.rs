@@ -1802,19 +1802,23 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
             let store = shared.storage.store();
             // Runs for every open by key too: it repairs the own-log record that a faulty start
             // replaced.
-            created_here = founder::store_signs_genesis(
+            let opened = founder::store_signs_genesis(
                 store,
                 &founder::channel_namespaces(&target_hex),
                 &target_hex,
                 std::future::ready(Ok(true)),
             )
             .await?;
+            created_here = opened.signs_genesis;
             if !joining
                 && let Some(vault) = identity
                     .id_vault()
                     .filter(|vault| vault.channel_key == target_hex)
             {
-                if !created_here && identity.seed_is_new() {
+                // A store that joined this channel before must not found it now, not even with no
+                // blocks in it: the join is the record of the person following the channel, and a
+                // second writer forks it for everyone.
+                if !created_here && identity.seed_is_new() && !opened.joined {
                     created_here = founder::can_found_here(store, &target_hex).await?;
                 }
                 founder_key_pair = created_here.then(|| vault.genesis_key_pair.clone());
@@ -2483,6 +2487,8 @@ impl AccountHost for AccountHostImpl {
             if seed_is_new {
                 return Ok(true);
             }
+            // The same answer `create_node` takes from the store: a store that joined the base
+            // signs no genesis, so `signs_genesis` is what "created here" means.
             founder::store_signs_genesis(
                 shared.storage.store(),
                 &founder::channel_namespaces(&channel_key),
@@ -2490,6 +2496,7 @@ impl AccountHost for AccountHostImpl {
                 std::future::ready(Ok(true)),
             )
             .await
+            .map(|opened| opened.signs_genesis)
         })
     }
 
