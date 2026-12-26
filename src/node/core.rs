@@ -675,7 +675,6 @@ pub struct Shared {
     pub vault_unlocks: watch::Sender<u64>,
     /// Serialize the first real channel open with a second unlock, relock or close.
     vault_transition: tokio::sync::Mutex<()>,
-    channel_ready: AtomicBool,
     ready_hooks: Mutex<Vec<Box<dyn Fn() -> bool + Send>>>,
     pub primary_alias: Mutex<String>,
     pub close_started: Mutex<bool>,
@@ -858,6 +857,9 @@ async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Resu
     if shared.closing.load(Ordering::Acquire) || lock(&shared.vault).is_none() {
         return Ok(());
     }
+    let Some(auto) = channel.booted() else {
+        return Ok(());
+    };
     let primary = channel.primary_key();
     let founded_here = shared
         .identity
@@ -865,30 +867,35 @@ async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Resu
         .await
         .as_ref()
         .is_some_and(|identity| identity.founded_key() == primary);
-    if channel.writable() && founded_here && channel.view_get_timeout(b"meta/owner").await.is_none()
+    if auto.writable()
+        && founded_here
+        && Channel::read_timeout(auto.view.view(), b"meta/owner")
+            .await
+            .is_none()
     {
         let owner = lock(&shared.vault)
             .as_ref()
             .map(|vault| vault.owner_public_key.clone());
         if let Some(owner) = owner {
             channel
-                .append(json!({ "type": "owner", "owner": owner }))
+                .append_on(auto, json!({ "type": "owner", "owner": owner }))
                 .await?;
         }
     }
-    if channel.writable() {
+    if auto.writable() {
         return Ok(());
     }
     let sig = lock(&shared.vault)
         .as_ref()
         .filter(|vault| vault.channel_key == primary)
-        .map(|vault| vault.sign_claim(&primary, &channel.local_key()));
+        .map(|vault| vault.sign_claim(&primary, &hex_encode(auto.local.key())));
     if let Some(sig) = sig {
         eprintln!("channel claim sent");
+        let auto = Arc::clone(auto);
         let channel = Arc::clone(channel);
         tokio::spawn(async move {
             if let Err(error) = channel
-                .append(json!({ "type": "claim", "sig": sig, "alias": "" }))
+                .append_on(&auto, json!({ "type": "claim", "sig": sig, "alias": "" }))
                 .await
             {
                 eprintln!("channel claim failed: {error}");
@@ -1191,14 +1198,18 @@ impl CoreNode {
             sample.rx_bytes,
             sample.contributing_peers,
         );
-        let writer_hex = channel.local_key();
+        let deferred = !self.channel_ready();
+        let writer_hex = if deferred {
+            String::new()
+        } else {
+            channel.local_key()
+        };
         let vault_channel = lock(&self.inner.vault)
             .as_ref()
             .map(|vault| vault.channel_key.clone());
         let account = lock(&self.inner.account_status).clone();
         // A guest shows no channel and no primary source, and is never writable.
         let guest = channel.is_guest();
-        let deferred = channel.auto().is_none();
         let waits_for_copy =
             channel.waits_for_copy(vault_channel.as_deref().or(Some(&account.account_channel)));
         let mut sources = self.list_sources_value();
@@ -1207,7 +1218,7 @@ impl CoreNode {
         }
         Status {
             guest,
-            tracker: if !guest && (channel.use_primary() || channel.has_entries()) {
+            tracker: if !guest && !deferred && (channel.use_primary() || channel.has_entries()) {
                 channel.primary_key()
             } else {
                 String::new()
@@ -1329,6 +1340,9 @@ impl CoreNode {
 
     fn list_sources_value(&self) -> Vec<Source> {
         let channel = self.channel();
+        if !self.channel_ready() {
+            return self.sources().list(None);
+        }
         let alias = lock(&self.inner.primary_alias).clone();
         let writable = channel.writable()
             || lock(&self.inner.vault)
@@ -1799,7 +1813,6 @@ async fn open_node(
         changes: Mutex::new(None),
         vault_unlocks: watch::channel(0u64).0,
         vault_transition: tokio::sync::Mutex::new(()),
-        channel_ready: AtomicBool::new(false),
         ready_hooks: Mutex::default(),
         primary_alias: Mutex::new(String::new()),
         close_started: Mutex::new(false),
@@ -2416,7 +2429,7 @@ async fn boot_primary<'a>(
 ) -> Result<(&'a Arc<autobee::Autobee>, bool), NodeError> {
     // Only a deferred unlock can retry here. Keep its writer and replication
     // registration if opening succeeded but settling the channel failed.
-    if let Some(auto) = channel.auto() {
+    if let Some(auto) = channel.booted() {
         return Ok((auto, channel.created_here()));
     }
     let (created_here, signer) = if target.is_some() {
@@ -2458,7 +2471,7 @@ async fn activate_primary(
     let primary = channel.primary_key();
     let guest = channel.is_guest();
     let (auto, founding) = boot_primary(shared, channel, &primary, target, joining).await?;
-    let genesis = !guest && channel.signs_genesis();
+    let genesis = !guest && Channel::is_genesis(auto);
     if founding && genesis {
         founder::record_creator(auto).await?;
     }
@@ -2482,7 +2495,7 @@ async fn activate_primary(
         }
         shared.refresh_from(identity);
     }
-    if genesis && (founding || own) && channel.local_length() == 0 {
+    if genesis && (founding || own) && auto.local.length() == 0 {
         let owner = lock(&shared.vault)
             .as_ref()
             .map(|vault| vault.owner_public_key.clone());
@@ -2496,28 +2509,28 @@ async fn activate_primary(
         if lock(&tests::FAIL_INIT_APPEND).remove(&primary) {
             return Err(NodeError("injected init failure".into()));
         }
-        channel.append(Value::Object(op)).await?;
+        channel.append_on(auto, Value::Object(op)).await?;
     }
-    if !guest && !channel.records().await.is_empty() {
+    if !guest && Channel::has_boot_records(auto).await {
         channel.mark_has_entries();
     }
     if !guest
         && (explicit
             || (!founding && target.is_some())
             || no_sources
-            || channel.local_length() > 1
+            || auto.local.length() > 1
             || channel.has_entries())
     {
         channel.mark_use_primary();
     }
-    channel.prime().await;
-    if !guest && !channel.has_entries() && !channel.records().await.is_empty() {
+    channel.prime(auto).await;
+    if !guest && !channel.has_entries() && Channel::has_boot_records(auto).await {
         channel.mark_has_entries();
     }
     if !guest {
         ensure_owner_and_claim(shared, channel).await?;
     }
-    shared.channel_ready.store(true, Ordering::Release);
+    channel.mark_ready();
     Ok(())
 }
 
@@ -2532,7 +2545,7 @@ fn primary_apply(shared: &Arc<Shared>, primary: &str) -> Apply {
             let Some(channel) = shared.channel.get().cloned() else {
                 return;
             };
-            let Some(bee) = channel.auto().cloned() else {
+            let Some(bee) = channel.booted().cloned() else {
                 return;
             };
             let hex = channel.primary_key();
@@ -4299,7 +4312,10 @@ impl Node for CoreNode {
     }
 
     fn channel_ready(&self) -> bool {
-        self.inner.channel_ready.load(Ordering::Acquire)
+        self.inner
+            .channel
+            .get()
+            .is_some_and(|channel| channel.auto().is_some())
     }
 
     fn on_vault_unlock(&self) -> watch::Receiver<u64> {
@@ -5114,9 +5130,23 @@ mod tests {
             .await
             .expect_err("failed init");
         assert_eq!(failure, "injected init failure");
-        let booted = channel.auto().expect("booted");
+        let booted = channel.booted().expect("booted");
         assert!(!node.channel_ready());
         assert!(!unlocks.has_changed().expect("subscribed"));
+        let status = node.status_value().await;
+        assert!(
+            !status.writable,
+            "failed init must not advertise a writable channel"
+        );
+        assert_eq!(status.channel_problem, "waits-for-vault-unlock");
+        assert_eq!(status.writer, "");
+        assert!(channel.auto().is_none());
+        assert!(!channel.writable());
+        assert_eq!(channel.local_key(), "");
+        assert_eq!(
+            super::super::blobs::ChannelView::local_writer(&*channel),
+            None
+        );
         node.unlock_vault(creds).await.expect("retry");
         assert!(
             node.channel_ready(),
@@ -5124,6 +5154,13 @@ mod tests {
         );
         assert!(unlocks.has_changed().expect("subscribed"));
         assert!(Arc::ptr_eq(booted, channel.auto().expect("same channel")));
+        let status = node.status_value().await;
+        assert!(status.writable && channel.writable());
+        assert_eq!(status.writer, channel.primary_key());
+        assert_eq!(
+            super::super::blobs::ChannelView::local_writer(&*channel),
+            Some(channel.primary_buf())
+        );
         assert_eq!(channel.local_length(), 1, "one init");
         node.close().await.expect("close");
     }

@@ -590,6 +590,8 @@ pub struct Channel {
     // A locked first launch has a primary key but no tracker. The same channel
     // handle is shared by identity, catalog and blobs across the first unlock.
     auto: std::sync::OnceLock<Arc<Autobee>>,
+    // An unlock may have booted the writer but still owe the first record.
+    ready: AtomicBool,
     primary_key: String,
     primary_buf: [u8; 32],
     writer_cores: Mutex<HashMap<String, Session>>,
@@ -651,6 +653,7 @@ impl Channel {
         let channel = Self::pending(tracker, primary, hooks, closing, worklet, replication);
         channel.boot(target, founder, apply, wakeup).await?;
         channel.set_use_primary(target.is_some());
+        channel.mark_ready();
         Ok(channel)
     }
 
@@ -692,6 +695,7 @@ impl Channel {
         );
         Arc::new(Self {
             auto: std::sync::OnceLock::new(),
+            ready: AtomicBool::new(false),
             primary_key,
             primary_buf: primary,
             writer_cores: Mutex::new(HashMap::new()),
@@ -744,8 +748,19 @@ impl Channel {
         *lock(&self.authority) = Some(authority);
     }
 
-    pub fn auto(&self) -> Option<&Arc<Autobee>> {
+    pub(super) fn booted(&self) -> Option<&Arc<Autobee>> {
         self.auto.get()
+    }
+
+    pub(super) fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub fn auto(&self) -> Option<&Arc<Autobee>> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        self.booted()
     }
 
     fn require_live(&self) -> Result<&Arc<Autobee>, ChannelError> {
@@ -781,8 +796,11 @@ impl Channel {
     /// Create retried after a failed one reopens a bootstrap first opened by key without the
     /// signer, and that bootstrap session stays read-only.
     pub fn signs_genesis(&self) -> bool {
-        self.auto()
-            .is_some_and(|auto| auto.local.writable() && *auto.local.key() == auto.key)
+        self.auto().is_some_and(|auto| Self::is_genesis(auto))
+    }
+
+    pub(super) fn is_genesis(auto: &Autobee) -> bool {
+        auto.local.writable() && *auto.local.key() == auto.key
     }
 
     pub fn use_primary(&self) -> bool {
@@ -869,7 +887,10 @@ impl Channel {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
-        let wanted: HashSet<String> = match self.view_prefix("writer/").await {
+        let Some(auto) = self.booted() else {
+            return;
+        };
+        let wanted: HashSet<String> = match Self::read_prefix(auto.view.view(), "writer/").await {
             Ok(entries) => entries
                 .into_iter()
                 .filter_map(|(full, _)| {
@@ -931,7 +952,11 @@ impl Channel {
 
     /// `view.get` under a write timeout so a read never hangs on a sparse record.
     pub async fn view_get_timeout(&self, key: &[u8]) -> Option<Value> {
-        match tokio::time::timeout(Duration::from_secs(5), self.view()?.get(key)).await {
+        Self::read_timeout(self.view()?, key).await
+    }
+
+    pub(super) async fn read_timeout(view: &Bee, key: &[u8]) -> Option<Value> {
+        match tokio::time::timeout(Duration::from_secs(5), view.get(key)).await {
             Ok(Ok(Some(entry))) => decode_op(entry.value),
             _ => None,
         }
@@ -956,6 +981,10 @@ impl Channel {
         let Some(view) = self.view() else {
             return Ok(Vec::new());
         };
+        Self::read_prefix(view, prefix).await
+    }
+
+    async fn read_prefix(view: &Bee, prefix: &str) -> Result<Vec<(String, Bytes)>, ChannelError> {
         let mut stream = view.range(RangeOptions {
             gte: Some(Bytes::from(prefix.as_bytes().to_vec())),
             lt: Some(Bytes::from([prefix.as_bytes(), &[0xff]].concat())),
@@ -1104,13 +1133,22 @@ impl Channel {
     /// until a grant lands it, with no limit: a caller that must give up bounds it with
     /// [`crate::node::admission::bound_admission`].
     pub async fn append(&self, op: Value) -> Result<(), ChannelError> {
+        self.append_on(self.require_live()?, op).await
+    }
+
+    // Startup also appends init and owner records before publishing the writer.
+    pub(super) async fn append_on(
+        &self,
+        auto: &Arc<Autobee>,
+        op: Value,
+    ) -> Result<(), ChannelError> {
         // Checked when this node writes, not in `decode_op`: replicated apply must index the same
         // ops as older nodes do.
         if let Some(reason) = crate::protocol::announce_write_error(&op, self.hooks.fixture) {
             return Err(ChannelError(reason.into()));
         }
-        match self.start_write(op).await? {
-            Some((before, writable)) => self.landed(before, writable).await,
+        match self.start_write(auto, op).await? {
+            Some((before, writable)) => self.landed(auto, before, writable).await,
             None => Ok(()),
         }
     }
@@ -1155,11 +1193,14 @@ impl Channel {
 
     /// Everything up to Autobee holding the op. `Some((before, writable))` once appended, `None`
     /// when the dry-run accepts it as a no-op.
-    async fn start_write(&self, op: Value) -> Result<Option<(u64, bool)>, ChannelError> {
-        let auto = self.require_live()?;
-        let writer_hex = self.local_key();
+    async fn start_write(
+        &self,
+        auto: &Arc<Autobee>,
+        op: Value,
+    ) -> Result<Option<(u64, bool)>, ChannelError> {
+        let writer_hex = hex_encode(auto.local.key());
         let authority = lock(&self.authority).clone();
-        let writable = self.writable();
+        let writable = auto.writable();
         let vault_key = authority
             .as_ref()
             .and_then(|authority| authority.vault_channel_key());
@@ -1317,8 +1358,12 @@ impl Channel {
 
     /// Waits until the local core holds the write. An unadmitted write grows it only once a grant
     /// lands, which can be never; it stops only when the node or this channel closes.
-    async fn landed(&self, before: u64, writable: bool) -> Result<(), ChannelError> {
-        let auto = self.require_live()?;
+    async fn landed(
+        &self,
+        auto: &Arc<Autobee>,
+        before: u64,
+        writable: bool,
+    ) -> Result<(), ChannelError> {
         if writable {
             auto.updated()
                 .await
@@ -1588,30 +1633,25 @@ impl Channel {
     }
 
     /// The view's decoded announce/source records.
-    pub async fn records(&self) -> Vec<(String, Value)> {
-        let mut out = Vec::new();
-        if let Ok(entries) = self.view_entries().await {
-            for (key, value) in entries {
-                if is_system_view_key(&key) {
-                    continue;
-                }
-                if let Some(op) = decode_op(value) {
-                    out.push((key, op));
-                }
+    pub(super) async fn has_boot_records(auto: &Autobee) -> bool {
+        let mut stream = auto.view.view().range(RangeOptions::default());
+        while let Ok(Some(entry)) = stream.next().await {
+            if !is_system_view_key(&String::from_utf8_lossy(&entry.key))
+                && decode_op(entry.value).is_some()
+            {
+                return true;
             }
         }
-        out
+        false
     }
 
     /// `await (isWorklet ? applied(channel) : channel.update())` when the primary is in use.
-    pub async fn prime(&self) {
-        if self.use_primary() {
+    pub(super) async fn prime(&self, auto: &Arc<Autobee>) {
+        if self.use_primary.load(Ordering::Acquire) {
             if self.worklet {
-                self.applied().await;
+                let _ = tokio::time::timeout(APPLIED_TIMEOUT, auto.update()).await;
             } else {
-                if let Some(auto) = self.auto() {
-                    let _ = auto.update().await;
-                }
+                let _ = auto.update().await;
             }
         }
     }
@@ -1624,7 +1664,7 @@ impl Channel {
             core.close();
         }
         self.landings.close().await;
-        if let Some(auto) = self.auto() {
+        if let Some(auto) = self.booted() {
             let _ = auto.close().await;
         }
     }
