@@ -2,6 +2,7 @@
 
 Where the Rust backend differs from the JavaScript app. [PARITY.md](../PARITY.md) has the status of the app's modules.
 
+- Interrupted channel creation: if the empty creator log names itself as the writer but has no signing key, both engines can skip rebuilding it even with a saved creation record and matching words. Neither engine recovers. Rust leaves the log empty. The app writes one block but the log still lacks a signing key on reopen. Seeing the expected writer name does not mean creation succeeded.
 - Soulseek downloads crossing volumes publish by hard link, or on volumes without links (exFAT) by renaming the synced temp copy onto a free name. If the temp folder and the album folder are on different volumes, the download stays pending rather than exposing a partial track in the library.
 - Test publishers can set `fixture: true` with a test `bootstrap` array in the node or FFI configuration.
   An empty array uses loopback only. Fixture writers mark media synthetic, and normal catalogs hide it, as in the app.

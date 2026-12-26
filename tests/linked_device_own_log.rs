@@ -762,7 +762,7 @@ async fn recovery_interrupted_creation_reopens_the_empty_creator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_prior_store_decision_can_recover_an_empty_by_key_open() {
     let key = key32(channel_key());
-    for decided in [false, true] {
+    for (decided, self_pointer) in [(false, false), (true, false), (true, true)] {
         let dir = empty_store();
         let store = Corestore::open(&dir.path().join("corestore")).expect("store");
         let ns = store.namespace(format!("channel:{}", channel_key()));
@@ -774,8 +774,9 @@ async fn only_a_prior_store_decision_can_recover_an_empty_by_key_open() {
         }
         let bootstrap = store.get(GetOptions::key(key)).await.expect("by key");
         assert!(!bootstrap.writable());
+        let writer = if self_pointer { &key } else { own.key() };
         bootstrap
-            .set_user_data("autobee/local", Some(own.key()))
+            .set_user_data("autobee/local", Some(writer))
             .await
             .expect("pointer");
         bootstrap.close();
@@ -784,7 +785,16 @@ async fn only_a_prior_store_decision_can_recover_an_empty_by_key_open() {
         let saved =
             json!({ "newChannel": channel_key(), "masterSeed": IDENTITY.master_seed_hex() });
         fs::write(dir.path().join("identity.json"), saved.to_string()).expect("identity");
-        if decided {
+        if self_pointer {
+            // Not a recovery assertion. Both engines skip purge for a signerless
+            // self-pointer with prior founding, matching words and zero blocks.
+            // The writer name matches but native cannot sign and writes no init.
+            let node = open(dir.path(), json!({})).await;
+            assert_eq!(node.status_value().await.writer, channel_key());
+            assert!(!node.channel().signs_genesis());
+            close(node).await;
+            assert_eq!(creator_log_length(dir.path()).await, 0);
+        } else if decided {
             let (_, writer) = start(dir.path(), json!({})).await;
             assert_eq!(writer, channel_key());
             assert!(creator_log_length(dir.path()).await > 0);
