@@ -438,6 +438,107 @@ async fn many_films_replicate_across_more_than_twenty_four_cores() {
     follower.close().await.expect("follower closes");
 }
 
+/// The prune visits only cores the catalog still lists, so the removed title shares its core with
+/// a listed one. Dropping the hold at the end shows that the same prune does clear those blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_disk_prune_spares_a_kept_copy_whose_title_left_the_catalog() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+
+    let saved = publish_bytes(&seeder, "imdb:tt0000005", &vec![7; 700 * 1024]).await;
+    assert_eq!(saved.announce.blob.block_offset, 0);
+    assert_eq!(saved.announce.blob.block_length, 2);
+    let blobs = saved.announce.blobs.as_str();
+    let pointer = |id: &str, blobs: &str| {
+        let mut op = serde_json::to_value(&saved.announce).unwrap();
+        op["id"] = json!(id);
+        op["title"] = json!(id);
+        op["blobs"] = json!(blobs);
+        op["size"] = json!(4096);
+        op["blob"] =
+            json!({"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4096});
+        op
+    };
+    let listed = seeder
+        .publish_channel(pointer("imdb:tt0000006", blobs), None)
+        .await
+        .expect("publish a title over the first block");
+
+    let replica = node(replica_dir.path(), &bootstrap, Some(&saved.channel)).await;
+    wait_listed(
+        &replica,
+        &[saved.announce.id.clone(), listed.announce.id.clone()],
+    )
+    .await;
+    let (traffic, detach) = replica.traffic_gate(0.0);
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        traffic.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 0.0),
+        None,
+    );
+    let done = replicator.replicate(json!({ "once": true })).await;
+    assert_eq!(done["replicatedEntries"], 2, "{done}");
+    replica.keep_copy(blobs, true);
+
+    // A title nobody holds stays pending, and an impossible reserve makes its pass prune.
+    let pending = seeder
+        .publish_channel(pointer("imdb:tt0000007", &"00".repeat(32)), None)
+        .await
+        .expect("publish unheld pointer");
+    seeder.remove(&saved.key).await.expect("remove saved title");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let entries = replica
+                .search(None, SearchOptions::default())
+                .await
+                .expect("search");
+            let lists = |id: &str| entries.iter().any(|entry| entry.id == id);
+            if lists(&listed.announce.id)
+                && lists(&pending.announce.id)
+                && !lists(&saved.announce.id)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the follower drops the saved title within 120 seconds");
+    let core = replica.blob_core(blobs).await.unwrap();
+    assert_eq!(
+        core.count_local(0, 2),
+        2,
+        "premise: losing the title alone clears nothing"
+    );
+
+    let full_disk = json!({ "once": true, "minFreeBytes": u64::MAX as f64 });
+    let full = replicator.replicate(full_disk.clone()).await;
+    assert_eq!(full["skippedDiskFull"], 1, "{full}");
+    let core = replica.blob_core(blobs).await.unwrap();
+    assert_eq!(core.count_local(0, 2), 2, "the prune spares the kept copy");
+
+    replica.keep_copy(blobs, false);
+    let full = replicator.replicate(full_disk).await;
+    assert_eq!(full["skippedDiskFull"], 1, "{full}");
+    let core = replica.blob_core(blobs).await.unwrap();
+    assert_eq!(core.count_local(0, 1), 1, "the listed title stays");
+    assert_eq!(
+        core.count_local(1, 2),
+        0,
+        "without the hold, the prune clears the unlisted block"
+    );
+
+    replicator.close();
+    detach();
+    traffic.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
 #[derive(Default)]
 struct TopicEvents {
     events: std::sync::Mutex<Vec<([u8; 32], bool, Instant)>>,
