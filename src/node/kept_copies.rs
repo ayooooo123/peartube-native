@@ -187,7 +187,9 @@ fn media_or_view(name: &str) -> bool {
     {
         return true;
     }
-    let Some((id, view)) = name.strip_prefix("autobee/").and_then(|s| s.split_once('/'))
+    let Some((id, view)) = name
+        .strip_prefix("autobee/")
+        .and_then(|s| s.split_once('/'))
     else {
         return false;
     };

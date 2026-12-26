@@ -1068,7 +1068,10 @@ where
         }
         let inner = self.inner.clone();
         let Ok(Some(mut found)) = tokio::task::spawn_blocking(move || {
-            let guest = inner.host.guest_store().then(|| inner.channel.local_writer());
+            let guest = inner
+                .host
+                .guest_store()
+                .then(|| inner.channel.local_writer());
             kept_copies::rebuild(inner.store.store(), &inner.storage, guest, || {
                 inner.host.closing()
             })

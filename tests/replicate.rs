@@ -175,7 +175,10 @@ async fn full_disk_skips_a_replica_without_pruning_the_unlisted_saved_tail() {
     let replica = node(replica_dir.path(), &bootstrap, Some(&title.channel)).await;
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {
-            let entries = replica.search(None, SearchOptions::default()).await.unwrap();
+            let entries = replica
+                .search(None, SearchOptions::default())
+                .await
+                .unwrap();
             if entries.iter().any(|e| e.id == title.announce.id) {
                 break;
             }
