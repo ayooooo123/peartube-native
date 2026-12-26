@@ -1736,6 +1736,52 @@ async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
     assert_eq!(h.blobs.owned(&owned_key).map(|m| m.length), Some(1));
 }
 
+#[tokio::test]
+async fn gc_keeps_a_blob_the_user_saved() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let published = h
+        .blobs
+        .publish(
+            put_meta("youtube:saved", "Saved", "video:saved"),
+            BufferSource::new(data(2 * BLOCK)),
+        )
+        .await
+        .expect("publish");
+    let announce = published.announce;
+    let key = unhex32(&announce.blobs);
+    assert!(h.blobs.is_owned_blob(&key));
+    let saved = raw_blocks(&h.store, &key).await;
+    assert_eq!(saved.len(), 2);
+
+    h.blobs.keep_copy(&hex(&key), true);
+    assert!(h.blobs.is_held(&key));
+
+    // The stub channel only records ops, so apply the remove to its view by hand.
+    let entry_key = format!("announce/{}/{}", h.channel.writer_hex(), announce.id);
+    h.channel
+        .append(&json!({ "type": "remove", "key": entry_key }))
+        .await
+        .expect("append remove");
+    lock(&h.channel.0.ops).retain(|(view_key, _)| view_key != entry_key.as_bytes());
+    assert!(
+        !h.blobs
+            .has_live_blob_reference(&key, None)
+            .await
+            .expect("reference check"),
+        "the catalog no longer points at the blob"
+    );
+
+    h.blobs
+        .gc_unreferenced_slot_blob(&announce)
+        .await
+        .expect("gc");
+    assert_eq!(
+        raw_blocks(&h.store, &key).await,
+        saved,
+        "the saved blob keeps every local block"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Legacy migration
 

@@ -3073,6 +3073,12 @@ where
             return Ok(());
         }
         let _gate = self.hex_gate(key).lock_owned().await;
+        // A kept copy or a user pin outranks the catalog, the same protection `clear_cache`
+        // honours: a title removed from the catalog must still keep its bytes when the user
+        // asked to save it.
+        if self.is_held(&key) {
+            return Ok(());
+        }
         if self.is_owned_blob(&key) && !self.inner.slot_set.contains(&key) {
             // A follower that streamed this video asks for its core again while it goes; under
             // the hold no peer's request opens the half-deleted storage.
