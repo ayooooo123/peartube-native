@@ -580,6 +580,7 @@ pub mod safe_dir_scan;
 pub mod sources;
 pub mod storage;
 pub mod storage_breakdown;
+pub mod swarm_health;
 #[cfg(test)]
 mod writer_order_tests;
 
