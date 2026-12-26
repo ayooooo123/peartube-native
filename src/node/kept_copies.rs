@@ -218,6 +218,15 @@ pub(super) fn rebuild(
         head: true,
         hints: false,
     };
+    // This port's corestore keeps the name -> core mapping in the alias table only; a JS corestore
+    // also stamps the core row, which `info.core.alias` reads. Skip media and view cores through
+    // the table so a named media core is never mistaken for one of this device's writer logs.
+    let mut media_discs = HashSet::new();
+    for (alias, discovery) in store.aliases().ok()? {
+        if media_or_view(&alias.name) {
+            media_discs.insert(discovery);
+        }
+    }
     for batch in store.cores().ok()?.chunks(256) {
         for info in store.get_infos(batch, options).ok()? {
             if closing() {
@@ -226,6 +235,7 @@ pub(super) fn rebuild(
             let info = info?;
             let auth = info.auth?;
             if auth.key_pair.is_none()
+                || media_discs.contains(&info.discovery_key)
                 || info
                     .core
                     .alias
