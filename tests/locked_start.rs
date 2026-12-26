@@ -9,13 +9,14 @@
 //! channel of another account (A) instead, or opens B with the keys of the vault.
 //!
 //! The rule the code implements, `resolveLockedChannel` of `src/node/deferred-channel.js` at
-//! `4faf06e4a`: a locked start with no explicit target resolves to
+//! `3f043a18d`: a locked start with no explicit target resolves to
 //! `targetKey || meta.channelKey || foundedKey() || meta.founded`, so the vault's channel comes
 //! first and the founder record decides only when the vault names no channel. An explicit target
 //! still wins. While the vault is locked the resolved channel opens by key, nothing is written in
 //! it, and the founder record on disk does not change.
 //!
-//! A pending Create is different: the marker and the vault agree and the channel core is absent.
+//! A pending Create is different: the marker and the vault agree and the channel core is absent
+//! or empty.
 //! The node exposes no writer until unlock, then opens the channel in this same process.
 //!
 //! Two states are described here and not run, because each needs something this fixture cannot
@@ -220,7 +221,7 @@ async fn recovery_deferred_unlock_opens_the_creator_in_place() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_locked_start_opens_an_existing_empty_core_by_key() {
+async fn a_locked_start_waits_for_unlock_over_an_existing_empty_core() {
     let dir = tempfile::tempdir().expect("folder");
     let guest = open(dir.path(), json!({ "guest": true })).await;
     setup_vault(&guest).await;
@@ -232,16 +233,19 @@ async fn a_locked_start_opens_an_existing_empty_core_by_key() {
     let locked = locked_start(dir.path()).await;
     let status = locked.status_value().await;
     assert_eq!(status.channel, key);
-    assert!(!status.writer.is_empty());
-    assert_ne!(status.writer, key);
+    assert_eq!(status.writer, "", "no writer before unlock");
     assert!(!status.writable);
-    assert_eq!(status.channel_problem, "waits-for-channel-copy");
-    let writer = status.writer;
+    assert_eq!(status.channel_problem, "waits-for-vault-unlock");
     locked
         .unlock_vault(json!({ "vmkHex": VAULT_KEY }))
         .await
         .expect("unlock");
-    assert_eq!(locked.status_value().await.writer, writer);
+    // Nothing in the store says that this device made the channel, so it opens by key.
+    let status = locked.status_value().await;
+    assert!(!status.writer.is_empty());
+    assert_ne!(status.writer, key);
+    assert!(!status.writable);
+    assert_eq!(status.channel_problem, "waits-for-channel-copy");
     close(locked).await;
     assert_eq!(log_head(dir.path(), key).await.0, 0);
     let saved = read_json(&dir.path().join("identity.json"));

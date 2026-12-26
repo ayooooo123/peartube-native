@@ -865,6 +865,36 @@ async fn recovery_interrupted_creation_reopens_the_empty_creator() {
     assert!(creator_log_length(dir.path()).await > 0);
 }
 
+/// A by-key open leaves an own log that refers to the channel. Once the Create went on, that log
+/// must not take the channel from its creator on a later start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovered_creator_stays_the_creator_on_every_later_start() {
+    let key = key32(channel_key());
+    let dir = empty_store();
+    let store = Corestore::open(&dir.path().join("corestore")).expect("store");
+    let ns = store.namespace(format!("channel:{}", channel_key()));
+    let own = ns.get(GetOptions::name("local")).await.expect("writer");
+    for mark in ["peartube/founding", "referrer"] {
+        own.set_user_data(mark, Some(&key)).await.expect("marker");
+    }
+    let bootstrap = store.get(GetOptions::key(key)).await.expect("by key");
+    bootstrap
+        .set_user_data("autobee/local", Some(own.key()))
+        .await
+        .expect("pointer");
+    bootstrap.close();
+    own.close();
+    store.close().await;
+    let saved = json!({ "newChannel": channel_key(), "masterSeed": IDENTITY.master_seed_hex() });
+    fs::write(dir.path().join("identity.json"), saved.to_string()).expect("identity");
+    for run in ["the recovery", "the next start", "the start after that"] {
+        let node = open(dir.path(), json!({})).await;
+        assert_eq!(node.status_value().await.writer, channel_key(), "{run}");
+        assert!(node.channel().writable(), "{run}");
+        close(node).await;
+    }
+}
+
 /// A by-key open cannot learn its signer. Only a decision made before that open
 /// permits the matching account to replace the empty bootstrap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

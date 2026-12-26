@@ -1941,11 +1941,12 @@ async fn open_node(
                 .find(|key| !key.is_empty())
                 .and_then(parse_hex32);
             }
-            if let Some(key) = target_key
+            if target_key.is_some()
                 && identity.new_channel_key() == meta.channel_key
-                && Some(key) == parse_hex32(&meta.channel_key)
+                && target_key == parse_hex32(&meta.channel_key)
             {
-                deferred = !founder::has_core(shared.storage.store(), &key)?;
+                deferred =
+                    !founder::holds_blocks(shared.storage.store(), &meta.channel_key).await?;
             }
         } else if target_key.is_none() {
             target_key = identity

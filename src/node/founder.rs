@@ -65,6 +65,7 @@ async fn open_stored(store: &Corestore, key: [u8; 32]) -> Result<Option<Session>
 /// writer) and `joined` (a log of this store opened the base by key after a join). A bare false
 /// cannot tell a channel this store only follows from one it never opened, and a caller that cannot
 /// tell them apart founds the channel the person joined, which gives that channel a second writer.
+/// `founding` outranks `joined`: a store that joined first never gets that record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StoreGenesis {
     pub signs_genesis: bool,
@@ -83,7 +84,9 @@ const UNOPENED: StoreGenesis = StoreGenesis {
 /// store that joined the base records its own log there instead.
 ///
 /// Opening as the creator also replaced the record of a linked device's own log, so such a store is
-/// repaired here: an own log that refers to this base outranks a conflicting creator record.
+/// repaired here: an own log that refers to this base outranks the record, unless this store founded
+/// the base (`CREATED` or `FOUNDING`). A creator can have such a log: a start that opened the base
+/// by key, before the Create went on, left it.
 /// When nothing is proven, the base opens by key with an own log: that can
 /// never fork, and it waits until the base admits it.
 ///
@@ -99,8 +102,8 @@ pub(super) async fn store_signs_genesis(
     let Some(genesis) = open_stored(store, key).await? else {
         let logs = own_logs(store, namespaces, &key).await?;
         return Ok(StoreGenesis {
-            joined: logs.joined.is_some(),
-            founding: logs.founding && logs.joined.is_none(),
+            joined: logs.joined.is_some() && !logs.founding,
+            founding: logs.founding,
             ..UNOPENED
         });
     };
@@ -116,6 +119,12 @@ async fn signs_or_repair(
     genesis: &Session,
     unproven: impl Future<Output = Result<bool, String>> + Send,
 ) -> Result<StoreGenesis, String> {
+    if genesis.user_data(CREATED).map_err(text)?.is_some() {
+        return Ok(StoreGenesis {
+            signs_genesis: true,
+            ..UNOPENED
+        });
+    }
     let logs = own_logs(store, namespaces, key).await?;
     let local = genesis.user_data(LOCAL).map_err(text)?;
     let legacy = genesis.user_data("autobase/local").map_err(text)?;
@@ -128,24 +137,22 @@ async fn signs_or_repair(
     let writable = genesis.writable();
     let evidence = logs.joined.is_some() || other.is_some() || !writable;
     if recorded.is_some_and(|writer| writer != key) || (recorded.is_none() && !writable) {
-        // Only a durable decision that predates an empty by-key open can authorize recovery.
-        let recover = logs.founding && genesis.length() == 0;
+        // Only a durable decision that predates the by-key open outranks this evidence.
         return Ok(StoreGenesis {
-            joined: !recover,
-            founding: recover,
+            joined: !logs.founding,
+            founding: logs.founding,
             ..UNOPENED
         });
+    }
+    if local.is_none() && legacy.is_some() && !evidence {
+        // Autobee moves the older Autobase pointer itself when it opens the base.
+        return Ok(UNOPENED);
     }
     if logs.founding && !writable && genesis.length() == 0 {
         // A signerless self-pointer is neither a usable signer nor a by-key recovery target.
         return Ok(UNOPENED);
     }
-    if !evidence
-        && (logs.founding
-            || (local.is_some()
-                && genesis.length() > 0
-                && (genesis.user_data(CREATED).map_err(text)?.is_some() || unproven.await?)))
-    {
+    if logs.founding || (!evidence && local.is_some() && genesis.length() > 0 && unproven.await?) {
         return Ok(StoreGenesis {
             signs_genesis: true,
             founding: logs.founding,
@@ -263,22 +270,20 @@ async fn record_new_channel<C: crate::identity::Channel>(
         return Ok(());
     }
     let key = parse_key(hex)?;
-    if has_core(store, &key)? {
-        // An existing bootstrap must stand on its own store records, never a settings mark.
+    let names = channel_namespaces(hex);
+    let logs = own_logs(store, &names, &key).await?;
+    if logs.founding {
+        return Ok(());
+    }
+    if logs.joined.is_some() || has_core(store, &key)? {
+        // A join, or a bootstrap already here, stands on its own store records, never a settings mark.
         identity.drop_new_channel();
         return Ok(());
     }
-    let names = channel_namespaces(hex);
-    let logs = own_logs(store, &names, &key).await?;
-    if logs.joined.is_some() {
-        identity.drop_new_channel();
-    } else if !logs.founding {
-        let log = own_log(&store.namespace(&names[0])).await?;
-        let saved = log.set_user_data(FOUNDING, Some(&key)).await.map_err(text);
-        log.close();
-        saved?;
-    }
-    Ok(())
+    let log = own_log(&store.namespace(&names[0])).await?;
+    let saved = log.set_user_data(FOUNDING, Some(&key)).await.map_err(text);
+    log.close();
+    saved
 }
 
 pub(super) async fn decide_channel_founder<C: crate::identity::Channel>(
@@ -459,41 +464,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_referrer_prevents_a_second_writer_even_with_a_creator_record() {
-        for decision in [CREATED, FOUNDING] {
+    async fn the_created_mark_wins_over_a_joined_log() {
+        for blocks in [0, 1] {
             let (_dir, store) = store();
-            let key = genesis(&store, 1).await;
+            let key = genesis(&store, blocks).await;
             set(&store, key, LOCAL, &key).await;
-            let own = joined(&store, "tracker", key, 1).await;
-            if decision == CREATED {
-                set(&store, key, CREATED, MARK).await;
-            } else {
-                set(&store, own, FOUNDING, &key).await;
-            }
-            assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
-            assert_eq!(record(&store, key).await, Some(own.to_vec()));
+            set(&store, key, CREATED, MARK).await;
+            joined(&store, "tracker", key, 1).await;
+            assert_eq!(signs(&store, key).await, Ok(SIGNS_GENESIS));
+            assert_eq!(record(&store, key).await, Some(key.to_vec()));
         }
     }
 
     #[tokio::test]
-    async fn a_creator_mark_without_founding_or_blocks_is_not_proof() {
+    async fn the_founding_record_wins_over_a_joined_log() {
         let (_dir, store) = store();
-        let key = genesis(&store, 0).await;
+        let key = genesis(&store, 1).await;
         set(&store, key, LOCAL, &key).await;
-        set(&store, key, CREATED, MARK).await;
-        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
-        let own = record(&store, key).await.expect("repaired writer");
-        assert_ne!(own, key);
+        let own = joined(&store, "tracker", key, 1).await;
+        set(&store, own, FOUNDING, &key).await;
+        let founder = StoreGenesis {
+            founding: true,
+            ..SIGNS_GENESIS
+        };
+        assert_eq!(signs(&store, key).await, Ok(founder));
+        assert_eq!(record(&store, key).await, Some(key.to_vec()));
     }
 
+    /// Autobee moves the pointer on open, so a channel from before Autobee keeps its writer.
     #[tokio::test]
-    async fn a_legacy_self_pointer_without_a_writer_record_is_not_proof() {
-        let (_dir, store) = store();
-        let key = genesis(&store, 0).await;
-        set(&store, key, "autobase/local", &key).await;
-        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
-        let own = record(&store, key).await.expect("repaired writer");
-        assert_ne!(own, key);
+    async fn a_legacy_self_pointer_is_left_for_autobee() {
+        for blocks in [0, 1] {
+            let (_dir, store) = store();
+            let key = genesis(&store, blocks).await;
+            set(&store, key, "autobase/local", &key).await;
+            assert_eq!(signs(&store, key).await, Ok(UNOPENED));
+            assert_eq!(record(&store, key).await, None);
+        }
     }
 
     #[tokio::test]
