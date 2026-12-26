@@ -62,6 +62,7 @@ const modulePath = writePatched(
     "'./acquire-copy.js'": `"${pathToFileURL(acquireCopyPath).href}"`,
     "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
     "'./announce-within.js'": appUrl('src/announce-within.js'),
+    "'./acquire-jobs.js'": appUrl('src/acquire-jobs.js'),
     "'#logger'": stub('acquire-mirror-plants.mjs')
   },
   'acquire.mjs'

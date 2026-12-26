@@ -1064,9 +1064,15 @@ impl Node for FakeNode {
             .map_err(|error| AppendError::Failed(error.to_string()))
     }
 
-    fn keep_copy(&self, blobs: &str, on: bool) {
+    async fn hold_copy(&self, blobs: &str) -> Result<(), String> {
         let head: String = blobs.chars().take(4).collect();
-        self.kept.lock().unwrap().push(format!("keep {head} {on}"));
+        self.kept.lock().unwrap().push(format!("keep {head} true"));
+        Ok(())
+    }
+
+    fn release_copy(&self, blobs: &str) {
+        let head: String = blobs.chars().take(4).collect();
+        self.kept.lock().unwrap().push(format!("keep {head} false"));
     }
 
     async fn publish(
@@ -2517,7 +2523,7 @@ async fn cancel_of_an_announcing_job_whose_write_fails_keeps_its_file_and_kept_c
     turns().await;
     acquirer.kick();
     turns().await;
-    assert!(drops_and_keeps(&harness).is_empty());
+    assert_eq!(drops_and_keeps(&harness), ["keep 4444 true"]);
     assert!(acquirer.list().is_empty());
     assert!(saved_ids(&harness).is_empty());
     assert!(done_ids(&harness).is_empty());

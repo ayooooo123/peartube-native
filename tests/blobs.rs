@@ -189,6 +189,7 @@ impl ChannelView for TestChannel {
 #[derive(Default)]
 struct HostState {
     clock: AtomicU64,
+    fresh_locked: bool,
     closing: AtomicBool,
     vault: AtomicBool,
     epoch_key: Mutex<Option<[u8; 32]>>,
@@ -203,8 +204,9 @@ struct HostState {
 struct TestHost(Arc<HostState>);
 
 impl TestHost {
-    fn new(clock: u64) -> Self {
+    fn new(clock: u64, fresh_locked: bool) -> Self {
         let state = HostState {
+            fresh_locked,
             clock: AtomicU64::new(clock),
             ..Default::default()
         };
@@ -230,6 +232,9 @@ impl TestHost {
 }
 
 impl BlobHost for TestHost {
+    fn fresh_locked(&self) -> bool {
+        self.0.fresh_locked
+    }
     fn closing(&self) -> bool {
         self.0.closing.load(Ordering::Acquire)
     }
@@ -367,7 +372,7 @@ async fn harness(primary: [u8; 32], writer: [u8; 32], clock: u64) -> Harness {
     let store = Corestore::open_with_primary_key(dir.path(), primary).expect("corestore");
     let channel = TestChannel::new(primary, writer);
     let swarm = TestSwarm::default();
-    let host = TestHost::new(clock);
+    let host = TestHost::new(clock, true);
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store.clone(),
@@ -1246,7 +1251,7 @@ async fn receiver_evicts_behind_and_drops_future_data_on_a_backward_seek() {
             &vec![data(block_size); blocks as usize],
         )
         .await;
-        let host = TestHost::new(0);
+        let host = TestHost::new(0, true);
         *lock(&host.0.storage) = Some(store.clone());
         let blobs = Blobs::open(
             dir.path().to_owned(),
@@ -1358,6 +1363,7 @@ async fn cache_ceiling_matches_the_app() {
     h.blobs.install_streams(installed);
     h.blobs.set_cache_max_bytes(budget as f64);
     let ceiling = h.blobs.enforce_cache_ceiling(keep).await;
+    assert!(ceiling.evicted > 0, "the fixture must reclaim idle media");
 
     assert_eq!(
         ceiling.evicted,
@@ -1662,6 +1668,215 @@ async fn store_wakeup_does_not_pin_an_owned_blob_session() {
 // Clearing
 
 #[tokio::test]
+async fn guarded_eviction_serializes_with_a_save_and_respects_a_saved_tail() {
+    let h = harness([0x91; 32], [0x92; 32], 0).await;
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let key = replicate_core(&writer, &h.store, "shared", &vec![data(4096); 6]).await;
+    writer.close().await;
+    let session = h.blobs.blob_core(&key).await.unwrap();
+    let name = hex(&key);
+    h.blobs.hold_copy(&name).await.unwrap();
+    let release = h.blobs.release_copy(&name);
+    let (_, held) = tokio::join!(release, h.blobs.hold_copy(&name));
+    held.unwrap();
+    assert_eq!(h.blobs.clear_blob_hex(&key).await, 0);
+    assert_eq!(session.count_local(3, 6), 3);
+    h.blobs.release_copy(&name).await;
+    assert_eq!(h.blobs.clear_blob_hex(&key).await, 6 * 4096);
+    h.store.close().await;
+}
+
+#[tokio::test]
+async fn exhausted_room_allows_cached_playback_but_not_an_uncached_open() {
+    let h = harness([0x91; 32], [0x92; 32], 0).await;
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let key = replicate_core(&writer, &h.store, "film", &[data(4096)]).await;
+    writer.close().await;
+    h.blobs.hold_copy(&hex(&key)).await.unwrap();
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+    assert_eq!(h.blobs.cache_room_bytes().await, 0);
+    assert!(h.blobs.resolve_media([0x31; 32]).await.is_none());
+    let session = h.blobs.resolve_media(key).await.unwrap();
+    assert_eq!(session.count_local(0, 1), 1);
+    session.close();
+    h.store.close().await;
+}
+
+/// Asks the Range server for `first..=last` of a film of 4096-byte blocks: the headers and the body.
+async fn http_range(
+    h: &Harness,
+    key: &[u8; 32],
+    blocks: u64,
+    first: u64,
+    last: u64,
+) -> (String, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let addr = h
+        .blobs
+        .start_server("127.0.0.1:0".parse().expect("address"), 96 * 1024 * 1024)
+        .await
+        .expect("server");
+    let entry: Announce = serde_json::from_value(json!({
+        "type": "announce", "id": "clip:full-disk", "title": "Full disk",
+        "size": blocks * 4096, "sha256": hex(&[0; 32]), "blobs": hex(key),
+        "blob": { "blockOffset": 0, "blockLength": blocks, "byteOffset": 0,
+            "byteLength": blocks * 4096 }
+    }))
+    .expect("announce");
+    let url = h.blobs.stream_url(&entry);
+    let query = url.split_once("/?").expect("stream url").1;
+    let request = format!(
+        "GET /?{query} HTTP/1.1\r\nHost: x\r\nRange: bytes={first}-{last}\r\nConnection: close\r\n\r\n"
+    );
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        socket.write_all(request.as_bytes()).await.expect("request");
+        socket.read_to_end(&mut raw).await.expect("response");
+    })
+    .await
+    .expect("the response ends");
+    h.blobs.stop_server().await;
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers")
+        + 4;
+    let body = raw.split_off(end);
+    (String::from_utf8(raw).expect("header text"), body)
+}
+
+#[tokio::test]
+async fn full_disk_plays_the_cached_range_of_a_partly_cached_film() {
+    let h = harness([0xa1; 32], [0xa2; 32], 1).await;
+    let (_dir, _store, writer) = film_writer(4).await;
+    let key = *writer.key();
+    let viewer = h.blobs.blob_core(&key).await.expect("viewer core");
+    fetch(&writer, &viewer, &[1, 2]).await;
+    counted(&h, &key, 2).await;
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+    assert_eq!(h.blobs.cache_room_bytes().await, 0);
+
+    let (head, body) = http_range(&h, &key, 4, 4096, 3 * 4096 - 1).await;
+    assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+    assert!(body == [data(4096), data(4096)].concat(), "the right bytes");
+    assert_eq!(viewer.count_local(0, 4), 2);
+    h.store.close().await;
+}
+
+#[tokio::test]
+async fn full_disk_refuses_a_film_with_no_local_block() {
+    let h = harness([0xa3; 32], [0xa4; 32], 1).await;
+    let (_dir, _store, writer) = film_writer(4).await;
+    let key = *writer.key();
+    let viewer = h.blobs.blob_core(&key).await.expect("viewer core");
+    // The peer stays connected: only the full disk stops the download.
+    let link = connect(&writer, &viewer);
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+    let (head, _) = http_range(&h, &key, 4, 0, 4095).await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert_eq!(viewer.count_local(0, 4), 0, "no block is stored");
+
+    h.host.set_free_bytes(None);
+    let (head, body) = http_range(&h, &key, 4, 0, 4095).await;
+    assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+    assert!(body == data(4096), "the right bytes");
+    link.0.destroy();
+    link.1.destroy();
+    h.store.close().await;
+}
+
+#[tokio::test]
+async fn full_disk_plays_a_wholly_cached_film_over_http() {
+    let h = harness([0xa5; 32], [0xa6; 32], 1).await;
+    let (_dir, _store, writer) = film_writer(2).await;
+    let key = *writer.key();
+    let viewer = h.blobs.blob_core(&key).await.expect("viewer core");
+    fetch(&writer, &viewer, &[0, 1]).await;
+    counted(&h, &key, 2).await;
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+
+    let (head, body) = http_range(&h, &key, 2, 0, 2 * 4096 - 1).await;
+    assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+    assert!(body == [data(4096), data(4096)].concat(), "the right bytes");
+    h.store.close().await;
+}
+
+#[tokio::test]
+async fn full_disk_serves_the_listed_copy_when_the_failover_copy_is_empty() {
+    use peartube_native::node::blobs::CopyMember;
+    let h = harness([0xa7; 32], [0xa8; 32], 1).await;
+    let (_da, _sa, a) = film_writer(4).await;
+    let (_db, _sb, b) = film_writer(4).await;
+    let listed = h.blobs.blob_core(a.key()).await.expect("listed core");
+    let other = h.blobs.blob_core(b.key()).await.expect("other core");
+    fetch(&a, &listed, &[3]).await;
+    counted(&h, a.key(), 1).await;
+    h.blobs.hold_copy(&hex(a.key())).await.expect("hold");
+    // A listed copy that still has a peer is served without a failover.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while listed.core().peer_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the listed copy's peer leaves");
+    let link = connect(&b, &other);
+    let member = |key: &[u8; 32]| CopyMember {
+        blobs: hex(key),
+        blob: serde_json::from_value(json!({
+            "blockOffset": 0, "blockLength": 4, "byteOffset": 0, "byteLength": 16384
+        }))
+        .expect("blob"),
+    };
+    h.blobs
+        .set_alternates(vec![member(a.key()), member(b.key())]);
+    let roomy = h.blobs.resolve_media(*a.key()).await.expect("with room");
+    assert_eq!(roomy.key(), b.key(), "the copy with a peer is chosen");
+    roomy.close();
+    // The choice fetched the last block to compare the copies. A cleanup then empties the chosen one.
+    other.clear(0, 4).await.expect("clear");
+    assert_eq!(other.count_local(0, 4), 0, "the chosen copy is empty");
+    assert!(other.core().peer_count() > 0, "the failover stays chosen");
+
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+    let full = h.blobs.resolve_media(*a.key()).await;
+    assert_eq!(full.as_ref().map(|s| *s.key()), Some(*a.key()));
+    assert_eq!(listed.count_local(0, 4), 1);
+    assert_eq!(other.count_local(0, 4), 0);
+    link.0.destroy();
+    link.1.destroy();
+    h.store.close().await;
+}
+
+#[tokio::test]
+async fn guarded_eviction_refuses_unknown_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let store = Corestore::open(dir.path()).unwrap();
+    let key = replicate_core(&writer, &store, "shared", &vec![data(4096); 6]).await;
+    writer.close().await;
+    std::fs::write(dir.path().join("jobs.json.corrupt-1"), "[").unwrap();
+    let blobs = Blobs::open(
+        dir.path().to_owned(),
+        store.clone(),
+        TestChannel::new([1; 32], [2; 32]),
+        TestSwarm::default(),
+        TestHost::new(0, false),
+        false,
+    )
+    .await
+    .unwrap();
+    let session = blobs.blob_core(&key).await.unwrap();
+    assert_eq!(blobs.clear_blob_hex(&key).await, 0);
+    assert_eq!(session.count_local(0, 6), 6);
+    store.close().await;
+}
+
+#[tokio::test]
 async fn cold_clear_removes_only_the_selected_title() {
     let primary = [0x93; 32];
     let dir = tempfile::tempdir().unwrap();
@@ -1675,7 +1890,13 @@ async fn cold_clear_removes_only_the_selected_title() {
     drop(store);
 
     let store = Corestore::open_with_primary_key(dir.path(), primary).unwrap();
-    let host = TestHost::new(1);
+    // Reopened store: an intact list names neither of the two cached files.
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!(["ef".repeat(32)]).to_string(),
+    )
+    .unwrap();
+    let host = TestHost::new(1, false);
     let entry = serde_json::from_value(json!({
         "type": "announce", "id": "clip:selected", "title": "Selected",
         "size": 4096, "sha256": hex(&[0; 32]), "blobs": hex(&selected),
@@ -2158,7 +2379,10 @@ async fn film_writer(blocks: usize) -> (tempfile::TempDir, Corestore, hypercore:
     (dir, store, writer)
 }
 
-async fn fetch(writer: &hypercore::Session, viewer: &hypercore::Session, blocks: &[u64]) {
+fn connect(
+    writer: &hypercore::Session,
+    viewer: &hypercore::Session,
+) -> (protomux::Mux, protomux::Mux) {
     let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
     let info = |is_initiator| protomux::StreamInfo {
         is_initiator,
@@ -2169,6 +2393,11 @@ async fn fetch(writer: &hypercore::Session, viewer: &hypercore::Session, blocks:
     let mb = protomux::Mux::new(br, bw, info(false));
     writer.core().replicate(&ma);
     viewer.core().replicate(&mb);
+    (ma, mb)
+}
+
+async fn fetch(writer: &hypercore::Session, viewer: &hypercore::Session, blocks: &[u64]) {
+    let (ma, mb) = connect(writer, viewer);
     for &index in blocks {
         tokio::time::timeout(
             Duration::from_secs(10),

@@ -290,7 +290,18 @@ impl Media {
     ///
     /// The TV build's memory budget caps it: the window's bytes hold permits from
     /// `memory_window_budget`, and a range is only as long as the permits it could take.
+    #[cfg(test)]
     pub fn steer_window(&self, free: u64, rate: f64, playhead_byte: u64) -> bool {
+        self.steer_window_with_room(free, rate, playhead_byte, u64::MAX)
+    }
+
+    pub fn steer_window_with_room(
+        &self,
+        free: u64,
+        rate: f64,
+        playhead_byte: u64,
+        room: u64,
+    ) -> bool {
         let (Some(core), Some(blob)) = (self.core.as_ref(), self.blob) else {
             self.clear_window();
             return false;
@@ -323,7 +334,14 @@ impl Media {
             .and_then(|peer| peer.memory_window_budget());
         // Never plan past the blob's end: a stream near it would hold permits for blocks it has no
         // range for, and the next stream would get none.
-        let target = wanted.min(cache_cap).min((last - first).saturating_mul(bs));
+        if room < bs {
+            self.clear_window();
+            return false;
+        }
+        let target = wanted
+            .min(cache_cap)
+            .min((last - first).saturating_mul(bs))
+            .min(room / bs * bs);
         // The window's own permits are free for its next plan: it hands them back when it moves.
         // Counting them as taken made a window that held the whole pool see it empty on the next
         // tick, shrink to one block, then grow back on the tick after. When the budget is what
@@ -356,7 +374,8 @@ impl Media {
             let mut window = self.window.lock().expect("cast window");
             if let Some(window) = window.as_mut()
                 && first.abs_diff(window.start) < step
-                && end.abs_diff(window.end) < step
+                && window.end <= end
+                && end - window.end < step
             {
                 window.short = short;
                 return false;
@@ -949,6 +968,21 @@ mod tests {
         .unwrap_or_else(|_| panic!("block {index} arrives"))
         .expect("get")
         .expect("a block");
+    }
+
+    #[tokio::test]
+    async fn exhausted_room_prevents_and_cancels_read_ahead() {
+        let stream = peers(0).await;
+        let media = media(stream.reader.clone(), 400);
+        let steer = |room| media.steer_window_with_room(64 << 30, 8.0e6, 0, room);
+        assert!(!steer(0));
+        assert_eq!(media.window_range(), None);
+        assert!(steer(3 * BS as u64));
+        assert_eq!(media.window_range(), Some((0, 3)));
+        assert!(steer(2 * BS as u64));
+        assert_eq!(media.window_range(), Some((0, 2)));
+        assert!(!steer(BS as u64 - 1));
+        assert_eq!(media.window_range(), None);
     }
 
     #[tokio::test]

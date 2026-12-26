@@ -49,6 +49,7 @@ use crate::node::api::{
     Published, PutMeta, RechunkResult, StorageGc, SyncResult,
 };
 use crate::node::hash_state::{SHA256_STATE_BYTES, Sha256State, base64_decode};
+use crate::node::kept_copies::{self, KeptCopies};
 use crate::node::storage::{STORE_VERSION, read_core_stats_from_store};
 use crate::protocol::{
     BLOB_BLOCK_SIZE, BlobSize, clean_text, decode_op, format_watch_uri, is_hex64,
@@ -116,7 +117,7 @@ fn hex(bytes: &[u8]) -> String {
     crate::protocol::hex_encode(bytes)
 }
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+pub(super) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
     }
@@ -173,6 +174,7 @@ pub enum BlobsError {
         got: String,
     },
     Closing,
+    KeptUnknown,
     Core(CoreError),
     Store(corestore::Error),
     Bee(hyperbee::Error),
@@ -215,6 +217,10 @@ impl std::fmt::Display for BlobsError {
                 )
             }
             Self::Closing => write!(f, "Node closing"),
+            Self::KeptUnknown => write!(
+                f,
+                "PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute."
+            ),
             Self::Core(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
             Self::Bee(e) => write!(f, "{e}"),
@@ -264,6 +270,12 @@ pub type SendFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = 
 /// What the blob store reads from the node besides the channel: the catalog, the vault's epoch
 /// keys, the storage engine's maintenance calls, the clock and the closing flag.
 pub trait BlobHost: Send + Sync {
+    fn guest_store(&self) -> bool {
+        false
+    }
+    fn fresh_locked(&self) -> bool {
+        false
+    }
     fn closing(&self) -> bool;
     /// Something the app shows changed (the JS `ctx.update()`).
     fn update(&self);
@@ -730,7 +742,8 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// `sourcePeers`: peers that have sent this node verified blocks, forgotten with the peer's
     /// last connection. Only their `peartube/bulk-busy` claims count.
     source_peers: Mutex<HashSet<[u8; 32]>>,
-    kept: Mutex<Vec<[u8; 32]>>,
+    kept: Mutex<KeptCopies>,
+    rebuilding_kept: tokio::sync::Mutex<()>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
@@ -810,6 +823,7 @@ where
             });
         }
         let slot_set: HashSet<[u8; 32]> = slots.iter().map(|s| s.key).collect();
+        let kept = KeptCopies::load(&storage, host.fresh_locked());
         let inner = Arc::new(Inner {
             store,
             storage,
@@ -825,7 +839,8 @@ where
             warm: Mutex::new(Warm::default()),
             block_counts: Mutex::new(HashMap::new()),
             source_peers: Mutex::new(HashSet::new()),
-            kept: Mutex::new(Vec::new()),
+            kept: Mutex::new(kept),
+            rebuilding_kept: tokio::sync::Mutex::new(()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
@@ -876,7 +891,6 @@ where
             blobs.ensure_block_counter(&session).await;
         }
         blobs.load_lru();
-        blobs.load_kept();
         blobs.load_pins();
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
@@ -908,7 +922,7 @@ where
     }
 
     pub fn is_kept(&self, key: &[u8; 32]) -> bool {
-        lock(&self.inner.kept).contains(key)
+        lock(&self.inner.kept).keys.contains(key)
     }
 
     pub fn is_pinned_key(&self, key: &str) -> bool {
@@ -925,7 +939,7 @@ where
     }
 
     pub fn kept_keys(&self) -> HashSet<[u8; 32]> {
-        lock(&self.inner.kept).iter().copied().collect()
+        lock(&self.inner.kept).keys.clone()
     }
 
     pub fn pinned_blob_keys(&self) -> HashSet<[u8; 32]> {
@@ -986,49 +1000,94 @@ where
         out
     }
 
-    pub fn keep_copy(&self, hex_key: &str, on: bool) {
-        if !is_hex64(hex_key) {
-            return;
-        }
-        let Some(key) = parse_hex32(hex_key) else {
-            return;
-        };
-        let mut kept = lock(&self.inner.kept);
-        let has = kept.contains(&key);
-        if has == on {
-            return;
-        }
-        let mut next = kept.clone();
-        if on {
-            next.push(key);
-        } else {
-            next.retain(|k| *k != key);
-        }
-        let list: Vec<Value> = next.iter().map(|k| Value::String(hex(k))).collect();
-        let payload = Value::Array(list).to_string();
-        let path = self.inner.storage.join("kept-copies.json");
-        if write_private_atomic(&path, payload.as_bytes()).is_ok() {
-            *kept = next;
+    pub async fn hold_copy(&self, hex_key: &str) -> Result<(), String> {
+        let key = parse_hex32(hex_key).ok_or("Invalid saved file key")?;
+        let _gate = self.hex_gate(key).lock_owned().await;
+        lock(&self.inner.kept).set(&self.inner.storage, key, true)
+    }
+
+    // Take the gate before handing work to the executor. A delayed release must
+    // never run after a newer save has acquired the same key. On contention the
+    // conservative answer is to leave the hold in place.
+    pub fn release_copy(&self, hex_key: &str) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        let blobs = self.clone();
+        let release = parse_hex32(hex_key)
+            .filter(|key| self.is_kept(key))
+            .and_then(|key| {
+                self.hex_gate(key)
+                    .try_lock_owned()
+                    .ok()
+                    .map(|gate| (key, gate))
+            });
+        async move {
+            let Some((key, _gate)) = release else {
+                return;
+            };
+            let _scan = inner.rebuilding_kept.lock().await;
+            let scan = inner.clone();
+            let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
+                let guest = scan.host.guest_store().then(|| scan.channel.local_writer());
+                kept_copies::rebuild(scan.store.store(), &scan.storage, guest, || {
+                    scan.host.closing()
+                })
+            })
+            .await
+            else {
+                return;
+            };
+            if found.contains(&key)
+                || !matches!(blobs.has_live_blob_reference(&key, None).await, Ok(false))
+                || inner.host.closing()
+            {
+                return;
+            }
+            let mut kept = lock(&inner.kept);
+            if kept.known
+                && let Err(err) = kept.set(&inner.storage, key, false)
+            {
+                eprintln!("keeping saved file after failed release: {err}");
+            }
         }
     }
 
-    fn load_kept(&self) {
-        let path = self.inner.storage.join("kept-copies.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
-            return;
-        };
-        let mut kept = lock(&self.inner.kept);
-        for item in list {
-            if is_hex64(&item)
-                && let Some(key) = parse_hex32(&item)
-                && !kept.contains(&key)
-            {
-                kept.push(key);
+    async fn settle_kept(&self) -> bool {
+        if lock(&self.inner.kept).known {
+            return true;
+        }
+        let _scan = self.inner.rebuilding_kept.lock().await;
+        {
+            let kept = lock(&self.inner.kept);
+            if kept.known {
+                return true;
+            }
+            // A guest can cross-check a clean [] but cannot reconstruct a lost list.
+            if self.inner.host.guest_store() && !kept.reads_empty {
+                return false;
             }
         }
+        let inner = self.inner.clone();
+        let Ok(Some(mut found)) = tokio::task::spawn_blocking(move || {
+            let guest = inner
+                .host
+                .guest_store()
+                .then(|| inner.channel.local_writer());
+            kept_copies::rebuild(inner.store.store(), &inner.storage, guest, || {
+                inner.host.closing()
+            })
+        })
+        .await
+        else {
+            return false;
+        };
+        if self.inner.host.closing() {
+            return false;
+        }
+        found.retain(|key| !self.is_owned_blob(key));
+        // A complete scan may name nothing. Merge rather than replace: hold_copy
+        // can have added a save while the blocking scan was running.
+        lock(&self.inner.kept).settle(&self.inner.storage, found);
+        true
     }
 
     fn load_pins(&self) {
@@ -1082,7 +1141,7 @@ where
 
     /// Total local bytes of non-owned pinned and kept copies ("Saved on device").
     pub fn held_total_bytes(&self) -> u64 {
-        let mut held_keys: HashSet<[u8; 32]> = lock(&self.inner.kept).iter().copied().collect();
+        let mut held_keys = self.kept_keys();
         held_keys.extend(lock(&self.inner.pins).by_blob.keys().copied());
         let cores = lock(&self.inner.cores);
         let ledger = lock(&self.inner.ledger);
@@ -1229,16 +1288,33 @@ where
         if self.inner.host.closing() {
             return true;
         }
+        if self
+            .cache_floor_bytes()
+            .is_some_and(|room| room < BLOB_BLOCK_SIZE)
+        {
+            return false;
+        }
+        let mut events = core.events();
         let bag = RequestBag::new();
         let download = core.download_with_bag(start, Some(end), true, bag.clone());
-        let stall_budget = Duration::from_millis(PIN_STALL_MS);
-        let ok = match tokio::time::timeout(stall_budget, download).await {
-            Ok(Ok(done)) => done,
-            _ => {
-                bag.destroy("pin download stalled");
-                false
+        let deadline = tokio::time::sleep(Duration::from_millis(PIN_STALL_MS));
+        tokio::pin!(deadline, download);
+        let ok = loop {
+            tokio::select! {
+                result = &mut download => break result.unwrap_or(false),
+                _ = &mut deadline => break false,
+                event = events.recv() => {
+                    if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed))
+                        || self.cache_floor_bytes().is_some_and(|room| room < BLOB_BLOCK_SIZE)
+                    {
+                        break false;
+                    }
+                }
             }
         };
+        if !ok {
+            bag.destroy("pin download stalled or out of space");
+        }
         if ok {
             self.sync_block_counter(&core).await;
             self.record_cached(
@@ -1318,9 +1394,9 @@ where
             let open = self.open_core(&blob_key);
             let have = self.entry_cached_bytes(open.as_ref(), &entry).await;
             let need = entry.size.saturating_sub(have);
-            if let Some(floor) = self.cache_floor_bytes() {
-                let room = floor.saturating_add(self.cached_total_bytes().await);
-                if need > room {
+            if self.cache_floor_bytes().is_some_and(|room| need > room) {
+                self.enforce_cache_ceiling(Some(blob_key)).await;
+                if self.cache_floor_bytes().is_none_or(|room| need > room) {
                     return Err(CodedError {
                         message: "Not enough free space to keep this on device".to_owned(),
                         code: None,
@@ -1351,6 +1427,7 @@ where
             channel,
             at: existing_at.unwrap_or_else(|| self.inner.host.now_ms()),
         };
+        let _gate = self.hex_gate(blob_key).lock_owned().await;
         self.commit_pin(key, Some(record))
             .map_err(|e| CodedError::new(e.to_string()))?;
         self.queue_pin_download(key);
@@ -1417,6 +1494,10 @@ where
                 && entry.blobs != rec.blobs
             {
                 let old_blob = parse_hex32(&rec.blobs);
+                let Some(key) = parse_hex32(&entry.blobs) else {
+                    continue;
+                };
+                let _gate = self.hex_gate(key).lock_owned().await;
                 let updated = PinRecord {
                     blobs: entry.blobs.clone(),
                     blob: PinBlob {
@@ -2962,7 +3043,7 @@ where
             let has_local_blobs = {
                 let ledger = lock(&self.inner.ledger);
                 !ledger.owned.is_empty() || ledger.cached.values().any(|meta| meta.blocks > 0)
-            } || !lock(&self.inner.kept).is_empty()
+            } || !lock(&self.inner.kept).keys.is_empty()
                 || !lock(&self.inner.pins).by_blob.is_empty()
                 || self
                     .inner
@@ -3128,7 +3209,11 @@ where
 
     /// Drains spent blocks behind the playhead, oldest first, and reclaims the space once.
     pub async fn evict_behind(&self, key: &[u8; 32], blob: BlobId, opts: EvictOptions) -> u64 {
-        if blob.block_length <= 16 || self.is_owned_blob(key) || self.is_held(key) {
+        if blob.block_length <= 16
+            || self.is_owned_blob(key)
+            || !self.settle_kept().await
+            || self.is_held(key)
+        {
             return 0;
         }
         let _gate = self.hex_gate(*key).lock_owned().await;
@@ -3236,6 +3321,15 @@ where
             .map(|bytes| bytes.saturating_sub(CACHE_DISK_RESERVE))
     }
 
+    pub async fn cache_room_bytes(&self) -> u64 {
+        let floor = self.cache_floor_bytes().unwrap_or(u64::MAX);
+        let limit = self.cache_max_bytes();
+        if floor == 0 || limit == 0 {
+            return floor;
+        }
+        floor.min(limit.saturating_sub(self.cached_total_bytes().await))
+    }
+
     /// The one estimate the ceiling and `status()` share.
     pub async fn cached_total_bytes(&self) -> u64 {
         let mut total = 0u64;
@@ -3314,6 +3408,7 @@ where
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
             || self.is_owned_blob(key)
+            || !self.settle_kept().await
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
@@ -3447,8 +3542,15 @@ where
         let _pass = self.inner.ceiling_pass.lock().await;
         let _ = self.hydrate_cached_lru().await;
         let _ = self.adopt_orphan_cores(false).await;
+        let known = self.settle_kept().await;
         let budget = self.cache_max_bytes();
         let mut total = self.cached_total_bytes().await;
+        if !known {
+            return CacheCeiling {
+                evicted: 0,
+                cached_bytes: total,
+            };
+        }
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
         let limit = if budget > 0 {
             match self.cache_floor_bytes() {
@@ -3777,6 +3879,9 @@ where
         key: Option<&str>,
         keep_blobs_hex: Option<[u8; 32]>,
     ) -> Result<CacheCleared, BlobsError> {
+        if !self.settle_kept().await {
+            return Err(BlobsError::KeptUnknown);
+        }
         if let Some(key) = key {
             return self.clear_cache_entry(key).await;
         }
@@ -4649,6 +4754,16 @@ where
 
     /// `warm`: joins the swarm and prefetches the head and the moov/cues tail.
     pub async fn warm(&self, entry: &Announce) -> Result<(), BlobsError> {
+        let length = entry.blob.byte_length;
+        let need = if length == 0 {
+            30 * BLOB_BLOCK_SIZE
+        } else {
+            length.min(30 * BLOB_BLOCK_SIZE)
+        };
+        if self.cache_room_bytes().await < need {
+            self.schedule_ceiling(None);
+            return Ok(());
+        }
         let Some(key) = parse_hex32(&entry.blobs) else {
             return Ok(());
         };
@@ -5000,11 +5115,22 @@ where
             if !blob_local && core.core().peer_count() == 0 {
                 self.inner.swarm.refresh_overlay(None);
             }
-            let serve_key = if !blob_local && encryption_key.is_none() {
+            let mut serve_key = if !blob_local && encryption_key.is_none() {
                 self.pick_copy(key).await.unwrap_or(key)
             } else {
                 key
             };
+            if !blob_local && self.cache_room_bytes().await < BLOB_BLOCK_SIZE {
+                // The resolver does not know the range, so any local block may be the one asked for.
+                let has_blocks = |s: &Session| s.count_local(0, s.length()) > 0;
+                if serve_key != key && self.open_core(&serve_key).is_none_or(|s| !has_blocks(&s)) {
+                    serve_key = key;
+                }
+                if serve_key == key && !has_blocks(&core) {
+                    self.schedule_ceiling(None);
+                    return None;
+                }
+            }
             // Serialize acquisition with the budget pass's final check and clear.
             // After this gate drops the response's own session protects the core.
             let _gate = self.hex_gate(serve_key).lock_owned().await;
