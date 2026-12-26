@@ -59,7 +59,7 @@ jobs:
             echo "JS_REF $ref is not an ancestor of app main: a push to main must name a commit app main has"
             exit 1
           fi
-          body=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH")
+          body=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.number }}" --jq .body)
           printf '%s' "$body" | grep -Eq "Pending-jsRef:.*${ref:0:9}.*main" || {
             echo "JS_REF $ref is not an ancestor of app main: the pull request body must justify it in one line, for example \"Pending-jsRef: $ref is an unmerged app commit; it moves to app main when this change lands.\""
             exit 1
