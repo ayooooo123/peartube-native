@@ -956,7 +956,11 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     // No folder goes, whatever its marker says: the one whose channel is still live in it
     // (`holdsActive`) and the one that left private entries behind (`locked`) survive beside the
     // finished one, and every folder's bytes stay.
-    assert_eq!((res.removed, res.freed_bytes, res.kept), (0, 0, 3), "{res:?}");
+    assert_eq!(
+        (res.removed, res.freed_bytes, res.kept),
+        (0, 0, 3),
+        "{res:?}"
+    );
     assert!(res.kept_bytes >= 3 * 4096, "{res:?}");
     assert!(valid_dir.exists(), "valid dir must survive");
     assert!(holds_active.exists(), "holdsActive dir must survive");

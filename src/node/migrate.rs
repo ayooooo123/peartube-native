@@ -206,6 +206,85 @@ impl Marker {
     }
 }
 
+/// `RECLAIM_HISTORY_FILE`: the marker's own history, kept beside the active store. The marker lives
+/// in the old folder, which can refuse the write; this copy is then what stops a later start from
+/// copying a deleted title back, or from importing a folder's follows again. Written only when the
+/// marker write failed.
+const RECLAIM_HISTORY_FILE: &str = ".reclaim-history.json";
+
+/// `readReclaimHistory`: the titles and imported folders a refused marker write left beside the
+/// active store. A file of another version, or one for another channel, is ignored.
+fn read_reclaim_history(storage: &Path, to: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let saved = match std::fs::read(storage.join(RECLAIM_HISTORY_FILE)) {
+        Ok(raw) => serde_json::from_slice::<Value>(&raw).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (BTreeSet::new(), BTreeSet::new());
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            eprintln!("reclaim history read failed; ignoring it: {error}");
+            return (BTreeSet::new(), BTreeSet::new());
+        }
+    };
+    if saved.get("version").and_then(Value::as_u64) != Some(1)
+        || saved.get("to").and_then(Value::as_str) != Some(to)
+    {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+    let strings = |field: &str| {
+        saved
+            .get(field)
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.as_str().map(str::to_owned))
+                    .collect::<BTreeSet<String>>()
+            })
+            .unwrap_or_default()
+    };
+    (strings("titles"), strings("follows"))
+}
+
+/// `saveMarkerOrHistory`: the marker first. When the old folder refuses that write, the same
+/// history is kept beside the active store instead, so a later start still knows the titles that
+/// were in the library and whose follows were imported. The marker's error is returned either way.
+fn save_marker_or_history(
+    marker: &Marker,
+    storage: &Path,
+    keep_titles: &BTreeSet<String>,
+    keep_follows: &[PathBuf],
+) -> Result<(), String> {
+    match marker.save() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let (mut titles, mut follows) = read_reclaim_history(storage, &marker.to);
+            titles.extend(keep_titles.iter().cloned());
+            follows.extend(keep_follows.iter().map(|dir| dir.display().to_string()));
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let saved = serde_json::json!({
+                "version": 1,
+                "to": marker.to,
+                "at": at,
+                "titles": titles.into_iter().collect::<Vec<String>>(),
+                "follows": follows.into_iter().collect::<Vec<String>>(),
+            });
+            if let Err(write) = write_json_state(
+                &storage.join(RECLAIM_HISTORY_FILE),
+                format!("{saved}\n").as_bytes(),
+            ) {
+                eprintln!("reclaim history not saved: {}", write.message());
+            }
+            Err(error)
+        }
+    }
+}
+
 /// `migrateLocalLibrary({ legacyDirs, cleanupGhosts, force })`. The run goes on when the caller
 /// drops it, as a JS promise does.
 pub async fn migrate_local_library(
@@ -1071,11 +1150,25 @@ async fn import_follows_once(shared: &Shared, dir: &Path, primary: &str, import:
         return;
     }
     let mut marker = Marker::read(dir, primary);
-    if marker.follows || !import(dir) {
+    if marker.follows {
+        return;
+    }
+    let storage = shared.storage.path();
+    // `readReclaimHistory`: a folder whose follows were imported while the marker write failed is
+    // not imported again, so a creator the user unfollowed does not come back.
+    if read_reclaim_history(storage, primary)
+        .1
+        .contains(&dir.display().to_string())
+    {
+        return;
+    }
+    if !import(dir) {
         return;
     }
     marker.follows = true;
-    if let Err(error) = marker.save() {
+    if let Err(error) =
+        save_marker_or_history(&marker, storage, &marker.titles, &[dir.to_path_buf()])
+    {
         eprintln!("legacy discover follows import failed: {error}");
     }
 }
@@ -1368,9 +1461,11 @@ async fn copy_old_titles(
     }
     report.skipped = found.skipped;
 
-    // Saved before the first copy, so a title that the user deletes during the copy is known.
-    if found.unsaved && !found.plan.is_empty() {
-        marker.save()?;
+    // Saved before the first copy, so a title that the user deletes during the copy is known. It
+    // runs also when every title is in the library already: that is the same knowledge, and a
+    // refused write must keep it.
+    if found.unsaved {
+        save_marker_or_history(marker, shared.storage.path(), &marker.titles, &[])?;
     }
     let mut left = found
         .plan
@@ -1397,7 +1492,7 @@ async fn copy_old_titles(
                 report.copied += 1;
                 // Only now: the library holds the title for good.
                 marker.titles.insert(title.fingerprint.clone());
-                marker.save()?;
+                save_marker_or_history(marker, shared.storage.path(), &marker.titles, &[])?;
             }
             Ok(CopyOutcome::Missing(reason)) => {
                 let named = missing_title(&title.op, reason);
@@ -1434,7 +1529,7 @@ async fn copy_old_titles(
         unmigrated: missing.len() as u64,
         missing,
     });
-    marker.save()?;
+    save_marker_or_history(&marker, shared.storage.path(), &marker.titles, &[])?;
     report.complete = true;
     channels.retain(|key| !found.unclean.contains(key));
     report.failed_channels.extend(found.unclean);
@@ -1478,6 +1573,11 @@ async fn migrate_legacy_dir(
     if !has_store {
         return Ok(LegacyDirReport::default());
     }
+    // `readReclaimHistory`: a marker write that failed before this start left the same history
+    // beside the active store. Take it in, so a title the user deleted is not copied back.
+    marker
+        .titles
+        .extend(read_reclaim_history(shared.storage.path(), &marker.to).0);
     // Opening a store writes in it, so a full disk stops here.
     if free_disk_bytes_or_unbounded(shared.storage.path()) < COPY_FREE_MARGIN {
         return Err("not enough free space to open an old folder".to_owned());

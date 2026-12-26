@@ -3839,6 +3839,154 @@ async fn a_same_store_channel_with_an_uncopied_entry_keeps_its_follow() {
     }
 }
 
+/// The app's `migrate.js` at 6524efcea7: a plan with nothing to copy still writes the marker, so a
+/// title that is in the library but not in the marker is not lost when the write is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_copy_plan_still_keeps_the_history_when_the_marker_write_is_refused() {
+    let (old, _key) = followed_store(2).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let active = dir.path().to_path_buf();
+    let node = seeded(dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    let primary = node.status().await.channel;
+    let marker = old.path().join(format!(
+        ".migrated-to-{}",
+        primary.get(..16).unwrap_or(&primary)
+    ));
+    let options = || MigrateOptions {
+        legacy_dirs: vec![storage(old.path())],
+        cleanup_ghosts: true,
+        force: false,
+    };
+    let first = node
+        .migrate_local_library(options())
+        .await
+        .expect("first run");
+    assert_eq!(first.copied, 2, "{first:?}");
+    // The marker is dropped, as it is when the user deletes the titles, and the next write refused.
+    std::fs::remove_file(&marker).expect("drop the marker");
+    std::fs::create_dir_all(&marker).expect("marker dir");
+    let second = node.migrate_local_library(options()).await;
+    assert!(
+        second.is_err(),
+        "a refused marker write ends the run: {second:?}"
+    );
+    let history: Value = serde_json::from_slice(
+        &std::fs::read(active.join(".reclaim-history.json")).expect("history beside the store"),
+    )
+    .expect("history json");
+    assert_eq!(history["version"], json!(1), "{history}");
+    assert_eq!(
+        history["titles"].as_array().expect("titles").len(),
+        2,
+        "the library's own titles are in the history: {history}"
+    );
+    node.close().await.expect("close");
+}
+
+/// `saveMarkerOrHistory`: an old folder that refuses the marker write leaves the same history
+/// beside the active store, so a later start still knows what the copy had reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_marker_write_keeps_the_history_beside_the_store() {
+    let (old, _key) = followed_store(2).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let active = dir.path().to_path_buf();
+    let node = seeded(dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    let primary = node.status().await.channel;
+    let marker = old.path().join(format!(
+        ".migrated-to-{}",
+        primary.get(..16).unwrap_or(&primary)
+    ));
+    // The old folder refuses the marker write: a directory sits where the marker file goes.
+    std::fs::create_dir_all(&marker).expect("marker dir");
+    let options = || MigrateOptions {
+        legacy_dirs: vec![storage(old.path())],
+        cleanup_ghosts: true,
+        force: false,
+    };
+    let first = node.migrate_local_library(options()).await;
+    assert!(
+        first.is_err(),
+        "a refused marker write ends the run: {first:?}"
+    );
+    assert!(!marker.is_file(), "the marker was refused");
+    let history: Value = serde_json::from_slice(
+        &std::fs::read(active.join(".reclaim-history.json")).expect("history beside the store"),
+    )
+    .expect("history json");
+    assert_eq!(history["version"], json!(1), "{history}");
+    assert_eq!(history["to"], json!(primary), "{history}");
+    node.close().await.expect("close");
+}
+
+/// `saveMarkerOrHistory` in `importFollowsOnce`: a folder whose follows were imported while the
+/// marker write failed is not imported again, so a creator the user unfollowed does not come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_follows_marker_keeps_the_folder_in_the_history() {
+    const ACCOUNT: &str = "44";
+    let account = ACCOUNT.repeat(32);
+    let (old, _key) = followed_store(0).await;
+    std::fs::write(
+        old.path().join("identity.json"),
+        json!({ "masterSeed": account }).to_string(),
+    )
+    .expect("legacy identity");
+    let dir = tempfile::tempdir().expect("dir");
+    let active = dir.path().to_path_buf();
+    let node = create_node(json!({
+        "storage": active,
+        "bootstrap": [OFFLINE],
+        "worklet": true,
+        "streamServer": false,
+        "masterSeed": account
+    }))
+    .await
+    .expect("create_node");
+    let primary = node.status().await.channel;
+    std::fs::create_dir_all(old.path().join(format!(
+        ".migrated-to-{}",
+        primary.get(..16).unwrap_or(&primary)
+    )))
+    .expect("marker dir");
+    let log = active.join("follows-imported.log");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&seen);
+    let import: peartube_native::node::migrate::FollowsImporter = Arc::new(move |_dir: &Path| {
+        use std::io::Write as _;
+        counted.fetch_add(1, Ordering::SeqCst);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .expect("import log");
+        writeln!(file, "imported").expect("import log line");
+        true
+    });
+    let dirs = || vec![storage(old.path())];
+    node.reclaim_legacy_storage(dirs(), Some(Arc::clone(&import)))
+        .await
+        .expect("first reclaim");
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "the follows were imported");
+    let history: Value = serde_json::from_slice(
+        &std::fs::read(active.join(".reclaim-history.json")).expect("history beside the store"),
+    )
+    .expect("history json");
+    assert_eq!(history["version"], json!(1), "{history}");
+    assert_eq!(
+        history["follows"],
+        json!([storage(old.path())]),
+        "{history}"
+    );
+    node.reclaim_legacy_storage(dirs(), Some(Arc::clone(&import)))
+        .await
+        .expect("second reclaim");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "the history keeps the import from running again"
+    );
+    node.close().await.expect("close");
+}
+
 /// When the same legacy channel appears in two stores and store 1 migrates cleanly while store 2
 /// has a title that fails a SHA-256 check, the marker of store 2 names that title, and the channel
 /// stays followed and present in Account Sync records.
