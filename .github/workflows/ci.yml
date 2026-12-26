@@ -34,6 +34,37 @@ jobs:
           fetch-depth: 0
       - id: jsref
         run: echo "ref=$(cat JS_REF)" >> "$GITHUB_OUTPUT"
+      # JS_REF must name a full app commit on app main: an app commit off main is served only while the PR
+      # ref that carries it lives, and a squash merge leaves it unreachable, so a push to main must name a
+      # commit app main still has. A port pull request pairs an app commit that has not merged yet, so there
+      # it justifies the value in one line of its body instead. `actions/checkout` would also accept a
+      # branch name, and a commit that is not the app's fails later, inside a fixture, naming neither.
+      - name: JS_REF names a commit on app main, or the pull request justifies it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref=$(cat JS_REF)
+          case "$ref" in *[!0-9a-f]*|"") echo "JS_REF is not a full app commit hash: $ref"; exit 1;; esac
+          [ "${#ref}" -eq 40 ] || { echo "JS_REF is not a full app commit hash: $ref"; exit 1; }
+          app=${{ github.repository_owner }}/peartube
+          status=$(gh api "repos/$app/compare/main...$ref" --jq .status 2>/dev/null) || status=absent
+          if [ "$status" = absent ]; then
+            echo "JS_REF $ref is not an app commit: $app does not serve it"
+            exit 1
+          fi
+          case "$status" in
+            behind|identical) echo "JS_REF $ref is on app main"; exit 0;;
+          esac
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "JS_REF $ref is not an ancestor of app main: a push to main must name a commit app main has"
+            exit 1
+          fi
+          body=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH")
+          printf '%s' "$body" | grep -Eq "Pending-jsRef:.*${ref:0:9}.*main" || {
+            echo "JS_REF $ref is not an ancestor of app main: the pull request body must justify it in one line, for example \"Pending-jsRef: $ref is an unmerged app commit; it moves to app main when this change lands.\""
+            exit 1
+          }
+          echo "JS_REF $ref is an unmerged app commit this pull request justifies"
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/peartube
