@@ -631,11 +631,22 @@ async fn a_mark_a_killed_create_left_does_not_found_the_creator_log() {
         channel_key(),
         "the words on disk are the ones this start sent"
     );
-    assert_ne!(status.writer, channel_key(), "never writes in the log of the creator");
-    assert!(!node.channel().writable(), "and waits until the channel admits it");
+    assert_ne!(
+        status.writer,
+        channel_key(),
+        "never writes in the log of the creator"
+    );
+    assert!(
+        !node.channel().writable(),
+        "and waits until the channel admits it"
+    );
     close(node).await;
     assert_eq!(founded(dir.path()), "", "and founds nothing");
-    assert_eq!(creator_log_length(dir.path()).await, 0, "and writes no block");
+    assert_eq!(
+        creator_log_length(dir.path()).await,
+        0,
+        "and writes no block"
+    );
 }
 
 /// The device opens the channel with a log of its own, and waits until the channel admits it.
