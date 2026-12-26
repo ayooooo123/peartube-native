@@ -2256,7 +2256,7 @@ mod tests {
         AccountSync::create(
             AccountOptions {
                 storage: dir.join("account"),
-                wal: false,
+                wal: true,
                 join,
                 blind_mirror_account: false,
                 account_key: String::new(),
