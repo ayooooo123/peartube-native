@@ -61,13 +61,16 @@ jobs:
           fi
           justifies() {
             local target=$1 line rest tok
+            # Lowercase without `${var,,}`: the macOS runner's /bin/bash is 3.2.57, where that
+            # expansion is a bad substitution and the step dies before it can read the body.
+            target=$(printf '%s' "$target" | tr 'A-Z' 'a-z')
             while IFS= read -r line; do
               line=${line%$'\r'}
               [[ "$line" =~ ^[[:space:]]*([-*][[:space:]]+)?Pending-jsRef:[[:space:]]+(.+)$ ]] || continue
               rest=${BASH_REMATCH[2]}
               [[ "$rest" =~ (^|[^[:alnum:]_])[Mm][Aa][Ii][Nn]([^[:alnum:]_]|$) ]] || continue
               while [[ "$rest" =~ (^|[^[:alnum:]_])([0-9a-fA-F]{9,40})([^[:alnum:]_]|$) ]]; do
-                tok=${BASH_REMATCH[2],,}
+                tok=$(printf '%s' "${BASH_REMATCH[2]}" | tr 'A-Z' 'a-z')
                 if [ "${target:0:${#tok}}" = "$tok" ]; then
                   return 0
                 fi
