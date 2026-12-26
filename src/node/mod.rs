@@ -562,6 +562,7 @@ pub mod channel;
 pub mod core;
 pub mod dht_cache;
 pub mod factory;
+mod founder;
 pub mod hash_state;
 mod key_order;
 pub mod local_db;

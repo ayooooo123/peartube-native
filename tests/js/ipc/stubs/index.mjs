@@ -3,7 +3,7 @@ import { clone, fixtures } from '../state.mjs'
 
 export const idleStatus = () => ({
   guest: false,
-  tracker: '', channel: '', writer: '', writable: false, blobs: '', blobBytes: 0, cachedBytes: 0, cacheMaxBytes: 0,
+  tracker: '', channel: '', writer: '', writable: false, channelProblem: '', blobs: '', blobBytes: 0, cachedBytes: 0, cacheMaxBytes: 0,
   peers: 0, lanPeers: 0, downBps: 0, upBps: 0, rxBytes: 0, txBytes: 0,
   routes: { private: bucket(), public: bucket(), lan: bucket() },
   inflightBlocks: 0, rtt: 0, retransmits: 0, sources: [],

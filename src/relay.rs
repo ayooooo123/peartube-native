@@ -779,13 +779,15 @@ impl Relay {
             }
         }
 
-        // A relay started without a channel founds its own, keyed by its writer; saved sources
-        // would otherwise replace it as the primary catalog on the next start.
+        // A relay started without a channel founds its own; saved sources would otherwise replace
+        // it as the primary catalog on the next start.
         let status = node.status().await;
         if text(&cfg("channel")).is_empty() {
             let mut settings = self.0.settings.lock().await;
-            if status.tracker == status.writer {
-                let _ = settings.remember("channel", &json!(status.writer));
+            // The channel, not the writer: a relay linked with the words writes with a log of its
+            // own. It has no tracker when it followed something before it kept its channel.
+            if !status.tracker.is_empty() {
+                let _ = settings.remember("channel", &json!(status.tracker));
             } else {
                 let _ = settings.update(&json!({ "channel": status.writer }));
             }

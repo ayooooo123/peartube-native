@@ -11,7 +11,7 @@ const STREAM = 'http://127.0.0.1:9/?key=aaa&blob=bbb&type=video%2Fmp4'
 const KEY = 'a'.repeat(64)
 
 const STATUS = {
-  guest: false, tracker: 'trk', channel: 'chan', writer: 'wr', writable: true, blobs: 'bl', blobBytes: 3,
+  guest: false, tracker: 'trk', channel: 'chan', writer: 'wr', writable: true, channelProblem: '', blobs: 'bl', blobBytes: 3,
   cachedBytes: 4, cacheMaxBytes: 5, peers: 1, lanPeers: 0, downBps: 0, upBps: 0, rxBytes: 6, txBytes: 7,
   routes: {
     private: { peers: 1, rxBytes: 6, txBytes: 7, downBps: 0, upBps: 0 },

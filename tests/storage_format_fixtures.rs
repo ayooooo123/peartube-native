@@ -131,6 +131,7 @@ fn open_case(table: &Value, case: &Value) {
         vault_key: case["vaultKey"].as_str().map(str::to_owned),
         best_effort_vault_key: false,
         guest: false,
+        found: false,
         channel: NoChannel,
     });
     let mut identity = match opened {
@@ -205,6 +206,9 @@ fn open_case(table: &Value, case: &Value) {
             let seed = saved["masterSeed"].as_str().unwrap_or_default();
             assert!(is_hex64(seed), "{name}: minted seed");
             want["masterSeed"] = json!(seed);
+            if want.get("newChannel").is_some() {
+                want["newChannel"] = json!(channel_key);
+            }
         } else {
             assert_eq!(
                 channel_key,

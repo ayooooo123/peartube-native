@@ -594,6 +594,8 @@ pub struct Channel {
     use_primary: AtomicBool,
     /// `isGuest`: a throwaway `channel:guest` with no role and no writers.
     guest: AtomicBool,
+    /// `createdHere`: this store created the channel (`founder.rs`).
+    created_here: AtomicBool,
     has_entries: AtomicBool,
     authority: Mutex<Option<Arc<dyn AppendAuthority>>>,
     hooks: Hooks,
@@ -663,6 +665,7 @@ impl Channel {
             landings,
             use_primary: AtomicBool::new(target.is_some()),
             guest: AtomicBool::new(false),
+            created_here: AtomicBool::new(false),
             has_entries: AtomicBool::new(false),
             authority: Mutex::new(None),
             hooks,
@@ -758,6 +761,25 @@ impl Channel {
 
     pub fn is_guest(&self) -> bool {
         self.guest.load(Ordering::Acquire)
+    }
+
+    /// `createdHere` at boot.
+    pub fn set_created_here(&self, value: bool) {
+        self.created_here.store(value, Ordering::Release);
+    }
+
+    pub fn created_here(&self) -> bool {
+        self.created_here.load(Ordering::Acquire)
+    }
+
+    /// `waitsForCopy`: this device may write (`vault_channel`, the channel of its vault, is this
+    /// one) but holds nothing of the channel yet. Its first write needs the channel's first record,
+    /// which any device or relay that has a copy can send.
+    pub fn waits_for_copy(&self, vault_channel: Option<&str>) -> bool {
+        !self.is_guest()
+            && !self.writable()
+            && vault_channel == Some(self.primary_key.as_str())
+            && self.view().head().is_none_or(|head| head.length == 0)
     }
 
     /// `channel.local.length`: the local writer's oplog length.

@@ -72,6 +72,10 @@ pub struct Status {
     pub channel: String,
     pub writer: String,
     pub writable: bool,
+    /// Why this device cannot publish now: `waits-for-channel-copy`, or empty when it can or when
+    /// it only follows the channel.
+    #[serde(default)]
+    pub channel_problem: String,
     pub blobs: String,
     pub blob_bytes: u64,
     pub cached_bytes: u64,
