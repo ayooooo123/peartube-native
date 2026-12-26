@@ -882,7 +882,7 @@ impl<C: Channel> Identity<C> {
             dirty = (!current_seed_hex.is_empty() && current_seed_hex != saved_seed)
                 || (saved.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty());
         }
-        // Refused before anything is written: the person would hold words that open nothing.
+        // Never change the saved account while the vault is locked.
         let other_account = !words.is_empty() && *words != current_seed_hex;
         let change = other_account && (ctx.found || ctx.replace_account);
         if change && vault_mgr.is_locked() {
@@ -895,12 +895,8 @@ impl<C: Channel> Identity<C> {
             && vault
                 .as_ref()
                 .is_some_and(|vault| vault.channel_key == auto_account);
-        if change && !ctx.replace_account && !unused {
-            return Err(account_exists());
-        }
         let words_unsaved = !words.is_empty() && *words != held_seed && (change || !other_account);
         held_seed.zeroize();
-        mark_storage_format(&ctx.storage, folder_format)?;
 
         let mut identity = Self {
             channel: ctx.channel,
@@ -924,10 +920,14 @@ impl<C: Channel> Identity<C> {
             words_unsaved,
             replacement: Weak::new(),
         };
-        // Finish an interrupted enrollment before a replacement snapshots the old account.
+        // Finish authenticated enrollment even if Create is about to be refused.
         if identity.vault_mgr.is_configured() && identity.vault.is_some() {
             identity.scrub_plaintext()?;
         }
+        if change && !ctx.replace_account && !unused {
+            return Err(account_exists());
+        }
+        mark_storage_format(&identity.storage, folder_format)?;
         if ctx.found && words_unsaved && identity.words_channel != identity.founded_key {
             identity.new_channel.clone_from(&identity.words_channel);
         }
@@ -2273,6 +2273,32 @@ mod tests {
             identity_json(dir.path())["newChannel"],
             opened.id_vault().expect("vault").channel_key
         );
+    }
+
+    #[test]
+    fn authenticated_create_scrubs_plaintext_before_refusing_an_existing_account() {
+        let dir = tempfile::tempdir().expect("folder");
+        let key = "ab".repeat(32);
+        let mut id = Identity::new(context(dir.path())).expect("identity");
+        id.ensure_vault_persisted().expect("seed");
+        let plaintext = identity_text(dir.path());
+        id.setup_vault(&json!({ "rawKeyHex": key, "vmkHex": key }))
+            .expect("vault");
+        let marker = identity_json(dir.path());
+        std::fs::write(dir.path().join("identity.json"), plaintext)
+            .expect("interrupted enrollment");
+        let mut ctx = context(dir.path());
+        ctx.vault_key = Some(key);
+        ctx.found = true;
+        ctx.master_seed = Some("cd".repeat(32));
+        let error = Identity::new(ctx).err();
+        assert_eq!(
+            error.as_ref().and_then(IdentityError::code),
+            Some("ACCOUNT_EXISTS")
+        );
+        let saved = identity_json(dir.path());
+        assert!(saved["masterSeed"] == "" && saved.get("mnemonic").is_none());
+        assert_eq!(saved, marker);
     }
 
     #[test]
