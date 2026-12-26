@@ -44,12 +44,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ref=$(cat JS_REF)
-          case "$ref" in *[!0-9a-f]*|"") echo "JS_REF is not a full app commit hash: $ref"; exit 1;; esac
-          [ "${#ref}" -eq 40 ] || { echo "JS_REF is not a full app commit hash: $ref"; exit 1; }
+          case "$ref" in *[!0-9a-f]*|"") echo "JS_REF is not a full app commit hash on app main: $ref"; exit 1;; esac
+          [ "${#ref}" -eq 40 ] || { echo "JS_REF is not a full app commit hash on app main: $ref"; exit 1; }
           app=${{ github.repository_owner }}/peartube
           status=$(gh api "repos/$app/compare/main...$ref" --jq .status 2>/dev/null) || status=absent
           if [ "$status" = absent ]; then
-            echo "JS_REF $ref is not an app commit: $app does not serve it"
+            echo "JS_REF $ref is not an app commit on app main: $app does not serve it"
             exit 1
           fi
           case "$status" in
@@ -59,9 +59,26 @@ jobs:
             echo "JS_REF $ref is not an ancestor of app main: a push to main must name a commit app main has"
             exit 1
           fi
-          body=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.number }}" --jq .body)
-          printf '%s' "$body" | grep -Eq "Pending-jsRef:.*${ref:0:9}.*main" || {
-            echo "JS_REF $ref is not an ancestor of app main: the pull request body must justify it in one line, for example \"Pending-jsRef: $ref is an unmerged app commit; it moves to app main when this change lands.\""
+          justifies() {
+            local target=$1 line rest tok
+            while IFS= read -r line; do
+              line=${line%$'\r'}
+              [[ "$line" =~ ^[[:space:]]*([-*][[:space:]]+)?Pending-jsRef:[[:space:]]+(.+)$ ]] || continue
+              rest=${BASH_REMATCH[2]}
+              [[ "$rest" =~ (^|[^[:alnum:]_])[Mm][Aa][Ii][Nn]([^[:alnum:]_]|$) ]] || continue
+              while [[ "$rest" =~ (^|[^[:alnum:]_])([0-9a-fA-F]{9,40})([^[:alnum:]_]|$) ]]; do
+                tok=${BASH_REMATCH[2],,}
+                if [ "${target:0:${#tok}}" = "$tok" ]; then
+                  return 0
+                fi
+                rest=${rest#*"${BASH_REMATCH[2]}"}
+              done
+            done
+            return 1
+          }
+          body=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.number }}" --jq '.body // ""')
+          printf '%s\n' "$body" | justifies "$ref" || {
+            echo "JS_REF $ref is not an ancestor of app main: the pull request body must justify it in one dedicated line, for example \"Pending-jsRef: $ref is an unmerged app commit; it moves to app main when this change lands.\""
             exit 1
           }
           echo "JS_REF $ref is an unmerged app commit this pull request justifies"
