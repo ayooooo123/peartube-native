@@ -143,8 +143,8 @@ async fn signs_or_repair(
     if !evidence
         && (logs.founding
             || (local.is_some()
-                && (genesis.user_data(CREATED).map_err(text)?.is_some()
-                    || (genesis.length() > 0 && unproven.await?))))
+                && genesis.length() > 0
+                && (genesis.user_data(CREATED).map_err(text)?.is_some() || unproven.await?)))
     {
         return Ok(StoreGenesis {
             signs_genesis: true,
