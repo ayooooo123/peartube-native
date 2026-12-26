@@ -1930,9 +1930,17 @@ impl AccountSync {
         }) == Some(true);
         let st = lock(&self.state);
         let open = st.bee.is_some();
-        let writable = open
+        // `writableNow` in `src/node/account-status.js`: the same conditions the write path checks, so a
+        // caller that saves on this flag never meets a rejection. A damaged log, a device that still
+        // waits for its first record with no peer to index it, a locked vault and a closing life all
+        // answer false.
+        let writable = has_vault
             && !st.blind_mirror
-            && (st.bee.as_ref().is_some_and(|b| b.writable()) || has_vault);
+            && st
+                .session()
+                .is_some_and(|bee| can_index(bee, st.auth_peers.len()))
+            && !self.host.closing()
+            && !self.host.is_vault_locked();
         AccountSyncStatus {
             open,
             problem: st.problem().to_owned(),
