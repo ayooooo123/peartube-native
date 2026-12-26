@@ -5188,8 +5188,8 @@ mod tests {
         node.close().await.expect("close");
     }
 
-    /// Both write orders have shipped. A legacy store proves creation by its creator
-    /// record; the current app saves the marker and the vault before opening any core.
+    /// Both write orders have shipped. In the vault-first case the store must already prove
+    /// founding; the current app saves the marker and the vault before opening any core.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_create_killed_between_the_vault_and_the_identity_is_founded_at_the_next_start() {
         for legacy in [false, true] {
@@ -5217,10 +5217,19 @@ mod tests {
         if legacy {
             let storage = Storage::open(dir.path(), true, true).expect("storage");
             let namespace = storage.store().namespace(format!("channel:{channel_key}"));
+            let key = parse_hex32(&channel_key).expect("channel key");
+            let log = namespace
+                .get(corestore::GetOptions::name("local"))
+                .await
+                .expect("own log");
+            log.set_user_data("peartube/founding", Some(&key))
+                .await
+                .expect("founding before the creator opens");
+            log.close();
             let channel = Channel::open(
                 namespace,
                 None,
-                parse_hex32(&channel_key).expect("channel key"),
+                key,
                 Some(created.genesis_key_pair.clone()),
                 Apply::new(channel_key.clone()),
                 Hooks::default(),

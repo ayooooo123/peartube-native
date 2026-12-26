@@ -1046,6 +1046,13 @@ async fn a_guest_that_makes_its_seed_creates_the_channel_in_the_next_start_and_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_creator_killed_before_its_first_record_writes_it_on_the_next_start() {
     let dir = empty_store();
+    // Save the real founding decision while following another channel, before opening this one.
+    let (tracker, _) = start(
+        dir.path(),
+        json!({ "tracker": OTHER.channel_key, "mnemonic": PHRASE, "found": true }),
+    )
+    .await;
+    assert_eq!(tracker, OTHER.channel_key);
     let killed = OpenAsCreator::open(
         &dir.path().join("corestore"),
         &format!("channel:{}", channel_key()),

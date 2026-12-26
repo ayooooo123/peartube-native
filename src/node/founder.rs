@@ -476,6 +476,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_creator_mark_without_founding_or_blocks_is_not_proof() {
+        let (_dir, store) = store();
+        let key = genesis(&store, 0).await;
+        set(&store, key, LOCAL, &key).await;
+        set(&store, key, CREATED, MARK).await;
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
+        let own = record(&store, key).await.expect("repaired writer");
+        assert_ne!(own, key);
+    }
+
+    #[tokio::test]
     async fn a_legacy_self_pointer_without_a_writer_record_is_not_proof() {
         let (_dir, store) = store();
         let key = genesis(&store, 0).await;
