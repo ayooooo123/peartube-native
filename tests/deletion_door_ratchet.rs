@@ -177,6 +177,18 @@ fn call_after(t: &str, needle: &str) -> bool {
 
 /// The argument list of a call to `name` in `t`, with nested parentheses skipped. The
 /// parentheses are balanced rather than stopped at the first `)`, so `keep_copy(key.as_str(),
+/// The argument list of a call whose `(` follows immediately, when the list is balanced. Written
+/// without a let chain so the file also builds under edition 2021.
+fn args_of(after: &str) -> Option<&str> {
+    let open = after.find('(')?;
+    if !after.get(..open).is_some_and(|gap| gap.trim().is_empty()) {
+        return None;
+    }
+    let args = after.get(open + 1..)?;
+    let end = matching_close(args)?;
+    Some(&args[..end])
+}
+
 /// false)` reads its second argument and not the `)` of `as_str()`.
 fn call_args<'a>(t: &'a str, name: &str) -> Option<&'a str> {
     let mut base = 0usize;
@@ -184,12 +196,8 @@ fn call_args<'a>(t: &'a str, name: &str) -> Option<&'a str> {
         let at = base + at;
         if is_word_start(t, at, name) {
             let after = t.get(at + name.len()..)?;
-            if let Some(open) = after.find('(')
-                && after.get(..open).is_some_and(|gap| gap.trim().is_empty())
-                && let Some(args) = after.get(open + 1..)
-                && let Some(end) = matching_close(args)
-            {
-                return args.get(..end);
+            if let Some(args) = args_of(after) {
+                return Some(args);
             }
         }
         base = at + name.len();
@@ -244,7 +252,6 @@ fn keep_copy_release_in(t: &str) -> bool {
         .and_then(second_arg)
         .is_some_and(|arg| without_comments(arg).trim() == "false")
 }
-
 
 /// True when the line is a call to `needle`. A comment-only line is not a call.
 fn is_call(t: &str, needle: &str) -> bool {
