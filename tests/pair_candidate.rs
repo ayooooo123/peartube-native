@@ -5175,7 +5175,13 @@ where
     Box::pin(async move {
         let id_path = dir.join("identity.json");
         let saved_id = std::fs::read(&id_path).ok();
-        let _ = std::fs::remove_file(&id_path);
+        if let Err(err) = std::fs::remove_file(&id_path) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::NotFound,
+                "remove old identity"
+            );
+        }
         let old = guest(dir, &json!([OFFLINE])).await;
         let out = f(Arc::clone(&old)).await;
         old.close().await.expect("close old");
@@ -5659,13 +5665,16 @@ async fn refused_marker_write_keeps_deleted_titles_gone_and_retries_incomplete()
     }
 
     let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
-    let _ = owner
-        .migrate_local_library(MigrateOptions {
-            legacy_dirs: vec![storage(old.path())],
-            cleanup_ghosts: true,
-            force: false,
-        })
-        .await;
+    assert!(
+        owner
+            .migrate_local_library(MigrateOptions {
+                legacy_dirs: vec![storage(old.path())],
+                cleanup_ghosts: true,
+                force: false,
+            })
+            .await
+            .is_err()
+    );
     assert_eq!(
         count_title(&owner, del_id).await,
         0,
