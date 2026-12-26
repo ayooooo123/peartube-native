@@ -868,11 +868,24 @@ async fn reclaim_legacy_storage_deletes_nothing_and_reports_the_bytes_that_stay(
 
     let primary = node.status().await.channel;
     let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
-    let marker_payload =
-        json!({ "version": 3, "to": primary, "at": 1, "copied": 0, "locked": 0, "holdsActive": false, "unmigrated": 0 })
-            .to_string();
-    std::fs::write(legacy_dir.join(&marker), &marker_payload).expect("write legacy marker");
-    std::fs::write(cast_dir.join(&marker), &marker_payload).expect("write cast marker");
+    for dir in [&legacy_dir, &cast_dir] {
+        let store = peartube_native::node::migrate::read_store_stamp(dir)
+            .expect("store stamp")
+            .hash;
+        let marker_payload = json!({
+            "version": 3,
+            "to": primary,
+            "at": 1,
+            "copied": 0,
+            "locked": 0,
+            "unmigrated": 0,
+            "missing": [],
+            "store": store,
+            "titles": []
+        })
+        .to_string();
+        std::fs::write(dir.join(&marker), &marker_payload).expect("write finished marker");
+    }
 
     let res = node
         .reclaim_legacy_storage(
@@ -934,7 +947,7 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
 
     let marker = |locked: u64, holds_active: bool| {
-        json!({"version":2,"to":primary,"at":1,"copied":0,"locked":locked,"holdsActive":holds_active,"unmigrated":0})
+        json!({"version":2,"to":primary,"at":9007199254740000_u64,"copied":0,"locked":locked,"holdsActive":holds_active,"unmigrated":0})
             .to_string()
     };
     std::fs::write(valid_dir.join(&marker_name), marker(0, false)).expect("valid marker");

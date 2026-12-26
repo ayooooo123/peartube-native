@@ -239,10 +239,10 @@ async fn while_the_old_app_runs_the_copy_waits_for_a_later_start() {
     let before = old_log(root.path()).await;
     assert!(before > 0, "control: the old log holds blocks");
     assert_eq!(copy(root.path()).await, FILMS);
-    assert_eq!(old_log(root.path()).await, before);
     let closed = files(&old);
     assert_eq!(copy(root.path()).await, FILMS);
     assert!(files(&old) == closed, "a later start does not open it");
+    assert_eq!(old_log(root.path()).await, before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

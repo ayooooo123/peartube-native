@@ -729,6 +729,10 @@ impl Channel {
         self.auto.key
     }
 
+    pub(crate) fn autobee(&self) -> &Arc<Autobee> {
+        &self.auto
+    }
+
     /// `channel.writable`: the local writer is granted and not removed (JS `base.writable`), not
     /// "we hold the bootstrap key" — a granted writer is writable, a stranger never is.
     pub fn writable(&self) -> bool {
