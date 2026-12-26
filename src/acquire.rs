@@ -2269,7 +2269,7 @@ where
         });
         self.save();
         self.node
-            .hold_copy(&blobs)
+            .keep_copy(&blobs, &blob)
             .await
             .map_err(AcquireError::Message)?;
         let _ = self.node.warm(&op).await;

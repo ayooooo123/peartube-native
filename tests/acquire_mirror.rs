@@ -1064,6 +1064,16 @@ impl Node for FakeNode {
             .map_err(|error| AppendError::Failed(error.to_string()))
     }
 
+    async fn keep_copy(
+        &self,
+        blobs: &str,
+        _blob: &peartube_native::node::api::Blob,
+    ) -> Result<(), String> {
+        let head: String = blobs.chars().take(4).collect();
+        self.kept.lock().unwrap().push(format!("keep {head} true"));
+        Ok(())
+    }
+
     async fn hold_copy(&self, blobs: &str) -> Result<(), String> {
         let head: String = blobs.chars().take(4).collect();
         self.kept.lock().unwrap().push(format!("keep {head} true"));
