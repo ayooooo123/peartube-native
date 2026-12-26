@@ -757,6 +757,44 @@ async fn recovery_interrupted_creation_reopens_the_empty_creator() {
     assert!(creator_log_length(dir.path()).await > 0);
 }
 
+/// A by-key open cannot learn its signer. Only a decision made before that open
+/// permits the matching account to replace the empty bootstrap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_prior_store_decision_can_recover_an_empty_by_key_open() {
+    let key = key32(channel_key());
+    for decided in [false, true] {
+        let dir = empty_store();
+        let store = Corestore::open(&dir.path().join("corestore")).expect("store");
+        let ns = store.namespace(format!("channel:{}", channel_key()));
+        let own = ns.get(GetOptions::name("local")).await.expect("writer");
+        if decided {
+            own.set_user_data("peartube/founding", Some(&key))
+                .await
+                .expect("marker");
+        }
+        let bootstrap = store.get(GetOptions::key(key)).await.expect("by key");
+        assert!(!bootstrap.writable());
+        bootstrap
+            .set_user_data("autobee/local", Some(own.key()))
+            .await
+            .expect("pointer");
+        bootstrap.close();
+        own.close();
+        store.close().await;
+        let saved =
+            json!({ "newChannel": channel_key(), "masterSeed": IDENTITY.master_seed_hex() });
+        fs::write(dir.path().join("identity.json"), saved.to_string()).expect("identity");
+        if decided {
+            let (_, writer) = start(dir.path(), json!({})).await;
+            assert_eq!(writer, channel_key());
+            assert!(creator_log_length(dir.path()).await > 0);
+        } else {
+            assert_waits_with_its_own_log(dir.path(), json!({})).await;
+            assert_eq!(creator_log_length(dir.path()).await, 0);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_legacy_tracker_referrer_survives_missing_genesis() {
     for namespace in [
