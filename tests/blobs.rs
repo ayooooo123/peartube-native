@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use hypercore::GetOptions;
+use peartube_native::node::Node;
 use peartube_native::node::PutSource;
 use peartube_native::node::api::{Announce, PutMeta};
 use peartube_native::node::blobs::{
     BlobHost, BlobStreams, Blobs, BlobsError, ChannelView, Compact, ContentSwarm, RechunkOptions,
     SendFuture,
 };
+use peartube_native::node::core::{NodeSource, create_node};
 use peartube_native::node::hash_state::{Sha256State, base64_decode, base64_encode};
 use peartube_native::traffic::{Connection, Options as TrafficOptions, TrafficGate};
 use serde_json::{Map, Value, json};
@@ -1734,6 +1736,43 @@ async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
     );
     // The ledger forgets the cleared core and keeps reporting the owned one.
     assert_eq!(h.blobs.owned(&owned_key).map(|m| m.length), Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_releases_the_hold_before_the_gc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = create_node(json!({
+        "storage": dir.path().display().to_string(),
+        "bootstrap": ["127.0.0.1:9"],
+        "lanDiscovery": false,
+    }))
+    .await
+    .expect("node");
+    let published = node
+        .publish(
+            put_meta("youtube:removed", "Removed", "video:removed"),
+            NodeSource::bytes(data(2 * BLOCK)),
+        )
+        .await
+        .expect("publish");
+    let announce = published.announce.clone();
+    let key = unhex32(&announce.blobs);
+    assert_eq!(
+        raw_blocks(node.store(), &key).await.len(),
+        2,
+        "the published title has its blocks on disk"
+    );
+
+    // The user saved the title, so its blob is held. The remove must release that hold before the
+    // gc runs, or the gc spares the blob and the bytes stay on disk with no hold and no reference.
+    node.keep_copy(&announce.blobs, true);
+
+    node.remove(&published.key).await.expect("remove");
+    assert_eq!(
+        raw_blocks(node.store(), &key).await,
+        Vec::<String>::new(),
+        "the removed title releases its hold before the gc, so its blocks are gone"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

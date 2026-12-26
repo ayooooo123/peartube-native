@@ -3558,8 +3558,8 @@ impl Node for CoreNode {
             .await?;
         self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
-            let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
             self.blobs().keep_copy(&previous.blobs, false);
+            let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
         }
         channel.changed();
         Ok(())
