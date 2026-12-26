@@ -69,6 +69,11 @@ fn is_keep_copy_release(t: &str) -> bool {
     t.contains("keep_copy(") && t.contains(", false)")
 }
 
+/// `.purge_with(`: the same removal as `.purge(`, with the alias/beacon flag set.
+fn is_purge_with(t: &str) -> bool {
+    t.contains(".purge_with(")
+}
+
 /// `prune_unreferenced(`: the gap-clearing path that runs outside the catalog.
 fn is_prune(t: &str) -> bool {
     t.contains("prune_unreferenced(")
@@ -79,8 +84,14 @@ fn is_dir_purge(t: &str) -> bool {
     t.contains("purge_dir_contents_safe(")
 }
 
-fn diff_sites(actual: &BTreeMap<String, usize>, named: &[Site]) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
-    let want: BTreeMap<String, usize> = named.iter().map(|(k, n, _)| ((*k).to_owned(), *n)).collect();
+fn diff_sites(
+    actual: &BTreeMap<String, usize>,
+    named: &[Site],
+) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+    let want: BTreeMap<String, usize> = named
+        .iter()
+        .map(|(k, n, _)| ((*k).to_owned(), *n))
+        .collect();
     let missing = actual
         .iter()
         .filter(|(k, n)| want.get(*k) != Some(*n))
@@ -96,7 +107,9 @@ fn diff_sites(actual: &BTreeMap<String, usize>, named: &[Site]) -> (Vec<(String,
 
 fn format(rows: &[(String, usize)]) -> String {
     rows.iter()
-        .map(|(k, n)| format!("  (\"{k}\", {n}, \"<what it removes, and whether it settles the ledger>\"),"))
+        .map(|(k, n)| {
+            format!("  (\"{k}\", {n}, \"<what it removes, and whether it settles the ledger>\"),")
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -130,7 +143,7 @@ const PURGE_SITES: &[Site] = &[
     (
         "src/node/blobs.rs::self.inner.store.purge(victim.discovery_key()).await?;",
         2,
-        "The DELETE path's job-store purge (blobs.rs:4275) and the beacon-alias purge that follows a blob delete (blobs.rs:3090). UNGATED: neither consults the kept-copies ledger, and the DELETE path unsets an existing hold without checking another owner.",
+        "Two paths. gc_unreferenced_slot_blob drops a per-video core that no entry points at, after is_owned_blob and has_live_blob_reference. The other drops a re-chunked copy whose sha256 or size did not match the source. UNGATED: neither consults the kept-copies ledger.",
     ),
     (
         "src/node/blobs.rs::/// an empty core, and any session still on it is closed first (`store.purge(key, { force: true })`).",
@@ -174,6 +187,19 @@ const KEEP_COPY_RELEASES: &[Site] = &[
         "src/node/core.rs::self.blobs().keep_copy(&previous.blobs, false);",
         1,
         "core.rs:3562, when a channel's announce is replaced: the previous blob is released after gc_unreferenced_slot_blob. UNGATED: that helper checks owned and live references but consults NO ledger - the third door.",
+    ),
+];
+
+const PURGE_WITH_SITES: &[Site] = &[
+    (
+        "src/node/blobs.rs::let _ = store.purge_with(&discovery, true).await;",
+        1,
+        "The hiverelay beacon alias core, purged in a spawned task after get_alias. It removes the relay beacon record, not saved media, and only runs when the alias resolves.",
+    ),
+    (
+        "src/node/blobs.rs::self.inner.store.purge_with(&discovery, true).await?;",
+        4,
+        "Four paths, all removing a core this call just created or found unusable: a core whose private key is missing, an empty or non-streamable announce's core, a failed put's core, and drop_store - the half-written core of a cancelled, dead-lettered or restarted job, which is the DELETE /v1/jobs/:id path. UNGATED: drop_store unsets an existing hold without checking another owner - the second door.",
     ),
 ];
 
@@ -239,6 +265,16 @@ fn every_saved_copy_hold_release_is_named() {
 }
 
 #[test]
+fn every_force_purge_site_is_named() {
+    assert_named(
+        ".purge_with(",
+        sites_matching(is_purge_with),
+        PURGE_WITH_SITES,
+        "\nThis form removes a core and the alias under its name together.",
+    );
+}
+
+#[test]
 fn every_gap_pruning_site_is_named() {
     assert_named(
         "prune_unreferenced(",
@@ -262,6 +298,7 @@ fn every_directory_purge_site_is_named() {
 fn every_named_door_carries_a_reason() {
     for (key, _, why) in PURGE_SITES
         .iter()
+        .chain(PURGE_WITH_SITES)
         .chain(KEEP_COPY_RELEASES)
         .chain(PRUNE_SITES)
         .chain(DIR_PURGE_SITES)
