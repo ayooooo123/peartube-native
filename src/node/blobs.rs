@@ -273,7 +273,7 @@ pub trait BlobHost: Send + Sync {
     fn guest_store(&self) -> bool {
         false
     }
-    fn new_store(&self) -> bool {
+    fn fresh_locked(&self) -> bool {
         false
     }
     fn closing(&self) -> bool;
@@ -823,10 +823,7 @@ where
             });
         }
         let slot_set: HashSet<[u8; 32]> = slots.iter().map(|s| s.key).collect();
-        let mut kept = KeptCopies::load(&storage);
-        if host.new_store() && !kept.known {
-            kept.settle(&storage, HashSet::new());
-        }
+        let kept = KeptCopies::load(&storage, host.fresh_locked());
         let inner = Arc::new(Inner {
             store,
             storage,
@@ -1003,14 +1000,48 @@ where
         out
     }
 
-    pub fn keep_copy(&self, hex_key: &str, on: bool) {
-        if !is_hex64(hex_key) {
-            return;
+    pub async fn hold_copy(&self, hex_key: &str) -> Result<(), String> {
+        let key = parse_hex32(hex_key).ok_or("Invalid saved file key")?;
+        let _gate = self.hex_gate(key).lock_owned().await;
+        lock(&self.inner.kept).set(&self.inner.storage, key, true)
+    }
+
+    // Take the gate before handing work to the executor. A delayed release must
+    // never run after a newer save has acquired the same key. On contention the
+    // conservative answer is to leave the hold in place.
+    pub fn release_copy(&self, hex_key: &str) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        let release = parse_hex32(hex_key)
+            .filter(|key| !inner.host.guest_store() && self.is_kept(key))
+            .and_then(|key| {
+                self.hex_gate(key)
+                    .try_lock_owned()
+                    .ok()
+                    .map(|gate| (key, gate))
+            });
+        async move {
+            let Some((key, _gate)) = release else {
+                return;
+            };
+            let _scan = inner.rebuilding_kept.lock().await;
+            let scan = inner.clone();
+            let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
+                kept_copies::rebuild(scan.store.store(), &scan.storage, || scan.host.closing())
+            })
+            .await
+            else {
+                return;
+            };
+            if found.contains(&key) || inner.host.closing() {
+                return;
+            }
+            let mut kept = lock(&inner.kept);
+            if kept.known
+                && let Err(err) = kept.set(&inner.storage, key, false)
+            {
+                eprintln!("keeping saved file after failed release: {err}");
+            }
         }
-        let Some(key) = parse_hex32(hex_key) else {
-            return;
-        };
-        lock(&self.inner.kept).set(&self.inner.storage, key, on);
     }
 
     async fn settle_kept(&self) -> bool {
@@ -1018,11 +1049,15 @@ where
             return true;
         }
         let _scan = self.inner.rebuilding_kept.lock().await;
-        if lock(&self.inner.kept).known {
-            return true;
-        }
-        if self.inner.host.guest_store() {
-            return false;
+        {
+            let kept = lock(&self.inner.kept);
+            if kept.known {
+                return true;
+            }
+            // A guest can cross-check a clean [] but cannot reconstruct a lost list.
+            if self.inner.host.guest_store() && !kept.reads_empty {
+                return false;
+            }
         }
         let inner = self.inner.clone();
         let Ok(Some(mut found)) = tokio::task::spawn_blocking(move || {
@@ -1036,10 +1071,8 @@ where
             return false;
         }
         found.retain(|key| !self.is_owned_blob(key));
-        // A log cut short can look exactly like one that never held a save.
-        if found.is_empty() {
-            return false;
-        }
+        // A complete scan may name nothing. Merge rather than replace: hold_copy
+        // can have added a save while the blocking scan was running.
         lock(&self.inner.kept).settle(&self.inner.storage, found);
         true
     }
@@ -1364,6 +1397,7 @@ where
             channel,
             at: existing_at.unwrap_or_else(|| self.inner.host.now_ms()),
         };
+        let _gate = self.hex_gate(blob_key).lock_owned().await;
         self.commit_pin(key, Some(record))
             .map_err(|e| CodedError::new(e.to_string()))?;
         self.queue_pin_download(key);
@@ -1430,6 +1464,10 @@ where
                 && entry.blobs != rec.blobs
             {
                 let old_blob = parse_hex32(&rec.blobs);
+                let Some(key) = parse_hex32(&entry.blobs) else {
+                    continue;
+                };
+                let _gate = self.hex_gate(key).lock_owned().await;
                 let updated = PinRecord {
                     blobs: entry.blobs.clone(),
                     blob: PinBlob {
@@ -3137,6 +3175,40 @@ where
                 .await;
         }
         Ok(())
+    }
+
+    /// Clear only gaps outside catalog spans. A saved film may occupy just one
+    /// span of this core, so any hold protects the whole core, including its tail.
+    pub async fn prune_replica(&self, core: &Session, spans: &mut [(u64, u64)]) -> bool {
+        if core.writable() || spans.is_empty() || !self.settle_kept().await {
+            return false;
+        }
+        let key = *core.key();
+        spans.sort_unstable();
+        let _gate = self.hex_gate(key).lock_owned().await;
+        if self.inner.host.closing()
+            || core.is_closed()
+            || self.is_owned_blob(&key)
+            || self.is_held(&key)
+            || self.is_warming(&key)
+            || Self::has_reader(core)
+        {
+            return false;
+        }
+        let length = core.length();
+        let mut cursor = 0;
+        let mut cleared = false;
+        for &(start, end) in spans.iter().chain([(length, length)].iter()) {
+            let stop = start.min(length);
+            if cursor < stop && core.count_local(cursor, stop) > 0 {
+                if self.inner.host.closing() || core.clear(cursor, stop).await.is_err() {
+                    break;
+                }
+                cleared = true;
+            }
+            cursor = cursor.max(end);
+        }
+        cleared
     }
 
     /// Drains spent blocks behind the playhead, oldest first, and reclaims the space once.

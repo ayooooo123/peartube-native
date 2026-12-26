@@ -56,7 +56,7 @@ function makeCtx ({ dir, store, ops, epochKey = true }) {
     storage: {
       store,
       coreStorage: store.storage,
-      isNew: true,
+      freshLocked: true,
       isMobileWorklet: false,
       storedDisc: new Set()
     },

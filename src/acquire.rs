@@ -2043,15 +2043,18 @@ where
                 });
                 self.save();
             } else {
-                if let Some(blobs) = existing.get("blobs").and_then(Value::as_str) {
-                    self.node.keep_copy(blobs, false);
-                }
                 self.with_job(id, |job| {
                     job.status = JobStatus::Running;
                     job.existing = Some(Value::Null);
                     job.bytes = Some(0);
                 });
                 self.save();
+                if let Some(blobs) = existing.get("blobs").and_then(Value::as_str) {
+                    self.node.release_copy(blobs);
+                }
+                if let Some(key) = existing.get("key").and_then(Value::as_str) {
+                    let _ = self.node.clear_cache(Some(key), None).await;
+                }
             }
         }
         if self.snapshot(id).and_then(|job| job.announce).is_none() {
@@ -2258,7 +2261,10 @@ where
             job.bytes = Some(0);
         });
         self.save();
-        self.node.keep_copy(&blobs, true);
+        self.node
+            .hold_copy(&blobs)
+            .await
+            .map_err(AcquireError::Message)?;
         let _ = self.node.warm(&op).await;
         let inner_weak = Arc::downgrade(self);
         let job_id = id.to_owned();
@@ -2282,10 +2288,6 @@ where
             .map_err(AcquireError::Message)?;
         if matched {
             return Ok(Some(op));
-        }
-        self.node.keep_copy(&blobs, false);
-        if let Some(key) = src.get("key").and_then(Value::as_str) {
-            let _ = self.node.clear_cache(Some(key), None).await;
         }
         Ok(None)
     }
@@ -2559,7 +2561,7 @@ where
                 && let Some(existing) = &job.existing
                 && let Some(blobs) = existing.get("blobs").and_then(Value::as_str)
             {
-                self.node.keep_copy(blobs, false);
+                self.node.release_copy(blobs);
             }
         }
         if closed
@@ -2844,7 +2846,7 @@ where
                 inner.drop_core(store);
             }
             if let Some(blobs) = drop_existing {
-                inner.node.keep_copy(&blobs, false);
+                inner.node.release_copy(&blobs);
             }
             diagnostics::event(
                 Level::Info,
@@ -2884,7 +2886,7 @@ where
                     .and_then(|e| e.get("blobs"))
                     .and_then(Value::as_str)
                 {
-                    inner.node.keep_copy(blobs, false);
+                    inner.node.release_copy(blobs);
                 }
             }
             return Ok(Some(removed.public_json()));

@@ -88,7 +88,7 @@ pub fn assert_storage_format(storage: &Path) -> Result<u64, StorageError> {
 /// `openStorageFolder`: the one way into a storage folder, and the first step of every open (a
 /// start, the TV receiver's node, the cast controller and the relay). A folder a newer engine wrote
 /// is refused before anything writes in it. Only then does `prepare` run (a start moving an old
-/// store in, a TV freeing disk), and the folder is created (0700) when missing.
+/// store in), and the folder is created (0700) when missing.
 pub fn open_storage_folder(
     storage: &Path,
     prepare: impl FnOnce() -> Result<(), String>,

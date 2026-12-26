@@ -547,41 +547,23 @@ impl Replicator {
     /// titles can take their place.
     async fn prune_unreferenced(&self) {
         let mut keep: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
-        for slice in self.slices_all().await {
-            keep.entry(slice.blobs.clone())
+        let Some(slices) = self.slices_all().await else {
+            return;
+        };
+        for slice in slices {
+            let Some(end) = slice.offset.checked_add(slice.length) else {
+                return;
+            };
+            keep.entry(slice.blobs)
                 .or_default()
-                .push((slice.offset, slice.offset + slice.length));
+                .push((slice.offset, end));
         }
         let mut cleared_any = false;
         for (hex, mut spans) in keep {
             let Ok(core) = self.0.node.blob_core(&hex).await else {
                 continue;
             };
-            if core.writable() || core.length() == 0 {
-                continue;
-            }
-            spans.sort();
-            let mut merged: Vec<(u64, u64)> = Vec::new();
-            for (s, e) in spans {
-                match merged.last_mut() {
-                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                    _ => merged.push((s, e)),
-                }
-            }
-            let length = core.length();
-            let mut cleared = false;
-            let mut cursor = 0;
-            for (s, e) in merged {
-                let gap_end = s.min(length);
-                if gap_end > cursor && core.count_local(cursor, gap_end) > 0 {
-                    cleared |= core.clear(cursor, gap_end).await.is_ok();
-                }
-                cursor = cursor.max(e);
-            }
-            if cursor < length && core.count_local(cursor, length) > 0 {
-                cleared |= core.clear(cursor, length).await.is_ok();
-            }
-            if cleared {
+            if self.0.node.blobs().prune_replica(&core, &mut spans).await {
                 cleared_any = true;
                 let _ = self.0.node.refresh_block_count(&core).await;
             }
@@ -592,24 +574,31 @@ impl Replicator {
     }
 
     /// Every catalog title, local ones included (`pruneUnreferencedReplicaBlocks(allItems)`).
-    async fn slices_all(&self) -> Vec<Slice> {
+    async fn slices_all(&self) -> Option<Vec<Slice>> {
         let node = &self.0.node;
-        let mut items = node
-            .search(None, SearchOptions::default())
-            .await
-            .unwrap_or_default();
+        if !node.refresh_replica_catalog().await {
+            return None;
+        }
+        let mut items = node.search(None, SearchOptions::default()).await.ok()?;
         for source in node.list_sources().await {
-            if source.kind == "channel" && !source.writable {
+            if source.kind == "channel" && !source.primary {
+                if source.hydrated != Some(true) {
+                    return None;
+                }
                 let options = SearchOptions {
-                    source: Some(Some(source.key.clone())),
+                    source: Some(Some(source.key)),
                     ..SearchOptions::default()
                 };
-                items.extend(node.search(None, options).await.unwrap_or_default());
+                let entries = node.search(None, options).await.ok()?;
+                if Some(entries.len() as u64) != source.entries {
+                    return None;
+                }
+                items.extend(entries);
             }
         }
         items
             .into_iter()
-            .filter_map(|item| match parse_uri(&item.magnet_url) {
+            .map(|item| match parse_uri(&item.magnet_url) {
                 Ok(ParsedUri::Watch { entry, .. })
                     if !entry.blobs.is_empty() && entry.blob.block_length > 0 =>
                 {

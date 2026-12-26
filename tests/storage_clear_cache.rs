@@ -316,6 +316,15 @@ enum SavedList {
     TruncatedLog,
     GuestJob,
     BackupOnly,
+    GuestEmpty,
+    GuestUnreadableBackup,
+    NoSaves,
+    UnnamedLog,
+    UnnamedHole,
+    UnnamedLargePrefix,
+    BadJobs,
+    QuarantinedJobs,
+    ReplacedJobs,
 }
 
 async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
@@ -360,10 +369,28 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         weight_hint: None,
         drift: None,
     }));
-    if !matches!(list, SavedList::GuestJob | SavedList::BackupOnly) {
+    let guest = matches!(
+        list,
+        SavedList::GuestJob
+            | SavedList::GuestEmpty
+            | SavedList::GuestUnreadableBackup
+            | SavedList::BackupOnly
+    );
+    let streaming_only = matches!(list, SavedList::GuestEmpty | SavedList::NoSaves);
+    if !guest && !streaming_only {
+        if list == SavedList::UnnamedLargePrefix {
+            log.append(&[vec![255u8; BLOCK]]).await.unwrap();
+        }
         log.append(&[block]).await.unwrap();
     }
-    if list == SavedList::SparseLog {
+    if matches!(
+        list,
+        SavedList::UnnamedLog | SavedList::UnnamedHole | SavedList::UnnamedLargePrefix
+    ) {
+        log.set_user_data("referrer", None).await.unwrap();
+        assert!(log.user_data("referrer").unwrap().is_none());
+    }
+    if matches!(list, SavedList::SparseLog | SavedList::UnnamedHole) {
         log.clear(0, 1).await.unwrap();
         assert_eq!(log.length(), 1);
         assert!(log.get_local(0).unwrap().is_none());
@@ -382,7 +409,11 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             json!([hex_encode(&saved), hex_encode(&pending)]).to_string(),
         )
         .unwrap(),
-        SavedList::Empty => std::fs::write(&path, "[]").unwrap(),
+        SavedList::Empty | SavedList::GuestEmpty => std::fs::write(&path, "[]").unwrap(),
+        SavedList::GuestUnreadableBackup => {
+            std::fs::write(&path, "[]").unwrap();
+            std::fs::write(dir.path().join("kept-copies.json.bak"), "{").unwrap();
+        }
         SavedList::Unreadable => {
             std::fs::create_dir(&path).unwrap();
             std::fs::create_dir(dir.path().join("kept-copies.json.bak")).unwrap();
@@ -395,9 +426,21 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             )
             .unwrap();
         }
-        SavedList::SparseLog | SavedList::TruncatedLog | SavedList::GuestJob => {}
+        _ => {}
     }
-    if !matches!(list, SavedList::TruncatedLog | SavedList::BackupOnly) {
+    if matches!(list, SavedList::QuarantinedJobs | SavedList::ReplacedJobs) {
+        std::fs::write(dir.path().join("jobs.json.corrupt-1"), "[").unwrap();
+    }
+    if list == SavedList::BadJobs {
+        std::fs::write(dir.path().join("jobs.json"), "{").unwrap();
+    } else if list == SavedList::ReplacedJobs {
+        std::fs::write(dir.path().join("jobs.json"), "[]").unwrap();
+    } else if !streaming_only
+        && !matches!(
+            list,
+            SavedList::TruncatedLog | SavedList::BackupOnly | SavedList::QuarantinedJobs
+        )
+    {
         std::fs::write(
             dir.path().join("jobs.json"),
             json!([{"status":"running","existing":{"blobs":hex_encode(&pending)}}]).to_string(),
@@ -412,7 +455,12 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
 
     let store = open_disk_store(dir.path());
     let mut host = DiskHost::new(dir.path().to_path_buf(), store.clone(), 2_000_000);
-    Arc::get_mut(&mut host.0).unwrap().guest = list == SavedList::GuestJob;
+    Arc::get_mut(&mut host.0).unwrap().guest = guest;
+    host.0
+        .announces
+        .lock()
+        .unwrap()
+        .insert("saved".into(), serde_json::from_value(announce).unwrap());
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store.clone(),
@@ -423,6 +471,10 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     )
     .await
     .unwrap();
+    if list == SavedList::UnnamedLog {
+        assert!(blobs.clear_cache(Some("saved"), None).await.is_err());
+        assert_eq!(blobs.clear_blob_hex(&saved).await, 0);
+    }
     let freed = if ceiling {
         blobs.set_cache_max_bytes(1.0);
         Ok(blobs.enforce_cache_ceiling(None).await.evicted)
@@ -439,12 +491,16 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     println!(
         "{list:?} {path_name}: [saved, pending, streamed] [3, 3, 3] -> {held:?}, bytes={freed:?}"
     );
-    if matches!(
+    if streaming_only {
+        assert_eq!(held, [0, 0, 0]);
+        assert_eq!(freed.unwrap(), (3 * size) as u64);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
+            json!([])
+        );
+    } else if !matches!(
         list,
-        SavedList::SparseLog
-            | SavedList::TruncatedLog
-            | SavedList::GuestJob
-            | SavedList::BackupOnly
+        SavedList::Intact | SavedList::Empty | SavedList::Unreadable
     ) {
         assert_eq!(held, [3, 3, 3]);
         if ceiling {
@@ -454,6 +510,8 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         }
         if list == SavedList::BackupOnly {
             assert!(blobs.is_kept(&saved));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+        } else if list == SavedList::GuestUnreadableBackup {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
         } else {
             assert!(!path.exists());
@@ -507,6 +565,238 @@ async fn saved_list_truncated_log_clear_cache() {
 }
 
 #[tokio::test]
+async fn saved_list_delete_funnel_rejects_partial_eviction_without_job_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let store = open_disk_store(dir.path());
+    let blocks = vec![payload_block(7, BLOCK); 40];
+    let key = replicate_readonly_core(&writer, &store, "playing", &blocks).await;
+    writer.close().await;
+    // An unrelated job used to settle the list even when previous jobs were lost.
+    std::fs::write(dir.path().join("jobs.json.corrupt-1"), "[").unwrap();
+    std::fs::write(
+        dir.path().join("jobs.json"),
+        json!([{"existing":{"blobs":"ef".repeat(32)}}]).to_string(),
+    )
+    .unwrap();
+    let host = DiskHost::new(dir.path().to_owned(), store.clone(), 2_000_000);
+    let blobs = Blobs::open(
+        dir.path().to_owned(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host,
+        true,
+    )
+    .await
+    .unwrap();
+    let session = blobs.blob_core(&key).await.unwrap();
+    blobs
+        .evict_behind(
+            &key,
+            hyperblobs::BlobId {
+                block_offset: 0,
+                block_length: 40,
+                byte_offset: 0,
+                byte_length: 40 * BLOCK as u64,
+            },
+            peartube_native::node::blobs::EvictOptions {
+                playhead_byte: 32 * BLOCK as u64,
+                keep_behind_bytes: 0,
+                keep_ahead_bytes: Some(0),
+                max_bytes: None,
+            },
+        )
+        .await;
+    assert_eq!(session.count_local(0, 40), 40);
+    assert_eq!(blobs.clear_blob_hex(&key).await, 0);
+    assert_eq!(session.count_local(0, 40), 40);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn saved_list_release_checks_other_films_jobs_and_pins_on_the_same_core() {
+    use autobee::encoding::{Oplog, OplogMessageV4, encode_oplog};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_disk_store(dir.path());
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let key =
+        replicate_readonly_core(&writer, &store, "pair", &vec![payload_block(1, BLOCK); 6]).await;
+    writer.close().await;
+    let hex = hex_encode(&key);
+    let log = store.get(StoreGetOptions::name("writer")).await.unwrap();
+    log.set_user_data("referrer", Some(&[9; 32])).await.unwrap();
+    let encode = |op: Value| {
+        encode_oplog(&mut Oplog::V4(OplogMessageV4 {
+            timestamp: 0,
+            links: vec![],
+            batch: None,
+            views: None,
+            trusted: None,
+            witness: None,
+            approvals: None,
+            optimistic: false,
+            value: Some(op.to_string().into()),
+            hash: None,
+            weight_hint: None,
+            drift: None,
+        }))
+    };
+    let announce = |id: &str, offset: u64| {
+        encode(json!({
+            "type": "announce", "id":id, "title":id, "size":3*BLOCK,
+            "blobs":hex, "sha256":"ab".repeat(32),
+            "blob":{"blockOffset":offset,"blockLength":3,"byteOffset":offset*BLOCK as u64,"byteLength":3*BLOCK}
+        }))
+    };
+    let author = hex_encode(log.key());
+    let remove = |id: &str, offset: u64| {
+        encode(json!({"type":"remove","key":format!("{id}/{author}/{hex}:{offset}")}))
+    };
+    log.append(&[announce("film:a", 3), announce("film:b", 0)])
+        .await
+        .unwrap();
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!([hex]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pins.json"),
+        json!([{"key":"pin","blobs":hex,"blob":{"blockOffset":3,"blockLength":3}}]).to_string(),
+    )
+    .unwrap();
+    let host = DiskHost::new(dir.path().to_path_buf(), store.clone(), 2_000_000);
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host,
+        true,
+    )
+    .await
+    .unwrap();
+    let jobs = dir.path().join("jobs.json");
+    for status in ["failed", "cancelled"] {
+        std::fs::write(
+            &jobs,
+            json!([{"status":status,"existing":{"blobs":hex}}]).to_string(),
+        )
+        .unwrap();
+        blobs.release_copy(&hex).await;
+        assert!(blobs.is_kept(&key), "{status} dropped A");
+    }
+    log.append(&[remove("film:b", 0)]).await.unwrap();
+    blobs.release_copy(&hex).await;
+    assert!(blobs.is_kept(&key));
+    assert_eq!(blobs.clear_blob_hex(&key).await, 0);
+    assert_eq!(blobs.blob_core(&key).await.unwrap().count_local(3, 6), 3);
+    log.append(&[remove("film:a", 3)]).await.unwrap();
+    std::fs::write(&jobs, json!([{"existing":{"blobs":hex}}]).to_string()).unwrap();
+    blobs.release_copy(&hex).await;
+    assert!(blobs.is_kept(&key));
+    std::fs::write(&jobs, "[").unwrap();
+    blobs.release_copy(&hex).await;
+    assert!(blobs.is_kept(&key));
+    std::fs::write(&jobs, "[]").unwrap();
+    blobs.release_copy(&hex).await;
+    assert!(!blobs.is_kept(&key));
+    assert!(blobs.is_held(&key));
+    assert_eq!(blobs.clear_blob_hex(&key).await, 0);
+    blobs.pin("pin", false).await.unwrap();
+    assert_eq!(blobs.clear_blob_hex(&key).await, (6 * BLOCK) as u64);
+    log.close();
+    store.close().await;
+}
+
+#[tokio::test]
+async fn saved_list_guest_cache_restart() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::GuestUnreadableBackup, ceiling).await;
+        saved_list_cleanup(SavedList::GuestEmpty, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_complete_empty_rebuild_can_free_streams() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::NoSaves, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_former_log_lost_its_referrer() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::UnnamedLog, ceiling).await;
+        saved_list_cleanup(SavedList::UnnamedHole, ceiling).await;
+        saved_list_cleanup(SavedList::UnnamedLargePrefix, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_missing_job_history_blocks_both_cleanup_paths() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::BadJobs, ceiling).await;
+        saved_list_cleanup(SavedList::QuarantinedJobs, ceiling).await;
+        saved_list_cleanup(SavedList::ReplacedJobs, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_freshness_depends_on_locked_contents_not_mkdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path();
+    let options = json!({
+        "storage": storage, "bootstrap": ["127.0.0.1:9"], "guest": true,
+        "worklet": true, "streamServer": false
+    });
+    // Pre-created but empty: the opener that made this directory never wrote a core.
+    std::fs::create_dir(storage.join("corestore")).unwrap();
+    let node = create_node(options.clone()).await.unwrap();
+    node.clear_cache(None, None).await.unwrap();
+    node.close().await.unwrap();
+    drop(node);
+    let list = storage.join("kept-copies.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&list).unwrap()).unwrap(),
+        json!([])
+    );
+    std::fs::remove_file(list).unwrap();
+    // Another opener has now written a core. Reopening cannot infer freshness.
+    let other = open_disk_store(storage);
+    let saved = other.get(StoreGetOptions::name("saved")).await.unwrap();
+    saved.append(&[b"saved".as_slice()]).await.unwrap();
+    saved.close();
+    other.close().await;
+    let node = create_node(options).await.unwrap();
+    assert!(node.clear_cache(None, None).await.is_err());
+    node.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_list_existing_backup_prevents_a_fresh_guest() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path();
+    let backup = storage.join("kept-copies.json.bak");
+    let saved = json!(["ab".repeat(32)]).to_string();
+    std::fs::write(&backup, &saved).unwrap();
+    let node = create_node(json!({
+        "storage": storage, "bootstrap": ["127.0.0.1:9"], "guest": true,
+        "worklet": true, "streamServer": false
+    }))
+    .await
+    .unwrap();
+    assert!(node.clear_cache(None, None).await.is_err());
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), saved);
+    assert!(!storage.join("kept-copies.json").exists());
+    node.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn saved_list_only_the_store_creator_can_start_empty() {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("viewer");
@@ -518,8 +808,10 @@ async fn saved_list_only_the_store_creator_can_start_empty() {
     first.clear_cache(None, None).await.unwrap();
     first.close().await.unwrap();
     drop(first);
-    for name in ["kept-copies.json", "kept-copies.json.bak"] {
-        std::fs::remove_file(storage.join(name)).unwrap();
+    std::fs::remove_file(storage.join("kept-copies.json")).unwrap();
+    let backup = storage.join("kept-copies.json.bak");
+    if backup.try_exists().unwrap() {
+        std::fs::remove_file(backup).unwrap();
     }
     let reopened = create_node(options).await.unwrap();
     let err = reopened.clear_cache(None, None).await.unwrap_err();

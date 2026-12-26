@@ -112,7 +112,7 @@ pub fn read_core_stats_from_store(store: &Store, discovery_key: &[u8; 32]) -> Op
 pub struct Storage {
     path: PathBuf,
     store: Corestore,
-    pub(super) is_new: bool,
+    pub(super) fresh_locked: bool,
     worklet: bool,
     mobile_worklet: bool,
 }
@@ -125,12 +125,6 @@ impl Storage {
         let path = path.as_ref().to_path_buf();
         let dir = path.join("corestore");
         std::fs::create_dir_all(&path)?;
-        // Only this opener's exclusive creation proves an empty store.
-        let is_new = match std::fs::create_dir(&dir) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(e.into()),
-        };
         let store = Corestore::open_with_options(
             &dir,
             hypercore::storage::StoreOptions {
@@ -139,11 +133,14 @@ impl Storage {
                 ..Default::default()
             },
         )?;
+        // Another opener could have written since mkdir. Check under the store lock,
+        // before this node creates any channel or media cores.
+        let fresh_locked = super::kept_copies::fresh_locked(store.store(), &path);
         let mobile_worklet = worklet && !cfg!(target_os = "macos");
         Ok(Self {
             path,
             store,
-            is_new,
+            fresh_locked,
             worklet,
             mobile_worklet,
         })

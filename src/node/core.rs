@@ -405,8 +405,10 @@ impl BlobHost for Host {
         })
     }
 
-    fn new_store(&self) -> bool {
-        self.0.upgrade().is_some_and(|shared| shared.storage.is_new)
+    fn fresh_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.storage.fresh_locked)
     }
 
     fn closing(&self) -> bool {
@@ -1042,8 +1044,23 @@ impl CoreNode {
         self.blobs().on_stream_idle();
     }
 
-    fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
+    pub(crate) fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
+    }
+
+    // Interactive search can serve a stale projection on refresh errors. Replica
+    // pruning needs a complete read of every source, not that best-effort view.
+    pub(crate) async fn refresh_replica_catalog(&self) -> bool {
+        if self.catalog().refresh_primary(true).await.is_err() {
+            return false;
+        }
+        let sources = self.sources();
+        for key in sources.keys() {
+            if !sources.refresh(&key, true).await {
+                return false;
+            }
+        }
+        true
     }
 
     fn catalog(&self) -> Arc<Catalog> {
@@ -3572,7 +3589,7 @@ impl Node for CoreNode {
         self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
             let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
-            self.blobs().keep_copy(&previous.blobs, false);
+            self.blobs().release_copy(&previous.blobs).await;
         }
         channel.changed();
         Ok(())
@@ -3691,8 +3708,12 @@ impl Node for CoreNode {
         blobs.entry_cached_bytes(open.as_ref(), entry).await
     }
 
-    fn keep_copy(&self, blobs_hex: &str, on: bool) {
-        self.blobs().keep_copy(blobs_hex, on);
+    async fn hold_copy(&self, blobs_hex: &str) -> Result<(), String> {
+        self.blobs().hold_copy(blobs_hex).await
+    }
+
+    fn release_copy(&self, blobs_hex: &str) {
+        tokio::spawn(self.blobs().release_copy(blobs_hex));
     }
 
     #[allow(clippy::too_many_arguments)]

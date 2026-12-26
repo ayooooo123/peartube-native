@@ -189,7 +189,7 @@ impl ChannelView for TestChannel {
 #[derive(Default)]
 struct HostState {
     clock: AtomicU64,
-    new_store: bool,
+    fresh_locked: bool,
     closing: AtomicBool,
     vault: AtomicBool,
     epoch_key: Mutex<Option<[u8; 32]>>,
@@ -204,9 +204,9 @@ struct HostState {
 struct TestHost(Arc<HostState>);
 
 impl TestHost {
-    fn new(clock: u64, new_store: bool) -> Self {
+    fn new(clock: u64, fresh_locked: bool) -> Self {
         let state = HostState {
-            new_store,
+            fresh_locked,
             clock: AtomicU64::new(clock),
             ..Default::default()
         };
@@ -232,8 +232,8 @@ impl TestHost {
 }
 
 impl BlobHost for TestHost {
-    fn new_store(&self) -> bool {
-        self.0.new_store
+    fn fresh_locked(&self) -> bool {
+        self.0.fresh_locked
     }
     fn closing(&self) -> bool {
         self.0.closing.load(Ordering::Acquire)
@@ -1666,6 +1666,64 @@ async fn store_wakeup_does_not_pin_an_owned_blob_session() {
 
 // ---------------------------------------------------------------------------------------------
 // Clearing
+
+#[tokio::test]
+async fn replica_pruning_serializes_with_a_save_and_respects_a_saved_tail() {
+    let h = harness([0x91; 32], [0x92; 32], 0).await;
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let key = replicate_core(&writer, &h.store, "shared", &vec![data(4096); 6]).await;
+    writer.close().await;
+    let session = h.blobs.blob_core(&key).await.unwrap();
+    let name = hex(&key);
+    let mut listed = [(0, 3)];
+    // The save starts first, before cleanup sees the new film in the catalog.
+    let (hold, pruned) = tokio::join!(
+        biased;
+        h.blobs.hold_copy(&name),
+        h.blobs.prune_replica(&session, &mut listed)
+    );
+    hold.unwrap();
+    assert!(!pruned);
+    assert_eq!(session.count_local(3, 6), 3);
+    assert!(!h.blobs.prune_replica(&session, &mut [(0, 1), (4, 5)]).await);
+    assert_eq!(session.count_local(0, 6), 6);
+    // A save that starts while release checks the logs must own the last word.
+    let release = h.blobs.release_copy(&name);
+    let (_, held) = tokio::join!(release, h.blobs.hold_copy(&name));
+    held.unwrap();
+    assert!(!h.blobs.prune_replica(&session, &mut listed).await);
+    assert_eq!(session.count_local(3, 6), 3);
+    h.blobs.release_copy(&name).await;
+    assert!(h.blobs.prune_replica(&session, &mut listed).await);
+    assert_eq!(session.count_local(0, 3), 3);
+    assert_eq!(session.count_local(3, 6), 0);
+}
+
+#[tokio::test]
+async fn replica_pruning_refuses_unknown_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let store = Corestore::open(dir.path()).unwrap();
+    let key = replicate_core(&writer, &store, "shared", &vec![data(4096); 6]).await;
+    writer.close().await;
+    std::fs::write(dir.path().join("jobs.json.corrupt-1"), "[").unwrap();
+    let blobs = Blobs::open(
+        dir.path().to_owned(),
+        store.clone(),
+        TestChannel::new([1; 32], [2; 32]),
+        TestSwarm::default(),
+        TestHost::new(0, false),
+        false,
+    )
+    .await
+    .unwrap();
+    let session = blobs.blob_core(&key).await.unwrap();
+    assert!(!blobs.prune_replica(&session, &mut [(0, 3)]).await);
+    assert_eq!(session.count_local(0, 6), 6);
+    store.close().await;
+}
 
 #[tokio::test]
 async fn cold_clear_removes_only_the_selected_title() {

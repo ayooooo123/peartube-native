@@ -1,5 +1,5 @@
-//! Saved copies are not cache. Only a complete scan of this device's writer logs
-//! can replace a lost list; an empty file or old backup is not proof of absence.
+//! Saved copies are not cache. Check a clean empty list against local writer logs;
+//! a missing or contradictory list needs a complete non-guest recovery.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -15,23 +15,52 @@ type Key = [u8; 32];
 const LIST: &str = "kept-copies.json";
 const BACKUP: &str = "kept-copies.json.bak";
 
+fn missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub(super) fn fresh_locked(store: &Store, storage: &Path) -> bool {
+    missing(&storage.join(LIST))
+        && missing(&storage.join(BACKUP))
+        && store.cores().is_ok_and(|cores| cores.is_empty())
+}
+
+#[derive(PartialEq, Eq)]
+enum DiskList {
+    Missing,
+    Read,
+    Unreadable,
+}
+
 #[derive(Default)]
 pub(super) struct KeptCopies {
     pub keys: HashSet<Key>,
     pub known: bool,
+    pub reads_empty: bool,
 }
 
 impl KeptCopies {
-    pub fn load(storage: &Path) -> Self {
+    pub fn load(storage: &Path, fresh_locked: bool) -> Self {
         let mut kept = Self::default();
-        kept.known = kept.read(&storage.join(LIST)) && !kept.keys.is_empty();
-        if !kept.known {
-            kept.read(&storage.join(BACKUP));
+        let path = storage.join(LIST);
+        let primary = kept.read(&path);
+        if primary == DiskList::Read && !kept.keys.is_empty() {
+            kept.known = true;
+            return kept;
+        }
+        let backup = kept.read(&storage.join(BACKUP));
+        kept.reads_empty =
+            primary == DiskList::Read && kept.keys.is_empty() && backup != DiskList::Unreadable;
+        if fresh_locked && primary == DiskList::Missing && backup == DiskList::Missing {
+            match write_json_state(&path, b"[]\n") {
+                Ok(()) => kept.known = true,
+                Err(err) => eprintln!("saved files initialization failed: {}", err.message()),
+            }
         }
         kept
     }
 
-    fn read(&mut self, path: &Path) -> bool {
+    fn read(&mut self, path: &Path) -> DiskList {
         let result = load_json_state(
             path,
             || None,
@@ -47,9 +76,10 @@ impl KeptCopies {
             Ok(Some(list)) => {
                 self.keys
                     .extend(list.iter().filter_map(|key| parse_hex32(key)));
-                true
+                DiskList::Read
             }
-            Ok(None) => false,
+            Ok(None) if missing(path) => DiskList::Missing,
+            Ok(None) => DiskList::Unreadable,
             Err(err) => {
                 eprintln!("saved files load failed: {}", err.message());
                 if let Some(backup) = err.quarantine_path(path) {
@@ -59,27 +89,42 @@ impl KeptCopies {
                     }
                     clear_state_file_block(path);
                 }
-                false
+                DiskList::Unreadable
             }
         }
     }
 
-    pub fn set(&mut self, storage: &Path, key: Key, on: bool) {
-        if self.keys.contains(&key) == on {
-            return;
+    pub fn set(&mut self, storage: &Path, key: Key, on: bool) -> Result<(), String> {
+        // A stale nonempty primary wins over the backup on restart. Never claim
+        // a backup-only hold if the primary may still name a different set.
+        if on && !self.known {
+            let path = storage.join(LIST);
+            if !missing(&path)
+                && !std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+                    .is_some_and(|list| list.is_empty())
+            {
+                return Err("Cannot verify the saved files list".into());
+            }
         }
-        if on {
-            self.keys.insert(key);
+        let changed = if on {
+            self.keys.insert(key)
         } else {
-            self.keys.remove(&key);
+            self.keys.remove(&key)
+        };
+        // Even an existing key may have come from a scan that failed to persist.
+        if (!changed && !on) || self.save(storage) {
+            return Ok(());
         }
-        if !self.save(storage) {
+        if changed {
             if on {
                 self.keys.remove(&key);
             } else {
                 self.keys.insert(key);
             }
         }
+        Err("Cannot persist the saved files list".into())
     }
 
     pub fn settle(&mut self, storage: &Path, found: HashSet<Key>) {
@@ -110,6 +155,40 @@ impl KeptCopies {
     }
 }
 
+/// A moved-aside file may name unfinished saves, even after jobs.json was recreated.
+fn add_job_copies(storage: &Path, copies: &mut HashSet<Key>) -> Option<()> {
+    let path = storage.join("jobs.json");
+    let jobs = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing(&path) => Vec::new(),
+        Err(_) => return None,
+    };
+    for entry in std::fs::read_dir(storage).ok()? {
+        let name = entry.ok()?.file_name();
+        let name = name.as_encoded_bytes();
+        if name.starts_with(b"jobs.json.corrupt-")
+            || name.starts_with(b"jobs.json.quarantine-stage-")
+        {
+            return None;
+        }
+    }
+    for job in jobs {
+        if !job.is_object() {
+            return None;
+        }
+        if job["status"] == "cancelled" || crate::app_settings::js_truthy(&job["announcedVerified"])
+        {
+            continue;
+        }
+        for field in ["announce", "existing"] {
+            if let Some(key) = job[field]["blobs"].as_str().and_then(parse_hex32) {
+                copies.insert(key);
+            }
+        }
+    }
+    Some(())
+}
+
 /// Read local storage directly: no peers, current account or unlocked vault required.
 /// A missing block or failed read discards the *entire* candidate result.
 pub(super) fn rebuild(
@@ -117,6 +196,9 @@ pub(super) fn rebuild(
     storage: &Path,
     closing: impl Fn() -> bool,
 ) -> Option<HashSet<Key>> {
+    // A job can finish after we pass its writer but before we finish the scan.
+    let mut copies = HashSet::new();
+    add_job_copies(storage, &mut copies)?;
     let mut listed = HashMap::new();
     let mut removed = HashSet::new();
     let options = InfoOptions {
@@ -125,29 +207,40 @@ pub(super) fn rebuild(
         hints: false,
     };
     for batch in store.cores().ok()?.chunks(256) {
-        for info in store.get_infos(batch, options).ok()?.into_iter().flatten() {
+        for info in store.get_infos(batch, options).ok()? {
             if closing() {
                 return None;
             }
-            let Some(auth) = info.auth.filter(|a| a.key_pair.is_some()) else {
+            let info = info?;
+            let auth = info.auth?;
+            if auth.key_pair.is_none() {
                 continue;
-            };
-            let Some(head) = info.head.filter(|h| h.length != 0) else {
+            }
+            let Some(head) = info.head else { continue };
+            if head.length == 0 && head.fork == 0 {
                 continue;
-            };
+            }
             let core = store.resume_core(&info.discovery_key).ok()??;
-            if core.get_user_data("referrer").ok()?.is_none() {
-                continue;
+            let named = core.get_user_data("referrer").ok()?.is_some();
+            if head.fork != 0 && (named || head.length == 0) {
+                return None;
             }
             let writer = hex_encode(&auth.key);
             for seq in 0..head.length {
                 let block = core.get_block(seq).ok()??;
-                let Some(op) = autobee::encoding::decode_value(block)
-                    .ok()?
-                    .and_then(decode_op)
-                else {
+                let value = match autobee::encoding::decode_value(block) {
+                    Ok(value) => value,
+                    Err(_) if !named => continue,
+                    Err(_) => return None,
+                };
+                let Some(op) = value.and_then(decode_op) else {
                     continue;
                 };
+                // Never use entries from an unnamed core, even a remove: they
+                // could belong to an unrelated channel or a log that lost its name.
+                if !named {
+                    return None;
+                }
                 match op["type"].as_str() {
                     Some("remove") => {
                         removed.insert(op["key"].as_str()?.to_owned());
@@ -165,7 +258,6 @@ pub(super) fn rebuild(
             }
         }
     }
-    let mut copies = HashSet::new();
     for (key, blobs) in listed {
         if removed.contains(&key) || copies.contains(&blobs) {
             continue;
@@ -177,19 +269,6 @@ pub(super) fn rebuild(
             copies.insert(blobs);
         }
     }
-    if let Ok(bytes) = std::fs::read(storage.join("jobs.json"))
-        && let Ok(jobs) = serde_json::from_slice::<Vec<Value>>(&bytes)
-    {
-        for job in jobs {
-            if job["status"] == "cancelled" || job["announcedVerified"] == true {
-                continue;
-            }
-            for field in ["announce", "existing"] {
-                if let Some(key) = job[field]["blobs"].as_str().and_then(parse_hex32) {
-                    copies.insert(key);
-                }
-            }
-        }
-    }
+    add_job_copies(storage, &mut copies)?;
     Some(copies)
 }
