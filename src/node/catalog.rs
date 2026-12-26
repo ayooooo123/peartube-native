@@ -318,6 +318,13 @@ impl Catalog {
         }
     }
 
+    /// Whether a saved local announce names the core `blobs`. The channel view can lag behind these.
+    pub(crate) fn has_local_announce(&self, blobs: &str) -> bool {
+        lock(&self.local_announces)
+            .values()
+            .any(|entry| entry.get("blobs").and_then(Value::as_str) == Some(blobs))
+    }
+
     /// Removes a key from the persistent local announce overlay (on explicit delete).
     pub fn remove_local_announce(&self, key: &str) {
         let primary_key = self.channel.primary_key();
