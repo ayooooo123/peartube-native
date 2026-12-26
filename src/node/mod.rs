@@ -264,7 +264,11 @@ pub trait Node: Send + Sync + 'static {
     fn held_bytes(&self, _entry: &Announce) -> impl Future<Output = u64> + Send {
         async { 0 }
     }
-    fn keep_copy(&self, _blobs: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
+    fn keep_copy(
+        &self,
+        _blobs: &str,
+        _blob: &Blob,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }
     }
     fn release_copy(&self, _blobs: &str) {}

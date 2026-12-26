@@ -1771,7 +1771,9 @@ async fn remove_releases_the_hold_before_the_gc() {
     let key = unhex32(blobs);
     assert_eq!(raw_blocks(node.store(), &key).await.len(), 2);
 
-    node.keep_copy(blobs).await.expect("keep copy");
+    node.keep_copy(blobs, &published.announce.blob)
+        .await
+        .expect("keep copy");
     let kept_file = dir.path().join("kept-copies.json");
     let kept = || std::fs::read_to_string(&kept_file).expect("kept copies");
     assert!(kept().contains(blobs), "the saved title is held");
@@ -1840,7 +1842,7 @@ async fn saves_queued_behind_a_purge_do_not_report_missing_bytes_as_saved() {
         flushing.await.expect("purge reached flush");
         tokio::join!(
             h.blobs.pin(&entry.id, true),
-            h.blobs.keep_copy(&entry.blobs)
+            h.blobs.keep_copy(&entry.blobs, &entry.blob)
         )
     };
     let ((pin, keep), gc) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1852,6 +1854,67 @@ async fn saves_queued_behind_a_purge_do_not_report_missing_bytes_as_saved() {
     assert!(raw_blocks(&h.store, &key).await.is_empty());
     assert!(pin.is_err() && keep.is_err());
     assert!(!h.blobs.is_held(&key));
+}
+
+#[tokio::test]
+async fn queued_slot_pins_only_fail_for_blocks_the_purge_cleared() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let key = h.blobs.slot_keys()[0];
+    let slot = h.store.get(StoreGetOptions::key(key)).await.expect("slot");
+    let legacy = hyperblobs::Blobs::new(slot.core().clone(), 4096);
+    let span = legacy.put(&data(4 * 4096)).await.expect("legacy put");
+    assert_eq!((span.block_offset, span.block_length), (0, 4));
+    let entry = |id: &str, start: u64, length: u64| -> Announce {
+        serde_json::from_value(json!({
+            "type": "announce", "id": id, "title": id, "size": length * 4096,
+            "sha256": hex(&[0; 32]), "blobs": hex(&key),
+            "blob": { "blockOffset": start, "blockLength": length,
+                      "byteOffset": start * 4096, "byteLength": length * 4096 }
+        }))
+        .expect("entry")
+    };
+    let removed = entry("removed", 1, 2);
+    let left = entry("left", 0, 1);
+    let right = entry("right", 3, 1);
+    let overlap = entry("overlap", 0, 2);
+    let keep = right.blob.clone();
+    let partial = overlap.blob.clone();
+    for item in [left, right, overlap] {
+        lock(&h.host.0.announcements).insert(item.id.clone(), item);
+    }
+
+    let (started, flushing) = tokio::sync::oneshot::channel();
+    *lock(&h.host.0.flush_started) = Some(started);
+    let saves = async {
+        flushing.await.expect("slot clear reached flush");
+        tokio::join!(
+            h.blobs.pin("left", true),
+            h.blobs.pin("right", true),
+            h.blobs.pin("overlap", true),
+            h.blobs.keep_copy(&removed.blobs, &keep),
+            h.blobs.keep_copy(&removed.blobs, &partial)
+        )
+    };
+    let (saved, gc) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased; saves, h.blobs.gc_unreferenced_slot_blob(&removed))
+    })
+    .await
+    .expect("pins and slot clear finish");
+    let (left, right, overlap, kept, partial) = saved;
+    gc.expect("gc");
+    assert!(slot.has(0) && !slot.has(1) && !slot.has(2) && slot.has(3));
+    assert!(overlap.is_err() && !h.blobs.is_pinned_key("overlap"));
+    assert!(
+        left.is_ok() && h.blobs.is_pinned_key("left"),
+        "left neighbor"
+    );
+    assert!(
+        right.is_ok() && h.blobs.is_pinned_key("right"),
+        "right neighbor"
+    );
+    assert!(partial.is_err());
+    assert!(kept.is_ok() && h.blobs.is_kept(&key));
+    slot.close();
 }
 
 #[tokio::test]
@@ -1871,7 +1934,10 @@ async fn gc_keeps_a_blob_the_user_saved() {
     let saved = raw_blocks(&h.store, &key).await;
     assert_eq!(saved.len(), 2);
 
-    h.blobs.keep_copy(&hex(&key)).await.expect("keep copy");
+    h.blobs
+        .keep_copy(&hex(&key), &announce.blob)
+        .await
+        .expect("keep copy");
     assert!(h.blobs.is_held(&key));
 
     // The stub channel only records ops, so apply the remove to its view by hand.

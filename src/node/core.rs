@@ -3678,8 +3678,8 @@ impl Node for CoreNode {
         blobs.entry_cached_bytes(open.as_ref(), entry).await
     }
 
-    async fn keep_copy(&self, blobs_hex: &str) -> Result<(), Self::Error> {
-        Ok(self.blobs().keep_copy(blobs_hex).await?)
+    async fn keep_copy(&self, blobs_hex: &str, blob: &Blob) -> Result<(), Self::Error> {
+        Ok(self.blobs().keep_copy(blobs_hex, blob).await?)
     }
 
     fn release_copy(&self, blobs_hex: &str) {

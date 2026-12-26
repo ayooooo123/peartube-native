@@ -583,6 +583,7 @@ struct Slot {
 #[derive(Default)]
 struct BlobGate {
     purged: bool,
+    cleared: Vec<std::ops::Range<u64>>,
 }
 
 struct CoreEntry {
@@ -992,11 +993,13 @@ where
         out
     }
 
-    pub async fn keep_copy(&self, hex_key: &str) -> std::io::Result<()> {
+    pub async fn keep_copy(&self, hex_key: &str, blob: &Blob) -> std::io::Result<()> {
         if is_hex64(hex_key)
             && let Some(key) = parse_hex32(hex_key)
         {
-            let _gate = self.save_gate(key).await?;
+            let _gate = self
+                .save_gate(key, blob.block_offset, blob.block_length)
+                .await?;
             self.set_kept(key, true)?;
         }
         Ok(())
@@ -1077,9 +1080,15 @@ where
     ) -> Result<(), std::io::Error> {
         // Both new and retargeted pins serialize with the final GC decision for this blob.
         let blob_key = next_record.as_ref().and_then(|r| parse_hex32(&r.blobs));
-        let _gate = match blob_key {
-            Some(blob) => Some(self.save_gate(blob).await?),
-            None => None,
+        let _gate = match (blob_key, &next_record) {
+            (Some(key), Some(record)) => {
+                let blob = &record.blob;
+                Some(
+                    self.save_gate(key, blob.block_offset, blob.block_length)
+                        .await?,
+                )
+            }
+            _ => None,
         };
         let mut pins = lock(&self.inner.pins);
         let mut next_values: Vec<&PinRecord> = pins
@@ -1472,9 +1481,18 @@ where
     async fn save_gate(
         &self,
         key: [u8; 32],
+        start: u64,
+        length: u64,
     ) -> std::io::Result<tokio::sync::OwnedMutexGuard<BlobGate>> {
         let gate = self.hex_gate(key).lock_owned().await;
-        if gate.purged {
+        let end = start.saturating_add(length);
+        // Legacy titles share a core. Only intersecting half-open block ranges lost bytes.
+        if gate.purged
+            || gate
+                .cleared
+                .iter()
+                .any(|span| start.max(span.start) < end.min(span.end))
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "This copy was removed while it was being saved",
@@ -3166,14 +3184,15 @@ where
             .find(|s| s.key == key)
             .map(|s| s.session.clone());
         let Some(slot) = slot else { return Ok(()) };
+        let start = entry.blob.block_offset;
         let end = slot
             .length()
-            .min(entry.blob.block_offset + entry.blob.block_length);
-        if end > entry.blob.block_offset {
+            .min(start.saturating_add(entry.blob.block_length));
+        if end > start {
             let dp = slot.core().storage().data_pointer();
-            slot.clear(entry.blob.block_offset, end).await?;
-            gate.purged = true;
-            self.gc_storage_ranges(&[(dp, entry.blob.block_offset, end)], false, false)
+            slot.clear(start, end).await?;
+            gate.cleared.push(start..end);
+            self.gc_storage_ranges(&[(dp, start, end)], false, false)
                 .await;
         }
         Ok(())

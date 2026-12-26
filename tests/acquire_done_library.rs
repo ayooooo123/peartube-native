@@ -129,7 +129,7 @@ impl Node for HeldNode {
         ) -> Self::ConnectionSubscription;
         fn onchange(&self) -> watch::Receiver<u64>;
         fn release_copy(&self, blobs: &str);
-        async fn keep_copy(&self, blobs: &str) -> Answer<()>;
+        async fn keep_copy(&self, blobs: &str, blob: &api::Blob) -> Answer<()>;
         async fn find_entry(&self, key: &str) -> Answer<Option<Value>>;
         async fn blob_core(&self, key: &str) -> Answer<Self::Core>;
         async fn seedable_cores(&self, include_cached: bool) -> Answer<Vec<api::SeedableCore>>;
