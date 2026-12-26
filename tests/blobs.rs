@@ -1766,8 +1766,19 @@ async fn remove_releases_the_hold_before_the_gc() {
     // The user saved the title, so its blob is held. The remove must release that hold before the
     // gc runs, or the gc spares the blob and the bytes stay on disk with no hold and no reference.
     node.keep_copy(&announce.blobs, true);
+    let kept_file = dir.path().join("kept-copies.json");
+    let kept = std::fs::read_to_string(&kept_file).expect("kept copies");
+    assert!(
+        kept.contains(&announce.blobs),
+        "the saved title is in the kept set before the remove"
+    );
 
     node.remove(&published.key).await.expect("remove");
+    let kept = std::fs::read_to_string(&kept_file).expect("kept copies");
+    assert!(
+        !kept.contains(&announce.blobs),
+        "the removed title releases its hold"
+    );
     assert_eq!(
         raw_blocks(node.store(), &key).await,
         Vec::<String>::new(),
