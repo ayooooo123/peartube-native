@@ -342,6 +342,9 @@ pub struct Identity<C: Channel> {
     words_channel: String,
     /// The `identity.json` fields this engine does not read, written back as found.
     extra_fields: Map<String, Value>,
+    // A guest's marker exists before vault enrollment. Its presence alone is not a plaintext account.
+    has_plain_seed: bool,
+    has_plain_extras: bool,
     guest: bool,
     dirty: bool,
     /// The words of this start are not on disk yet: the open must save them or fail.
@@ -759,6 +762,20 @@ impl<C: Channel> Identity<C> {
         let mut vault_mgr = VaultManager::new(&ctx.storage);
         let (saved, missing) = read_saved_identity(&file, &vault_mgr)?;
         let extra_fields = crate::storage_format::unknown_fields(&saved, &IDENTITY_FIELDS);
+        let has_plain_seed = ["masterSeed", "mnemonic"].iter().any(|field| {
+            saved
+                .get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !js_trim(s).is_empty())
+        });
+        let has_plain_extras = saved
+            .get("previousSeeds")
+            .and_then(Value::as_array)
+            .is_some_and(|v| !v.is_empty())
+            || saved
+                .get("accessKeys")
+                .and_then(Value::as_object)
+                .is_some_and(|v| !v.is_empty());
         // Certain that no account was ever here. A store without an identity can be what is left of one.
         let no_account = missing
             && !vault_mgr.is_configured()
@@ -787,7 +804,7 @@ impl<C: Channel> Identity<C> {
                 former_founded.push(key.to_owned());
             }
         }
-        let mut new_channel = saved
+        let new_channel = saved
             .get("newChannel")
             .and_then(Value::as_str)
             .filter(|key| *key != founded_key)
@@ -830,11 +847,7 @@ impl<C: Channel> Identity<C> {
                         vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
                         load_access_map(&mut access_keys, unlocked.get("accessKeys"));
                         account.load_seeds(unlocked.get("previousSeeds"))?;
-                        // Auto-migrate legacy vault payloads that still contained plaintext
-                        // `mnemonic`, and drop the plain copies of a vault setup that was cut off.
-                        dirty = unlocked.get("mnemonic").is_some_and(js_truthy)
-                            || saved.get("masterSeed").is_some_and(js_truthy)
-                            || saved.get("previousSeeds").is_some_and(js_truthy);
+                        dirty = unlocked.get("mnemonic").is_some_and(js_truthy);
                     }
                     Err(err) if ctx.best_effort_vault_key => {
                         let _ = err;
@@ -887,10 +900,6 @@ impl<C: Channel> Identity<C> {
         }
         let words_unsaved = !words.is_empty() && *words != held_seed && (change || !other_account);
         held_seed.zeroize();
-        // Only words that are new to this folder can mark a channel for founding.
-        if ctx.found && words_unsaved && words_channel != founded_key {
-            new_channel.clone_from(&words_channel);
-        }
         mark_storage_format(&ctx.storage, folder_format)?;
 
         let mut identity = Self {
@@ -908,11 +917,20 @@ impl<C: Channel> Identity<C> {
             account,
             words_channel,
             extra_fields,
+            has_plain_seed,
+            has_plain_extras,
             guest: ctx.guest,
             dirty,
             words_unsaved,
             replacement: Weak::new(),
         };
+        // Finish an interrupted enrollment before a replacement snapshots the old account.
+        if identity.vault_mgr.is_configured() && identity.vault.is_some() {
+            identity.scrub_plaintext()?;
+        }
+        if ctx.found && words_unsaved && identity.words_channel != identity.founded_key {
+            identity.new_channel.clone_from(&identity.words_channel);
+        }
         if change {
             if let Some(replacement) = replacement {
                 replacement
@@ -1020,6 +1038,15 @@ impl<C: Channel> Identity<C> {
         let before = std::mem::take(&mut self.auto_account);
         self.save_identity()
             .inspect_err(|_| self.auto_account = before)
+    }
+
+    pub(crate) fn new_channel_key(&self) -> &str {
+        &self.new_channel
+    }
+
+    pub(crate) fn drop_new_channel(&mut self) {
+        self.new_channel.clear();
+        self.dirty = true;
     }
 
     /// `seedIsNew`: this device made the active seed and has not founded its channel yet.
@@ -1139,7 +1166,7 @@ impl<C: Channel> Identity<C> {
     }
 
     /// Writes `identity.json`: with the secrets, or, when `vault.enc` holds them, without.
-    fn write_plaintext_identity(&self, sealed: bool) -> Result<(), IdentityError> {
+    fn write_plaintext_identity(&mut self, sealed: bool) -> Result<(), IdentityError> {
         let mut payload = Map::new();
         payload.insert("masterSeed".to_owned(), Value::String(String::new()));
         payload.insert(
@@ -1187,7 +1214,19 @@ impl<C: Channel> Identity<C> {
                 .stage(&self.file, text.as_bytes())?;
         }
         crate::external::store::write_json_state(&self.file, text.as_bytes())
-            .map_err(|error| IdentityError::new(error.message()))
+            .map_err(|error| IdentityError::new(error.message()))?;
+        self.has_plain_seed = !sealed && !self.current_seed_hex.is_empty();
+        self.has_plain_extras =
+            !sealed && (!self.access_keys.is_empty() || self.account.previous().next().is_some());
+        Ok(())
+    }
+
+    fn scrub_plaintext(&mut self) -> Result<(), IdentityError> {
+        if self.has_plain_seed || self.has_plain_extras {
+            self.write_plaintext_identity(true)
+                .inspect_err(|_| self.vault_mgr.lock())?;
+        }
+        Ok(())
     }
 
     /// `readSavedSeed`: the seed that the files hold now, not the one in memory.
@@ -1261,25 +1300,11 @@ impl<C: Channel> Identity<C> {
             // The founder record first: after a kill between the two files, a new seed without its mark founds nothing.
             self.write_plaintext_identity(true)?;
             if let Some(replacement) = self.replacement.upgrade() {
-                // The vault generates its own nonce. Check ownership before the atomic rename,
-                // then record the sealed bytes only if they unlock to this account.
                 let mut replacement = replacement.lock().unwrap_or_else(|e| e.into_inner());
-                let path = self.vault_mgr.vault_file().to_owned();
-                let record = replacement
-                    .records
-                    .get_mut(&path)
-                    .expect("replacement begun");
-                record.expected = record.check(&path)?;
-                self.vault_mgr.save_unlocked(&payload, Some(meta))?;
-                let sealed = read_if_present(&path)?.map(Zeroizing::new);
-                let seed = Zeroizing::new(self.read_saved_seed()?);
-                if *seed != self.current_seed_hex || sealed.is_none() {
-                    return Err(account_error(
-                        "ACCOUNT_CHANGED",
-                        "The saved account changed during startup",
-                    ));
-                }
-                record.pending = sealed;
+                self.vault_mgr
+                    .save_staged(&payload, Some(meta), |path, bytes| {
+                        replacement.stage(path, bytes)
+                    })?;
             } else {
                 self.vault_mgr.save_unlocked(&payload, Some(meta))?;
             }
@@ -1303,7 +1328,17 @@ impl<C: Channel> Identity<C> {
             self.ensure_vault();
         }
         let slot = resolve_setup_slot(opts);
-        self.mark_account_used()?;
+        // Preserve an existing seed until the vault is durable. A guest must never
+        // put a new seed in the clear, even on a retry after writing only the marker.
+        if self.has_plain_seed {
+            self.mark_account_used()?;
+            if self.dirty {
+                self.save_identity()?;
+            }
+        } else {
+            self.auto_account.clear();
+            self.write_plaintext_identity(true)?;
+        }
         let payload = Value::Object(self.sealed_fields());
         let meta = VaultMetadata {
             channel_key: self
@@ -1339,13 +1374,14 @@ impl<C: Channel> Identity<C> {
     /// account flush has written them.
     pub fn unlock_vault(&mut self, creds: &Value) -> Result<VaultUnlockResult, IdentityError> {
         let payload = self.vault_mgr.unlock(creds)?;
-        let next_seed = vault_seed(&mut self.vault_mgr, &payload)?;
+        let mut next_seed = Zeroizing::new(vault_seed(&mut self.vault_mgr, &payload)?);
+        self.scrub_plaintext()?;
         self.account.load_seeds(payload.get("previousSeeds"))?;
         if let Some(mut old) = self.vault.take() {
             old.zeroize();
         }
         self.current_seed_hex.zeroize();
-        self.current_seed_hex = next_seed;
+        self.current_seed_hex = std::mem::take(&mut *next_seed);
         self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
         load_access_map(&mut self.access_keys, payload.get("accessKeys"));
         // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
@@ -2283,6 +2319,26 @@ mod tests {
                 assert_eq!(saved["extra"], "keep");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_scrub_leaves_the_vault_locked() {
+        let dir = tempfile::tempdir().expect("folder");
+        let key = "ab".repeat(32);
+        let mut id = Identity::new(context(dir.path())).expect("identity");
+        id.ensure_vault_persisted().expect("seed");
+        let plaintext = identity_text(dir.path());
+        id.setup_vault(&json!({ "rawKeyHex": key, "vmkHex": key }))
+            .expect("setup");
+        std::fs::write(dir.path().join("identity.json"), plaintext).expect("leftover");
+        let mut opened = Identity::new(context(dir.path())).expect("open");
+        set_mode(dir.path(), 0o500);
+        let result = opened.unlock_vault(&json!({ "vmkHex": key }));
+        set_mode(dir.path(), 0o700);
+        assert!(result.is_err());
+        assert!(opened.is_vault_locked());
+        assert!(opened.id_vault().is_none());
     }
 
     /// App #1116: a vault encrypts the seed, and the mark stays in identity.json beside it.

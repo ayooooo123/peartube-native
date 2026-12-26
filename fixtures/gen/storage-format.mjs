@@ -63,7 +63,9 @@ async function mismatch (c) {
       if (minted ? !HEX64.test(vault.channelKey) : vault.channelKey !== expect.channelKey) return 'another channel key'
       if (minted && !HEX64.test(saved.masterSeed)) return 'no minted seed'
       const identity = minted ? { ...expect.identity, masterSeed: saved.masterSeed } : expect.identity
-      if (minted && identity.newChannel) identity.newChannel = vault.channelKey
+      for (const field of ['newChannel', 'autoAccount']) {
+        if (minted && identity[field] === 'minted') identity[field] = vault.channelKey
+      }
       if (!same(saved, identity)) return `identity.json is ${JSON.stringify(saved)}`
       if (expect.vaultPayload) {
         const { nonce, ct } = readJson(dir, 'vault.enc')

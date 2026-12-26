@@ -700,9 +700,18 @@ impl VaultManager {
     }
 
     fn save_envelope(&mut self, next: VaultEnvelope) -> Result<(), VaultError> {
+        self.write_envelope(next, |_, _| Ok(()))
+    }
+
+    fn write_envelope<E: From<VaultError>>(
+        &mut self,
+        next: VaultEnvelope,
+        stage: impl FnOnce(&std::path::Path, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut text =
             serde_json::to_string_pretty(&next).map_err(|e| VaultError::new(e.to_string()))?;
         text.push('\n');
+        stage(&self.vault_file, text.as_bytes())?;
         write_atomic_0600(&self.vault_file, &text)?;
         self.envelope = Some(next);
         Ok(())
@@ -859,8 +868,17 @@ impl VaultManager {
         payload: &Value,
         meta_patch: Option<VaultMetadata>,
     ) -> Result<VaultStatus, VaultError> {
+        self.save_staged(payload, meta_patch, |_, _| Ok(()))
+    }
+
+    pub(crate) fn save_staged<E: From<VaultError>>(
+        &mut self,
+        payload: &Value,
+        meta_patch: Option<VaultMetadata>,
+        stage: impl FnOnce(&std::path::Path, &[u8]) -> Result<(), E>,
+    ) -> Result<VaultStatus, E> {
         let (Some(mut next), Some(vmk)) = (self.envelope.clone(), self.vmk) else {
-            return Err(VaultError::new("Vault is locked"));
+            return Err(VaultError::new("Vault is locked").into());
         };
         let (nonce, ct) =
             encrypt_vault_payload(&with_extras(payload, &self.payload_extras), &vmk, None)?;
@@ -873,7 +891,7 @@ impl VaultManager {
         }
         next.nonce = nonce;
         next.ct = ct;
-        self.save_envelope(next)?;
+        self.write_envelope(next, stage)?;
         Ok(self.status())
     }
 
