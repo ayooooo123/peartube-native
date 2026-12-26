@@ -460,26 +460,24 @@ fn strip_artist_from_cand_title(cand_title: &str, artist_tokens: &[String]) -> S
     cand_title.to_owned()
 }
 
+/// True when `phrase` occurs in `haystack` with no ASCII letter or digit right before or after it.
 fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
-    let mut search = haystack;
-    while let Some(idx) = search.find(phrase) {
-        let before_ok = idx == 0
-            || search
-                .get(..idx)
-                .and_then(|s| s.chars().next_back())
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let after_start = idx + phrase.len();
-        let after_ok = search
-            .get(after_start..)
+    let mut from = 0;
+    while let Some(idx) = haystack.get(from..).and_then(|rest| rest.find(phrase)) {
+        let start = from + idx;
+        let end = start + phrase.len();
+        let before_ok = haystack
+            .get(..start)
+            .and_then(|s| s.chars().next_back())
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = haystack
+            .get(end..)
             .and_then(|s| s.chars().next())
             .is_none_or(|c| !c.is_ascii_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
-        match search.get(after_start..) {
-            Some(rest) if !rest.is_empty() => search = rest,
-            _ => break,
-        }
+        from = end;
     }
     false
 }
@@ -2245,6 +2243,110 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shared with the app's `spec/audio-match-vectors.json` (Android `TrackMatchVerifier`, JS `spec/audio-match.js`).
+    fn shared_audio_vectors(group: &str) -> Vec<Value> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/audio-match-vectors.json");
+        let text =
+            std::fs::read_to_string(path).expect("fixtures/audio-match-vectors.json must exist");
+        let root: Value =
+            serde_json::from_str(&text).expect("audio match vectors must be valid JSON");
+        root.get(group)
+            .and_then(Value::as_array)
+            .cloned()
+            .expect("audio match vector group must be an array")
+    }
+
+    fn vec_str<'a>(case: &'a Value, key: &str) -> &'a str {
+        case[key].as_str().expect("vector string field")
+    }
+
+    fn vec_u64(case: &Value, key: &str) -> u64 {
+        case[key].as_u64().expect("vector integer field")
+    }
+
+    fn vec_bool(case: &Value, key: &str) -> bool {
+        case[key].as_bool().expect("vector bool field")
+    }
+
+    #[test]
+    fn shared_audio_vectors_match_verdicts() {
+        let mut mismatches = Vec::new();
+        for case in shared_audio_vectors("match") {
+            let got = is_strong_track_match_strict(
+                vec_str(&case, "targetArtist"),
+                vec_str(&case, "targetTitle"),
+                vec_str(&case, "candArtist"),
+                vec_str(&case, "candTitle"),
+                vec_u64(&case, "candDurationSec"),
+                vec_u64(&case, "expectedDurationSec"),
+                vec_bool(&case, "strictArtistField"),
+            );
+            let want = vec_bool(&case, "match");
+            if got != want {
+                let name = vec_str(&case, "name");
+                mismatches.push(format!("{name}: got {got}, want {want}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "match vector mismatches: {mismatches:#?}"
+        );
+    }
+
+    #[test]
+    fn shared_audio_vectors_tralbum_picks() {
+        let mut mismatches = Vec::new();
+        for case in shared_audio_vectors("tralbum") {
+            let attr = serde_json::to_string(&case["tralbum"])
+                .expect("tralbum must serialize")
+                .replace('&', "&amp;")
+                .replace('"', "&quot;");
+            let html = format!("<html><script data-tralbum=\"{attr}\"></script></html>");
+            let got = parse_bandcamp_tralbum_stream(
+                &html,
+                vec_str(&case, "targetArtist"),
+                vec_str(&case, "targetTitle"),
+                vec_u64(&case, "expectedDurationSec"),
+                "",
+                "",
+            )
+            .map(|a| a.stream_url);
+            let want = case["streamUrl"].as_str();
+            if got.as_deref() != want {
+                let name = vec_str(&case, "name");
+                mismatches.push(format!("{name}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "tralbum vector mismatches: {mismatches:#?}"
+        );
+    }
+
+    #[test]
+    fn shared_audio_vectors_ubit_verdicts() {
+        let mut mismatches = Vec::new();
+        for case in shared_audio_vectors("ubit") {
+            let got = ubit_info_matches(
+                &case["info"],
+                vec_str(&case, "targetArtist"),
+                vec_str(&case, "targetTitle"),
+                vec_u64(&case, "expectedDurationSec"),
+                vec_bool(&case, "strictArtistField"),
+            );
+            let want = vec_bool(&case, "match");
+            if got != want {
+                let name = vec_str(&case, "name");
+                mismatches.push(format!("{name}: got {got}, want {want}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "ubit vector mismatches: {mismatches:#?}"
+        );
+    }
 
     #[test]
     fn youtube_audio_format_respects_prefer_webm_over_bitrate() {

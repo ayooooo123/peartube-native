@@ -594,11 +594,11 @@ async fn a_locked_start_with_an_unusable_identity_json_never_mixes_accounts() {
 }
 
 // One wait - a private entry of B listed while the vault is locked and unreadable without the
-// unlock - has no row here. Under the app's rule the locked start opens the founded channel (A), so
-// nothing of B is listed at all; and in this fixture a private `put` followed by a wait for listing
-// timed out at 120 s, so a private entry of the founded account could not be shown either. The row
-// is unbuildable as written, not weakened. The stricter rule the assignment asked for is the first
-// state the module comment describes and does not run.
+// unlock - has no row here. The locked start opens the vault's channel (B) by key, so B's entries
+// are the ones a listing would show, but this fixture holds no blocks of B (only a peer sync leaves
+// them: the first state the module comment describes and does not run), and in an earlier attempt a
+// private `put` followed by a wait for listing timed out at 120 s. The row is unbuildable as
+// written, not weakened.
 
 /// A store where a linked device already wrote in the creator's log: that log holds a second
 /// history of this device, a possible fork. A locked start opens the vault's channel by key and
