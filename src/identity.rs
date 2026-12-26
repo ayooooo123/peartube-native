@@ -1223,8 +1223,9 @@ impl<C: Channel> Identity<C> {
 
     fn scrub_plaintext(&mut self) -> Result<(), IdentityError> {
         if self.has_plain_seed || self.has_plain_extras {
-            self.write_plaintext_identity(true)
-                .inspect_err(|_| self.vault_mgr.lock())?;
+            self.write_plaintext_identity(true).inspect_err(|_| {
+                self.vault_mgr.lock();
+            })?;
         }
         Ok(())
     }
@@ -2321,7 +2322,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failed_scrub_leaves_the_vault_locked() {
         let dir = tempfile::tempdir().expect("folder");
@@ -2331,14 +2331,22 @@ mod tests {
         let plaintext = identity_text(dir.path());
         id.setup_vault(&json!({ "rawKeyHex": key, "vmkHex": key }))
             .expect("setup");
-        std::fs::write(dir.path().join("identity.json"), plaintext).expect("leftover");
+        let file = dir.path().join("identity.json");
+        std::fs::write(&file, plaintext).expect("leftover");
         let mut opened = Identity::new(context(dir.path())).expect("open");
-        set_mode(dir.path(), 0o500);
-        let result = opened.unlock_vault(&json!({ "vmkHex": key }));
-        set_mode(dir.path(), 0o700);
+        // Make rename fail even for a privileged test process.
+        let saved = dir.path().join("interrupted");
+        std::fs::rename(&file, &saved).expect("keep original");
+        std::fs::create_dir(&file).expect("obstruct marker");
+        let creds = json!({ "vmkHex": key });
+        let result = opened.unlock_vault(&creds);
         assert!(result.is_err());
         assert!(opened.is_vault_locked());
         assert!(opened.id_vault().is_none());
+        std::fs::remove_dir(&file).expect("unblock marker");
+        std::fs::rename(saved, &file).expect("restore original");
+        opened.unlock_vault(&creds).expect("retry");
+        assert_eq!(identity_json(dir.path())["masterSeed"], "");
     }
 
     /// App #1116: a vault encrypts the seed, and the mark stays in identity.json beside it.
