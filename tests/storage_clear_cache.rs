@@ -869,7 +869,11 @@ async fn saved_list_freshness_depends_on_locked_contents_not_mkdir() {
     // Pre-created but empty: the opener that made this directory never wrote a core.
     std::fs::create_dir(storage.join("corestore")).unwrap();
     let node = create_node(options.clone()).await.unwrap();
-    node.clear_cache(None, None).await.unwrap();
+    let fresh = node.clear_cache(None, None).await;
+    assert!(
+        fresh.is_ok(),
+        "an empty locked store must allow guest cleanup: {fresh:?}"
+    );
     node.close().await.unwrap();
     drop(node);
     let list = storage.join("kept-copies.json");
@@ -887,6 +891,39 @@ async fn saved_list_freshness_depends_on_locked_contents_not_mkdir() {
     let node = create_node(options).await.unwrap();
     assert!(node.clear_cache(None, None).await.is_err());
     node.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_list_nonempty_primary_cannot_hide_a_backup_only_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_disk_store(dir.path());
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let blocks = [payload_block(1, BLOCK)];
+    let key = replicate_readonly_core(&writer, &store, "saved", &blocks).await;
+    writer.close().await;
+    for (name, saved) in [
+        ("kept-copies.json", "ab".repeat(32)),
+        ("kept-copies.json.bak", hex_encode(&key)),
+    ] {
+        std::fs::write(dir.path().join(name), json!([saved]).to_string()).unwrap();
+    }
+    let host = DiskHost::new(dir.path().to_owned(), store.clone(), 2_000_000);
+    let blobs = Blobs::open(
+        dir.path().to_owned(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host,
+        true,
+    )
+    .await
+    .unwrap();
+    let core = blobs.blob_core(&key).await.unwrap();
+    assert!(blobs.is_kept(&key));
+    assert_eq!(blobs.clear_blob_hex(&key).await, 0);
+    assert_eq!(core.count_local(0, 1), 1);
+    store.close().await;
 }
 
 #[tokio::test]

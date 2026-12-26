@@ -44,10 +44,8 @@ impl KeptCopies {
         let mut kept = Self::default();
         let path = storage.join(LIST);
         let primary = kept.read(&path);
-        if primary == DiskList::Read && !kept.keys.is_empty() {
-            kept.known = true;
-            return kept;
-        }
+        kept.known = primary == DiskList::Read && !kept.keys.is_empty();
+        // A save during a primary read failure can exist only in the backup.
         let backup = kept.read(&storage.join(BACKUP));
         kept.reads_empty =
             primary == DiskList::Read && kept.keys.is_empty() && backup != DiskList::Unreadable;
@@ -95,19 +93,8 @@ impl KeptCopies {
     }
 
     pub fn set(&mut self, storage: &Path, key: Key, on: bool) -> Result<(), String> {
-        // A stale nonempty primary wins over the backup on restart. Never claim
-        // a backup-only hold if the primary may still name a different set.
-        if on && !self.known {
-            let path = storage.join(LIST);
-            if !missing(&path)
-                && !std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-                    .is_some_and(|list| list.is_empty())
-            {
-                return Err("Cannot verify the saved files list".into());
-            }
-        }
+        // While unknown only the backup is written. Every opener merges it,
+        // including when a temporarily unreadable primary becomes readable.
         let changed = if on {
             self.keys.insert(key)
         } else {
@@ -189,11 +176,34 @@ fn add_job_copies(storage: &Path, copies: &mut HashSet<Key>) -> Option<()> {
     Some(())
 }
 
+fn media_or_view(name: &str) -> bool {
+    if name == "blobs"
+        || name.strip_prefix("blobs-").is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        })
+        || name
+            .strip_prefix("video:")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
+        return true;
+    }
+    let Some((id, view)) = name.strip_prefix("autobee/").and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    id.len() == 52
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && matches!(view, "view/system" | "view/view")
+}
+
 /// Read local storage directly: no peers, current account or unlocked vault required.
 /// A missing block or failed read discards the *entire* candidate result.
 pub(super) fn rebuild(
     store: &Store,
     storage: &Path,
+    guest_writer: Option<Key>,
     closing: impl Fn() -> bool,
 ) -> Option<HashSet<Key>> {
     // A job can finish after we pass its writer but before we finish the scan.
@@ -213,34 +223,37 @@ pub(super) fn rebuild(
             }
             let info = info?;
             let auth = info.auth?;
-            if auth.key_pair.is_none() {
+            if auth.key_pair.is_none()
+                || info
+                    .core
+                    .alias
+                    .is_some_and(|alias| media_or_view(&alias.name))
+            {
                 continue;
             }
             let Some(head) = info.head else { continue };
-            if head.length == 0 && head.fork == 0 {
+            if head.fork != 0 {
+                return None;
+            }
+            if head.length == 0 {
                 continue;
             }
             let core = store.resume_core(&info.discovery_key).ok()??;
-            let named = core.get_user_data("referrer").ok()?.is_some();
-            if head.fork != 0 && (named || head.length == 0) {
+            if core.get_user_data("referrer").ok()?.is_none() {
+                if Some(auth.key) == guest_writer {
+                    continue;
+                }
                 return None;
             }
             let writer = hex_encode(&auth.key);
             for seq in 0..head.length {
                 let block = core.get_block(seq).ok()??;
-                let value = match autobee::encoding::decode_value(block) {
-                    Ok(value) => value,
-                    Err(_) if !named => continue,
-                    Err(_) => return None,
-                };
-                let Some(op) = value.and_then(decode_op) else {
+                let Some(op) = autobee::encoding::decode_value(block)
+                    .ok()?
+                    .and_then(decode_op)
+                else {
                     continue;
                 };
-                // Never use entries from an unnamed core, even a remove: they
-                // could belong to an unrelated channel or a log that lost its name.
-                if !named {
-                    return None;
-                }
                 match op["type"].as_str() {
                     Some("remove") => {
                         removed.insert(op["key"].as_str()?.to_owned());

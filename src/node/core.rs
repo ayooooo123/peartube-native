@@ -1048,21 +1048,6 @@ impl CoreNode {
         self.inner.blobs.get().expect("blobs open")
     }
 
-    // Interactive search can serve a stale projection on refresh errors. Replica
-    // pruning needs a complete read of every source, not that best-effort view.
-    pub(crate) async fn refresh_replica_catalog(&self) -> bool {
-        if self.catalog().refresh_primary(true).await.is_err() {
-            return false;
-        }
-        let sources = self.sources();
-        for key in sources.keys() {
-            if !sources.refresh(&key, true).await {
-                return false;
-            }
-        }
-        true
-    }
-
     fn catalog(&self) -> Arc<Catalog> {
         self.inner.catalog.get().cloned().expect("catalog open")
     }

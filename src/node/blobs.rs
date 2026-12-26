@@ -1011,8 +1011,9 @@ where
     // conservative answer is to leave the hold in place.
     pub fn release_copy(&self, hex_key: &str) -> impl Future<Output = ()> + Send + 'static {
         let inner = self.inner.clone();
+        let blobs = self.clone();
         let release = parse_hex32(hex_key)
-            .filter(|key| !inner.host.guest_store() && self.is_kept(key))
+            .filter(|key| self.is_kept(key))
             .and_then(|key| {
                 self.hex_gate(key)
                     .try_lock_owned()
@@ -1026,13 +1027,19 @@ where
             let _scan = inner.rebuilding_kept.lock().await;
             let scan = inner.clone();
             let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
-                kept_copies::rebuild(scan.store.store(), &scan.storage, || scan.host.closing())
+                let guest = scan.host.guest_store().then(|| scan.channel.local_writer());
+                kept_copies::rebuild(scan.store.store(), &scan.storage, guest, || {
+                    scan.host.closing()
+                })
             })
             .await
             else {
                 return;
             };
-            if found.contains(&key) || inner.host.closing() {
+            if found.contains(&key)
+                || !matches!(blobs.has_live_blob_reference(&key, None).await, Ok(false))
+                || inner.host.closing()
+            {
                 return;
             }
             let mut kept = lock(&inner.kept);
@@ -1061,7 +1068,10 @@ where
         }
         let inner = self.inner.clone();
         let Ok(Some(mut found)) = tokio::task::spawn_blocking(move || {
-            kept_copies::rebuild(inner.store.store(), &inner.storage, || inner.host.closing())
+            let guest = inner.host.guest_store().then(|| inner.channel.local_writer());
+            kept_copies::rebuild(inner.store.store(), &inner.storage, guest, || {
+                inner.host.closing()
+            })
         })
         .await
         else {
@@ -1275,16 +1285,33 @@ where
         if self.inner.host.closing() {
             return true;
         }
+        if self
+            .cache_floor_bytes()
+            .is_some_and(|room| room < BLOB_BLOCK_SIZE)
+        {
+            return false;
+        }
+        let mut events = core.events();
         let bag = RequestBag::new();
         let download = core.download_with_bag(start, Some(end), true, bag.clone());
-        let stall_budget = Duration::from_millis(PIN_STALL_MS);
-        let ok = match tokio::time::timeout(stall_budget, download).await {
-            Ok(Ok(done)) => done,
-            _ => {
-                bag.destroy("pin download stalled");
-                false
+        let deadline = tokio::time::sleep(Duration::from_millis(PIN_STALL_MS));
+        tokio::pin!(deadline, download);
+        let ok = loop {
+            tokio::select! {
+                result = &mut download => break result.unwrap_or(false),
+                _ = &mut deadline => break false,
+                event = events.recv() => {
+                    if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed))
+                        || self.cache_floor_bytes().is_some_and(|room| room < BLOB_BLOCK_SIZE)
+                    {
+                        break false;
+                    }
+                }
             }
         };
+        if !ok {
+            bag.destroy("pin download stalled or out of space");
+        }
         if ok {
             self.sync_block_counter(&core).await;
             self.record_cached(
@@ -1364,9 +1391,9 @@ where
             let open = self.open_core(&blob_key);
             let have = self.entry_cached_bytes(open.as_ref(), &entry).await;
             let need = entry.size.saturating_sub(have);
-            if let Some(floor) = self.cache_floor_bytes() {
-                let room = floor.saturating_add(self.cached_total_bytes().await);
-                if need > room {
+            if self.cache_floor_bytes().is_some_and(|room| need > room) {
+                self.enforce_cache_ceiling(Some(blob_key)).await;
+                if self.cache_floor_bytes().is_none_or(|room| need > room) {
                     return Err(CodedError {
                         message: "Not enough free space to keep this on device".to_owned(),
                         code: None,
@@ -3177,40 +3204,6 @@ where
         Ok(())
     }
 
-    /// Clear only gaps outside catalog spans. A saved film may occupy just one
-    /// span of this core, so any hold protects the whole core, including its tail.
-    pub async fn prune_replica(&self, core: &Session, spans: &mut [(u64, u64)]) -> bool {
-        if core.writable() || spans.is_empty() || !self.settle_kept().await {
-            return false;
-        }
-        let key = *core.key();
-        spans.sort_unstable();
-        let _gate = self.hex_gate(key).lock_owned().await;
-        if self.inner.host.closing()
-            || core.is_closed()
-            || self.is_owned_blob(&key)
-            || self.is_held(&key)
-            || self.is_warming(&key)
-            || Self::has_reader(core)
-        {
-            return false;
-        }
-        let length = core.length();
-        let mut cursor = 0;
-        let mut cleared = false;
-        for &(start, end) in spans.iter().chain([(length, length)].iter()) {
-            let stop = start.min(length);
-            if cursor < stop && core.count_local(cursor, stop) > 0 {
-                if self.inner.host.closing() || core.clear(cursor, stop).await.is_err() {
-                    break;
-                }
-                cleared = true;
-            }
-            cursor = cursor.max(end);
-        }
-        cleared
-    }
-
     /// Drains spent blocks behind the playhead, oldest first, and reclaims the space once.
     pub async fn evict_behind(&self, key: &[u8; 32], blob: BlobId, opts: EvictOptions) -> u64 {
         if blob.block_length <= 16
@@ -3323,6 +3316,15 @@ where
             .host
             .free_bytes()
             .map(|bytes| bytes.saturating_sub(CACHE_DISK_RESERVE))
+    }
+
+    pub async fn cache_room_bytes(&self) -> u64 {
+        let floor = self.cache_floor_bytes().unwrap_or(u64::MAX);
+        let limit = self.cache_max_bytes();
+        if floor == 0 || limit == 0 {
+            return floor;
+        }
+        floor.min(limit.saturating_sub(self.cached_total_bytes().await))
     }
 
     /// The one estimate the ceiling and `status()` share.
@@ -4749,6 +4751,16 @@ where
 
     /// `warm`: joins the swarm and prefetches the head and the moov/cues tail.
     pub async fn warm(&self, entry: &Announce) -> Result<(), BlobsError> {
+        let length = entry.blob.byte_length;
+        let need = if length == 0 {
+            30 * BLOB_BLOCK_SIZE
+        } else {
+            length.min(30 * BLOB_BLOCK_SIZE)
+        };
+        if self.cache_room_bytes().await < need {
+            self.schedule_ceiling(None);
+            return Ok(());
+        }
         let Some(key) = parse_hex32(&entry.blobs) else {
             return Ok(());
         };
@@ -5105,6 +5117,15 @@ where
             } else {
                 key
             };
+            if !blob_local && self.cache_room_bytes().await < BLOB_BLOCK_SIZE {
+                let local = self
+                    .open_core(&serve_key)
+                    .is_some_and(|s| self.whole_here(&s));
+                if !local {
+                    self.schedule_ceiling(None);
+                    return None;
+                }
+            }
             // Serialize acquisition with the budget pass's final check and clear.
             // After this gate drops the response's own session protects the core.
             let _gate = self.hex_gate(serve_key).lock_owned().await;

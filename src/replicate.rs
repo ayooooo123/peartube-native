@@ -301,7 +301,6 @@ impl Replicator {
                 .then(a.offset.cmp(&b.offset))
         });
 
-        let mut pruned = false;
         for (slice, _) in pending {
             if !self.running() {
                 break;
@@ -319,7 +318,7 @@ impl Replicator {
                 continue;
             }
             // The count session may have been evicted: take the core again after the dead check.
-            let mut core = match self.0.node.blob_core(&slice.blobs).await {
+            let core = match self.0.node.blob_core(&slice.blobs).await {
                 Ok(core) => core,
                 Err(_) => {
                     skipped_dead += 1;
@@ -335,31 +334,15 @@ impl Replicator {
             }
             let prior = partial(slice, have);
             let missing = slice.size.saturating_sub(prior);
-            let short_of_disk = || {
-                self.free_disk()
-                    .checked_sub(missing)
-                    .is_none_or(|free| free < min_free)
-            };
-            if short_of_disk() {
-                if !pruned {
-                    pruned = true;
-                    self.prune_unreferenced().await;
-                    // The prune opens every listed core, so take this one again even when the
-                    // disk now has room.
-                    core = match self.0.node.blob_core(&slice.blobs).await {
-                        Ok(core) => core,
-                        Err(_) => {
-                            skipped_dead += 1;
-                            self.set("skippedUnavailable", json!(skipped_dead));
-                            continue;
-                        }
-                    };
-                }
-                if short_of_disk() {
-                    skipped_full += 1;
-                    self.set("skippedDiskFull", json!(skipped_full));
-                    continue;
-                }
+            // A gap in the replica catalog can be another saved film.
+            if self
+                .free_disk()
+                .checked_sub(missing)
+                .is_none_or(|free| free < min_free)
+            {
+                skipped_full += 1;
+                self.set("skippedDiskFull", json!(skipped_full));
+                continue;
             }
             self.set("activeSlices", json!(1));
             self.set(
@@ -541,81 +524,6 @@ impl Replicator {
             end: stop,
             task: tokio::spawn(async move { download.await.unwrap_or(false) }),
         })
-    }
-
-    /// Clears cached spans of replica cores that no live catalog entry points at, so fresh
-    /// titles can take their place.
-    async fn prune_unreferenced(&self) {
-        let mut keep: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
-        let Some(slices) = self.slices_all().await else {
-            return;
-        };
-        for slice in slices {
-            let Some(end) = slice.offset.checked_add(slice.length) else {
-                return;
-            };
-            keep.entry(slice.blobs)
-                .or_default()
-                .push((slice.offset, end));
-        }
-        let mut cleared_any = false;
-        for (hex, mut spans) in keep {
-            let Ok(core) = self.0.node.blob_core(&hex).await else {
-                continue;
-            };
-            if self.0.node.blobs().prune_replica(&core, &mut spans).await {
-                cleared_any = true;
-                let _ = self.0.node.refresh_block_count(&core).await;
-            }
-        }
-        if cleared_any {
-            let _ = self.0.node.gc_storage(false, false).await;
-        }
-    }
-
-    /// Every catalog title, local ones included (`pruneUnreferencedReplicaBlocks(allItems)`).
-    async fn slices_all(&self) -> Option<Vec<Slice>> {
-        let node = &self.0.node;
-        if !node.refresh_replica_catalog().await {
-            return None;
-        }
-        let mut items = node.search(None, SearchOptions::default()).await.ok()?;
-        for source in node.list_sources().await {
-            if source.kind == "channel" && !source.primary {
-                if source.hydrated != Some(true) {
-                    return None;
-                }
-                let options = SearchOptions {
-                    source: Some(Some(source.key)),
-                    ..SearchOptions::default()
-                };
-                let entries = node.search(None, options).await.ok()?;
-                if Some(entries.len() as u64) != source.entries {
-                    return None;
-                }
-                items.extend(entries);
-            }
-        }
-        items
-            .into_iter()
-            .map(|item| match parse_uri(&item.magnet_url) {
-                Ok(ParsedUri::Watch { entry, .. })
-                    if !entry.blobs.is_empty() && entry.blob.block_length > 0 =>
-                {
-                    Some(Slice {
-                        id: item.id,
-                        title: item.title,
-                        size: item.size,
-                        blobs: entry.blobs,
-                        offset: entry.blob.block_offset,
-                        length: entry.blob.block_length,
-                        in_channel: false,
-                        owners: HashSet::new(),
-                    })
-                }
-                _ => None,
-            })
-            .collect()
     }
 }
 

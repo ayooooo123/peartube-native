@@ -1668,7 +1668,7 @@ async fn store_wakeup_does_not_pin_an_owned_blob_session() {
 // Clearing
 
 #[tokio::test]
-async fn replica_pruning_serializes_with_a_save_and_respects_a_saved_tail() {
+async fn guarded_eviction_serializes_with_a_save_and_respects_a_saved_tail() {
     let h = harness([0x91; 32], [0x92; 32], 0).await;
     let source = tempfile::tempdir().unwrap();
     let writer = Corestore::open(source.path()).unwrap();
@@ -1676,32 +1676,36 @@ async fn replica_pruning_serializes_with_a_save_and_respects_a_saved_tail() {
     writer.close().await;
     let session = h.blobs.blob_core(&key).await.unwrap();
     let name = hex(&key);
-    let mut listed = [(0, 3)];
-    // The save starts first, before cleanup sees the new film in the catalog.
-    let (hold, pruned) = tokio::join!(
-        biased;
-        h.blobs.hold_copy(&name),
-        h.blobs.prune_replica(&session, &mut listed)
-    );
-    hold.unwrap();
-    assert!(!pruned);
-    assert_eq!(session.count_local(3, 6), 3);
-    assert!(!h.blobs.prune_replica(&session, &mut [(0, 1), (4, 5)]).await);
-    assert_eq!(session.count_local(0, 6), 6);
-    // A save that starts while release checks the logs must own the last word.
+    h.blobs.hold_copy(&name).await.unwrap();
     let release = h.blobs.release_copy(&name);
     let (_, held) = tokio::join!(release, h.blobs.hold_copy(&name));
     held.unwrap();
-    assert!(!h.blobs.prune_replica(&session, &mut listed).await);
+    assert_eq!(h.blobs.clear_blob_hex(&key).await, 0);
     assert_eq!(session.count_local(3, 6), 3);
     h.blobs.release_copy(&name).await;
-    assert!(h.blobs.prune_replica(&session, &mut listed).await);
-    assert_eq!(session.count_local(0, 3), 3);
-    assert_eq!(session.count_local(3, 6), 0);
+    assert_eq!(h.blobs.clear_blob_hex(&key).await, 6 * 4096);
+    h.store.close().await;
 }
 
 #[tokio::test]
-async fn replica_pruning_refuses_unknown_history() {
+async fn exhausted_room_allows_cached_playback_but_not_an_uncached_open() {
+    let h = harness([0x91; 32], [0x92; 32], 0).await;
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let key = replicate_core(&writer, &h.store, "film", &[data(4096)]).await;
+    writer.close().await;
+    h.blobs.hold_copy(&hex(&key)).await.unwrap();
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+    assert_eq!(h.blobs.cache_room_bytes().await, 0);
+    assert!(h.blobs.resolve_media([0x31; 32]).await.is_none());
+    let session = h.blobs.resolve_media(key).await.unwrap();
+    assert_eq!(session.count_local(0, 1), 1);
+    session.close();
+    h.store.close().await;
+}
+
+#[tokio::test]
+async fn guarded_eviction_refuses_unknown_history() {
     let dir = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
     let writer = Corestore::open(source.path()).unwrap();
@@ -1720,7 +1724,7 @@ async fn replica_pruning_refuses_unknown_history() {
     .await
     .unwrap();
     let session = blobs.blob_core(&key).await.unwrap();
-    assert!(!blobs.prune_replica(&session, &mut [(0, 3)]).await);
+    assert_eq!(blobs.clear_blob_hex(&key).await, 0);
     assert_eq!(session.count_local(0, 6), 6);
     store.close().await;
 }

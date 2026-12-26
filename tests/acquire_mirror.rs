@@ -2523,7 +2523,7 @@ async fn cancel_of_an_announcing_job_whose_write_fails_keeps_its_file_and_kept_c
     turns().await;
     acquirer.kick();
     turns().await;
-    assert!(drops_and_keeps(&harness).is_empty());
+    assert_eq!(drops_and_keeps(&harness), ["keep 4444 true"]);
     assert!(acquirer.list().is_empty());
     assert!(saved_ids(&harness).is_empty());
     assert!(done_ids(&harness).is_empty());
