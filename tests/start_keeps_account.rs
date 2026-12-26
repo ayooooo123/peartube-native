@@ -742,6 +742,83 @@ fn create_over_a_vault_killed_at_each_write_leaves_one_whole_account() {
     }
 }
 
+/// A missing channel is not an empty one: opening it by key would strand the creator without a signer.
+async fn channel_blocks(device: &Device, account: &Account) -> Option<u64> {
+    let key = peartube_native::node::meta_helpers::parse_hex32(&account.channel).expect("channel");
+    let store = corestore::Corestore::open(&device.file("corestore")).expect("store");
+    let present = store
+        .storage()
+        .has_core(&hypercore::crypto::discovery_key(&key))
+        .expect("probe");
+    let length = if present {
+        let log = store.get(corestore::GetOptions::key(key)).await.expect("log");
+        let length = log.length();
+        log.close();
+        Some(length)
+    } else {
+        None
+    };
+    store.close().await;
+    length
+}
+
+/// `test/create-keeps-words.test.js`: kill the replacement process immediately after vault.enc.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_starts_after_a_killed_create_over_a_vault_wait_for_unlock() {
+    for same_process in [true, false] {
+        let (a, b) = (Account::new("first"), Account::new("replacement"));
+        let device = Device::new();
+        let mut app = device.open();
+        app.start(&a.created(), &json!({})).expect("create A");
+        let setup = app.call("vaultSetup", vault_pass()).expect("seal A");
+        let key = json!({ "vaultKey": setup["vmkHex"] });
+        let replace = json!({ "vaultKey": setup["vmkHex"], "replaceAccount": true });
+        app.arm("vault.enc", "after");
+        assert_eq!(app.start(&b.created(), &replace), Err(DIED.to_owned()));
+        let saved = device.saved();
+        assert_eq!(saved["founded"], a.channel);
+        assert_eq!(saved["newChannel"], b.channel);
+        let sealed = fs::read(device.file("vault.enc")).expect("vault");
+        let before = channel_blocks(&device, &a).await;
+        assert!(before.is_some_and(|blocks| blocks > 0));
+
+        let start_locked = |engine: &mut Engine| {
+            let status = engine.start(&unnamed(), &json!({})).expect("locked start");
+            assert_eq!(status["channel"], b.channel);
+            assert_eq!(status["writer"], "");
+            assert_eq!(status["writable"], false);
+            assert_eq!(status["channelProblem"], "waits-for-vault-unlock");
+        };
+        let mut locked = device.open();
+        start_locked(&mut locked);
+        locked.close();
+        assert!(device.saved() == saved, "locked start changed the identity");
+        assert!(fs::read(device.file("vault.enc")).expect("vault") == sealed);
+        assert_eq!(channel_blocks(&device, &a).await, before);
+        assert_eq!(channel_blocks(&device, &b).await, None);
+
+        let mut again = device.open();
+        let status = if same_process {
+            start_locked(&mut again);
+            again
+                .call("vaultUnlock", json!({ "vmkHex": setup["vmkHex"] }))
+                .expect("unlock");
+            again.call("status", json!({})).expect("status")
+        } else {
+            again.start(&unnamed(), &key).expect("unlocked restart")
+        };
+        assert_eq!(status["channel"], b.channel);
+        assert_eq!(status["writer"], b.channel);
+        assert_eq!(status["writable"], true);
+        assert_eq!(status["channelProblem"], "");
+        again.call("rotateEpoch", json!({})).expect("write as B");
+        again.close();
+        assert_eq!(device.saved()["founded"], b.channel);
+        assert!(channel_blocks(&device, &b).await.is_some_and(|n| n > 1));
+        assert_eq!(channel_blocks(&device, &a).await, before);
+    }
+}
+
 /// The restored account's other device is gone: a new channel after a clear question, then the old
 /// words again. Both seeds stay.
 #[test]

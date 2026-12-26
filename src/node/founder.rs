@@ -457,14 +457,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_created_mark_wins_over_a_joined_log() {
+    async fn a_referrer_prevents_a_second_writer_even_with_a_creator_record() {
+        for decision in [CREATED, FOUNDING] {
+            let (_dir, store) = store();
+            let key = genesis(&store, 1).await;
+            set(&store, key, LOCAL, &key).await;
+            let own = joined(&store, "tracker", key, 1).await;
+            if decision == CREATED {
+                set(&store, key, CREATED, MARK).await;
+            } else {
+                set(&store, own, FOUNDING, &key).await;
+            }
+            assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
+            assert_eq!(record(&store, key).await, Some(own.to_vec()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_self_pointer_without_a_writer_record_is_not_proof() {
         let (_dir, store) = store();
-        let key = genesis(&store, 1).await;
-        set(&store, key, LOCAL, &key).await;
-        set(&store, key, CREATED, MARK).await;
-        joined(&store, "tracker", key, 1).await;
-        assert_eq!(signs(&store, key).await, Ok(SIGNS_GENESIS));
-        assert_eq!(record(&store, key).await, Some(key.to_vec()));
+        let key = genesis(&store, 0).await;
+        set(&store, key, "autobase/local", &key).await;
+        assert_eq!(signs(&store, key).await, Ok(JOINED_ONLY));
+        let own = record(&store, key).await.expect("repaired writer");
+        assert_ne!(own, key);
     }
 
     #[tokio::test]
@@ -475,8 +491,11 @@ mod tests {
         assert_eq!(holds_blocks(&store, &hex).await, Ok(false));
         assert_eq!(is_marked_damaged(&store, &hex).await, Ok(false));
         assert!(store.list().expect("cores").is_empty());
+    }
 
-        // A proven creator gets no unused own log either.
+    #[tokio::test]
+    async fn an_unmarked_signing_self_pointer_with_blocks_is_a_creator() {
+        let (_dir, store) = store();
         let key = genesis(&store, 1).await;
         set(&store, key, LOCAL, &key).await;
         let hex = hex_encode(&key);

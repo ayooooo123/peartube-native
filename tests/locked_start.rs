@@ -15,7 +15,7 @@
 //! still wins. While the vault is locked the resolved channel opens by key, nothing is written in
 //! it, and the founder record on disk does not change.
 //!
-//! A pending Create is different: the marker and the vault agree and the channel has no blocks.
+//! A pending Create is different: the marker and the vault agree and the channel core is absent.
 //! The node exposes no writer until unlock, then opens the channel in this same process.
 //!
 //! Two states are described here and not run, because each needs something this fixture cannot
@@ -217,6 +217,35 @@ async fn recovery_deferred_unlock_opens_the_creator_in_place() {
     let node = open(dir.path(), json!({})).await;
     assert_eq!(node.status_value().await.writer, key);
     close(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_start_opens_an_existing_empty_core_by_key() {
+    let dir = tempfile::tempdir().expect("folder");
+    let guest = open(dir.path(), json!({ "guest": true })).await;
+    setup_vault(&guest).await;
+    close(guest).await;
+    let saved = read_json(&dir.path().join("identity.json"));
+    let key = saved["newChannel"].as_str().expect("pending channel");
+    // A previous by-key open left an empty signerless bootstrap, not a missing core.
+    assert_eq!(log_head(dir.path(), key).await.0, 0);
+    let locked = locked_start(dir.path()).await;
+    let status = locked.status_value().await;
+    assert_eq!(status.channel, key);
+    assert!(!status.writer.is_empty());
+    assert_ne!(status.writer, key);
+    assert!(!status.writable);
+    assert_eq!(status.channel_problem, "waits-for-channel-copy");
+    let writer = status.writer;
+    locked
+        .unlock_vault(json!({ "vmkHex": VAULT_KEY }))
+        .await
+        .expect("unlock");
+    assert_eq!(locked.status_value().await.writer, writer);
+    close(locked).await;
+    assert_eq!(log_head(dir.path(), key).await.0, 0);
+    let saved = read_json(&dir.path().join("identity.json"));
+    assert!(saved.get("newChannel").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

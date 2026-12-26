@@ -5251,7 +5251,8 @@ mod tests {
             storage.close().await;
         }
         {
-            let mut identity = IdentityStore::new(IdentityContext {
+            // Stop a real Create just after the replacement vault reaches disk.
+            IdentityStore::new(IdentityContext {
                 storage: dir.path().to_path_buf(),
                 mnemonic: Some(CREATED_WORDS.to_owned()),
                 master_seed: None,
@@ -5259,16 +5260,22 @@ mod tests {
                 best_effort_vault_key: false,
                 replace_account: true,
                 guest: false,
-                found: !legacy,
+                found: true,
                 channel: ChannelHandle::default(),
             })
-            .expect("identity");
+            .expect("replace account");
             if legacy {
-                identity.mark_founded(&channel_key);
-                identity.save_identity().expect("save");
+                // Earlier releases saved the vault first, leaving A's identity behind.
                 std::fs::write(&identity_file, &old_identity).expect("old identity.json");
             }
         }
+        let payload = crate::vault::VaultManager::new(dir.path())
+            .unlock(&json!({ "vmkHex": vault_key }))
+            .expect("decrypt the replacement vault");
+        assert!(
+            payload["masterSeed"] == created.master_seed_hex(),
+            "the vault must hold B's words, not A's"
+        );
         let saved = || -> Value {
             serde_json::from_slice(&std::fs::read(&identity_file).expect("identity.json"))
                 .expect("identity json")

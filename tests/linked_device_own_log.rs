@@ -722,6 +722,94 @@ async fn a_channel_this_store_joined_is_not_founded_again_when_its_words_return_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_new_channel_mark_cannot_promote_a_joined_device() {
+    let dir = empty_store();
+    let (_, own) = start(dir.path(), json!({ "mnemonic": PHRASE, "join": true })).await;
+    assert_ne!(own, channel_key());
+    let file = dir.path().join("identity.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&file).expect("read")).expect("json");
+    saved["newChannel"] = json!(channel_key());
+    fs::write(&file, saved.to_string()).expect("stale mark");
+    let before = creator_log_head(dir.path()).await;
+    let (_, writer) = start(dir.path(), json!({})).await;
+    assert_eq!(writer, own);
+    assert_eq!(creator_log_head(dir.path()).await, before);
+    let saved: Value = serde_json::from_slice(&fs::read(file).expect("read")).expect("json");
+    assert!(saved.get("newChannel").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_killed_before_the_referrer_survives_create_and_return() {
+    let dir = empty_store();
+    let file = dir.path().join("identity.json");
+    let saved = json!({ "masterSeed": IDENTITY.master_seed_hex() });
+    fs::write(&file, saved.to_string()).expect("save A");
+    let store = Corestore::open(&dir.path().join("corestore")).expect("store");
+    let own = store
+        .namespace(format!("channel:{}", channel_key()))
+        .get(GetOptions::name("local"))
+        .await
+        .expect("writer");
+    let writer = hex(own.key());
+    // Even a saved signer cannot overrule the pointer written before the referrer.
+    let bootstrap = store
+        .get(GetOptions {
+            key_pair: Some(IDENTITY.genesis_key_pair.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("bootstrap");
+    assert!(bootstrap.writable());
+    bootstrap
+        .set_user_data("autobee/local", Some(own.key()))
+        .await
+        .expect("record");
+    assert!(own.user_data("referrer").expect("referrer").is_none());
+    bootstrap.close();
+    own.close();
+    store.close().await;
+
+    let create = |seed| json!({ "masterSeed": seed, "found": true, "replaceAccount": true });
+    let (_, b) = start(dir.path(), create(OTHER.master_seed_hex())).await;
+    assert_eq!(b, OTHER.channel_key);
+    let node = open(dir.path(), create(IDENTITY.master_seed_hex())).await;
+    let status = node.status_value().await;
+    assert_eq!(status.channel, channel_key());
+    assert_eq!(status.writer, writer);
+    assert!(!status.writable);
+    close(node).await;
+    let saved: Value = serde_json::from_slice(&fs::read(file).expect("read")).expect("json");
+    assert!(saved.get("newChannel").is_none());
+    assert_eq!(creator_log_length(dir.path()).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writable_bootstrap_without_a_local_record_cannot_make_a_linked_device_creator() {
+    let dir = empty_store();
+    let store = Corestore::open(&dir.path().join("corestore")).expect("store");
+    let bootstrap = store
+        .get(GetOptions {
+            key_pair: Some(IDENTITY.genesis_key_pair.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("bootstrap");
+    assert!(bootstrap.writable());
+    assert!(
+        bootstrap
+            .user_data("autobee/local")
+            .expect("record")
+            .is_none()
+    );
+    bootstrap.close();
+    store.close().await;
+    assert_waits_with_its_own_log(dir.path(), json!({ "mnemonic": PHRASE, "join": true })).await;
+    assert_waits_with_its_own_log(dir.path(), json!({})).await;
+    assert_eq!(founded(dir.path()), "");
+    assert_eq!(creator_log_length(dir.path()).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_interrupted_creation_reopens_the_empty_creator() {
     let dir = empty_store();
     // Creating an account while following another channel records the decision before
@@ -751,7 +839,21 @@ async fn recovery_interrupted_creation_reopens_the_empty_creator() {
     );
     log.close();
     store.close().await;
-    faulty_channel_start(dir.path(), &format!("channel:{}", channel_key())).await;
+    let interrupted = OpenAsCreator::open(
+        &dir.path().join("corestore"),
+        &format!("channel:{}", channel_key()),
+        channel_key(),
+        &IDENTITY.genesis_key_pair,
+    )
+    .await;
+    let local = &interrupted.bee.local;
+    assert_eq!(
+        local.user_data("autobee/local").expect("writer").as_deref(),
+        Some(&key[..])
+    );
+    assert!(local.user_data("peartube/created").expect("mark").is_none());
+    assert_eq!(local.length(), 0);
+    interrupted.close().await;
     let (_, writer) = start(dir.path(), json!({ "mnemonic": PHRASE, "join": true })).await;
     assert_eq!(writer, channel_key());
     assert!(creator_log_length(dir.path()).await > 0);
