@@ -3558,8 +3558,8 @@ impl Node for CoreNode {
             .await?;
         self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
+            self.blobs().release_copy(&previous.blobs);
             let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
-            self.blobs().keep_copy(&previous.blobs, false);
         }
         channel.changed();
         Ok(())
@@ -3678,8 +3678,12 @@ impl Node for CoreNode {
         blobs.entry_cached_bytes(open.as_ref(), entry).await
     }
 
-    fn keep_copy(&self, blobs_hex: &str, on: bool) {
-        self.blobs().keep_copy(blobs_hex, on);
+    async fn keep_copy(&self, blobs_hex: &str) -> Result<(), Self::Error> {
+        Ok(self.blobs().keep_copy(blobs_hex).await?)
+    }
+
+    fn release_copy(&self, blobs_hex: &str) {
+        self.blobs().release_copy(blobs_hex);
     }
 
     #[allow(clippy::too_many_arguments)]

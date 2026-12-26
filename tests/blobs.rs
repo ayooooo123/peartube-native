@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use hypercore::GetOptions;
+use peartube_native::node::Node;
 use peartube_native::node::PutSource;
 use peartube_native::node::api::{Announce, PutMeta};
 use peartube_native::node::blobs::{
     BlobHost, BlobStreams, Blobs, BlobsError, ChannelView, Compact, ContentSwarm, RechunkOptions,
     SendFuture,
 };
+use peartube_native::node::core::{NodeSource, create_node};
 use peartube_native::node::hash_state::{Sha256State, base64_decode, base64_encode};
 use peartube_native::traffic::{Connection, Options as TrafficOptions, TrafficGate};
 use serde_json::{Map, Value, json};
@@ -107,6 +109,7 @@ struct ChannelState {
     primary: [u8; 32],
     ops: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     has_entries: AtomicBool,
+    pause_scan: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -172,7 +175,12 @@ impl ChannelView for TestChannel {
     }
     fn entries(&self) -> SendFuture<'_, Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error>> {
         let entries = lock(&self.0.ops).clone();
-        Box::pin(async move { Ok(entries) })
+        Box::pin(async move {
+            if self.0.pause_scan.swap(false, Ordering::AcqRel) {
+                tokio::task::yield_now().await;
+            }
+            Ok(entries)
+        })
     }
     fn append<'a>(&'a self, op: &Value) -> SendFuture<'a, Result<(), Self::Error>> {
         self.push(op);
@@ -195,6 +203,7 @@ struct HostState {
     announcements: Mutex<HashMap<String, Announce>>,
     db_bytes: AtomicU64,
     compactions: Mutex<Vec<Compact>>,
+    flush_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     storage: Mutex<Option<Corestore>>,
     free_bytes: Mutex<Option<u64>>,
 }
@@ -264,7 +273,12 @@ impl BlobHost for TestHost {
     }
     fn flush(&self) -> SendFuture<'_, ()> {
         let storage = lock(&self.0.storage).clone();
+        let started = lock(&self.0.flush_started).take();
         Box::pin(async move {
+            if let Some(started) = started {
+                started.send(()).expect("flush observer");
+                tokio::task::yield_now().await;
+            }
             if let Some(store) = storage {
                 tokio::task::spawn_blocking(move || store.store().flush())
                     .await
@@ -1736,6 +1750,110 @@ async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
     assert_eq!(h.blobs.owned(&owned_key).map(|m| m.length), Some(1));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_releases_the_hold_before_the_gc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = create_node(json!({
+        "storage": dir.path(),
+        "bootstrap": ["127.0.0.1:9"],
+        "lanDiscovery": false,
+    }))
+    .await
+    .expect("node");
+    let published = node
+        .publish(
+            put_meta("youtube:removed", "Removed", "video:removed"),
+            NodeSource::bytes(data(2 * BLOCK)),
+        )
+        .await
+        .expect("publish");
+    let blobs = &published.announce.blobs;
+    let key = unhex32(blobs);
+    assert_eq!(raw_blocks(node.store(), &key).await.len(), 2);
+
+    node.keep_copy(blobs).await.expect("keep copy");
+    let kept_file = dir.path().join("kept-copies.json");
+    let kept = || std::fs::read_to_string(&kept_file).expect("kept copies");
+    assert!(kept().contains(blobs), "the saved title is held");
+
+    node.remove(&published.key).await.expect("remove");
+    assert!(!kept().contains(blobs), "remove releases the hold");
+    assert_eq!(
+        raw_blocks(node.store(), &key).await,
+        Vec::<String>::new(),
+        "remove reclaims the unreferenced blocks"
+    );
+    node.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn gc_spares_a_pin_saved_during_the_reference_scan() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let entry = h
+        .blobs
+        .put(
+            put_meta("youtube:pinned", "Pinned", "video:pinned"),
+            BufferSource::new(data(2 * BLOCK)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    let saved = raw_blocks(&h.store, &key).await;
+    assert_eq!(saved.len(), 2);
+    lock(&h.host.0.announcements).insert(entry.id.clone(), entry.clone());
+
+    // Pause the empty channel scan after GC's initial hold check, then save through the library.
+    h.channel.0.pause_scan.store(true, Ordering::Release);
+    let gc = h.blobs.gc_unreferenced_slot_blob(&entry);
+    tokio::pin!(gc);
+    assert!(futures_util::poll!(&mut gc).is_pending());
+    assert!(!h.channel.0.pause_scan.load(Ordering::Acquire));
+    tokio::time::timeout(Duration::from_secs(5), h.blobs.pin(&entry.id, true))
+        .await
+        .expect("pin during scan")
+        .expect("pin");
+    assert!(h.blobs.is_pinned_blob(&key));
+
+    gc.await.expect("gc");
+    assert_eq!(raw_blocks(&h.store, &key).await, saved);
+}
+
+#[tokio::test]
+async fn saves_queued_behind_a_purge_do_not_report_missing_bytes_as_saved() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let entry = h
+        .blobs
+        .put(
+            put_meta("youtube:late", "Late", "video:late"),
+            BufferSource::new(data(4096)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    assert_eq!(raw_blocks(&h.store, &key).await.len(), 1);
+    lock(&h.host.0.announcements).insert(entry.id.clone(), entry.clone());
+
+    // Flush runs after deletion, with the gate still held. Poll both saves before GC resumes.
+    let (started, flushing) = tokio::sync::oneshot::channel();
+    *lock(&h.host.0.flush_started) = Some(started);
+    let saves = async {
+        flushing.await.expect("purge reached flush");
+        tokio::join!(
+            h.blobs.pin(&entry.id, true),
+            h.blobs.keep_copy(&entry.blobs)
+        )
+    };
+    let ((pin, keep), gc) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased; saves, h.blobs.gc_unreferenced_slot_blob(&entry))
+    })
+    .await
+    .expect("saves and purge finish");
+    gc.expect("gc");
+    assert!(raw_blocks(&h.store, &key).await.is_empty());
+    assert!(pin.is_err() && keep.is_err());
+    assert!(!h.blobs.is_held(&key));
+}
+
 #[tokio::test]
 async fn gc_keeps_a_blob_the_user_saved() {
     let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
@@ -1753,7 +1871,7 @@ async fn gc_keeps_a_blob_the_user_saved() {
     let saved = raw_blocks(&h.store, &key).await;
     assert_eq!(saved.len(), 2);
 
-    h.blobs.keep_copy(&hex(&key), true);
+    h.blobs.keep_copy(&hex(&key)).await.expect("keep copy");
     assert!(h.blobs.is_held(&key));
 
     // The stub channel only records ops, so apply the remove to its view by hand.

@@ -1064,9 +1064,15 @@ impl Node for FakeNode {
             .map_err(|error| AppendError::Failed(error.to_string()))
     }
 
-    fn keep_copy(&self, blobs: &str, on: bool) {
+    async fn keep_copy(&self, blobs: &str) -> Result<(), Self::Error> {
         let head: String = blobs.chars().take(4).collect();
-        self.kept.lock().unwrap().push(format!("keep {head} {on}"));
+        self.kept.lock().unwrap().push(format!("keep {head} true"));
+        Ok(())
+    }
+
+    fn release_copy(&self, blobs: &str) {
+        let head: String = blobs.chars().take(4).collect();
+        self.kept.lock().unwrap().push(format!("keep {head} false"));
     }
 
     async fn publish(

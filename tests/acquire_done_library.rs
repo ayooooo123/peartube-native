@@ -109,8 +109,7 @@ impl Node for HeldNode {
         <CoreNode as Node>::append(&self.node, op).await
     }
 
-    // The acquirer calls `keep_copy` and `copy_existing`, which the trait gives a default. The other methods
-    // with a default keep it: the acquirer does not call them.
+    // Forward the copy methods the acquirer calls rather than using the trait defaults.
     forward! {
         fn store(&self) -> &Self::Store;
         fn channel(&self) -> &Self::Channel;
@@ -129,7 +128,8 @@ impl Node for HeldNode {
             callback: Box<dyn Fn(Self::Connection) + Send + Sync>
         ) -> Self::ConnectionSubscription;
         fn onchange(&self) -> watch::Receiver<u64>;
-        fn keep_copy(&self, blobs: &str, on: bool);
+        fn release_copy(&self, blobs: &str);
+        async fn keep_copy(&self, blobs: &str) -> Answer<()>;
         async fn find_entry(&self, key: &str) -> Answer<Option<Value>>;
         async fn blob_core(&self, key: &str) -> Answer<Self::Core>;
         async fn seedable_cores(&self, include_cached: bool) -> Answer<Vec<api::SeedableCore>>;
