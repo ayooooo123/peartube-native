@@ -508,10 +508,28 @@ impl Relay {
             .collect()
     }
 
-    /// The status the heartbeat logs, `None` between opens.
+    /// The status the heartbeat logs, `None` between opens. Each call is one heartbeat of the
+    /// public swarm's health: `dht` in the line, and the same object in `/v1/status` without the
+    /// topics it names.
     pub async fn status(&self) -> Option<Value> {
         let node = self.0.api.node()?;
-        Some(serde_json::to_value(node.status().await).unwrap_or(Value::Null))
+        let mut status = serde_json::to_value(node.status().await).unwrap_or(Value::Null);
+        let mut dht = node.net().swarm_health().await;
+        if let Some(status) = status.as_object_mut() {
+            status.insert("dht".into(), dht.clone());
+        }
+        if let Some(dht) = dht.as_object_mut() {
+            dht.remove("topics");
+        }
+        let mut extra = self
+            .0
+            .extra
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(extra) = extra.as_object_mut() {
+            extra.insert("dht".into(), dht);
+        }
+        Some(status)
     }
 
     /// SIGTERM: stop the API, close what is open and return.
