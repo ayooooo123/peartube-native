@@ -77,6 +77,16 @@ struct MockUnifiedNode {
     local_entries: Mutex<Vec<Entry>>,
 }
 
+async fn wait_for_publish(node: &MockUnifiedNode) {
+    // On timeout, let the caller's assertion report the missing publish.
+    let _ = tokio::time::timeout(TEST_TIMEOUT, async {
+        while lock(&node.published_magnets).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 impl ExternalNode for MockUnifiedNode {
     fn search<'a>(
         &'a self,
@@ -1056,8 +1066,15 @@ async fn rust_multi_file_stremio_and_torznab_distinct_ids_and_resolve_file_idx()
         .to_bytes();
     assert_eq!(bytes1.as_ref(), ep2.as_slice(), "c1 must stream fileIdx 1");
 
-    // preferExternal: true skips P2P magnet search while still auto-publishing valid external magnets
+    // A late publish from the initial search must not count as a publish from play.
+    wait_for_publish(&node).await;
+    assert!(
+        !lock(&node.published_magnets).is_empty(),
+        "initial search did not publish"
+    );
     lock(&node.published_magnets).clear();
+
+    // preferExternal: true skips P2P magnet search while still auto-publishing valid external magnets
     node.magnet_search_calls.store(0, Ordering::Release);
     let (pe_st, _pe_json) = http_json_req(
         &base,
@@ -1069,6 +1086,7 @@ async fn rust_multi_file_stremio_and_torznab_distinct_ids_and_resolve_file_idx()
     )
     .await;
     assert_eq!(pe_st, StatusCode::OK);
+    wait_for_publish(&node).await;
     assert_eq!(node.magnet_search_calls.load(Ordering::Acquire), 0);
     assert!(
         !lock(&node.published_magnets).is_empty(),
@@ -1419,6 +1437,7 @@ async fn invalid_btih_and_zero_hash_magnets_are_not_indexed_to_p2p() {
     assert_eq!(cands.len(), 1);
     assert_eq!(cands[0]["infoHash"], valid_hash);
 
+    wait_for_publish(&node).await;
     let published = lock(&node.published_magnets).clone();
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].info_hash, valid_hash);
