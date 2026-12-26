@@ -75,6 +75,7 @@ const acquireRewrites = {
   "'./acquire-copy.js'": `"${pathToFileURL(mirrorAcquireCopyPath).href}"`,
   "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
   "'./announce-within.js'": app_url('src/announce-within.js'),
+  "'./acquire-jobs.js'": app_url('src/acquire-jobs.js'),
   "'#logger'": stub('acquire-mirror-plants.mjs')
 }
 
