@@ -726,9 +726,15 @@ async fn a_stale_new_channel_mark_cannot_promote_a_joined_device() {
     let dir = empty_store();
     let (_, own) = start(dir.path(), json!({ "mnemonic": PHRASE, "join": true })).await;
     assert_ne!(own, channel_key());
+    let (_, b) = start(
+        dir.path(),
+        json!({ "masterSeed": OTHER.master_seed_hex(), "found": true, "replaceAccount": true }),
+    )
+    .await;
+    assert_eq!(b, OTHER.channel_key);
+    // A stale copy from before Create B names A and wrongly marks it as new.
     let file = dir.path().join("identity.json");
-    let mut saved: Value = serde_json::from_slice(&fs::read(&file).expect("read")).expect("json");
-    saved["newChannel"] = json!(channel_key());
+    let saved = json!({ "masterSeed": IDENTITY.master_seed_hex(), "newChannel": channel_key() });
     fs::write(&file, saved.to_string()).expect("stale mark");
     let before = creator_log_head(dir.path()).await;
     let (_, writer) = start(dir.path(), json!({})).await;
