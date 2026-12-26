@@ -5115,16 +5115,18 @@ where
             if !blob_local && core.core().peer_count() == 0 {
                 self.inner.swarm.refresh_overlay(None);
             }
-            let serve_key = if !blob_local && encryption_key.is_none() {
+            let mut serve_key = if !blob_local && encryption_key.is_none() {
                 self.pick_copy(key).await.unwrap_or(key)
             } else {
                 key
             };
             if !blob_local && self.cache_room_bytes().await < BLOB_BLOCK_SIZE {
-                let local = self
-                    .open_core(&serve_key)
-                    .is_some_and(|s| self.whole_here(&s));
-                if !local {
+                // The resolver does not know the range, so any local block may be the one asked for.
+                let has_blocks = |s: &Session| s.count_local(0, s.length()) > 0;
+                if serve_key != key && self.open_core(&serve_key).is_none_or(|s| !has_blocks(&s)) {
+                    serve_key = key;
+                }
+                if serve_key == key && !has_blocks(&core) {
                     self.schedule_ceiling(None);
                     return None;
                 }

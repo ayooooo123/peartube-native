@@ -129,19 +129,19 @@ mod tests {
 
     #[test]
     fn receiver_open_preserves_stores_and_refuses_newer_formats() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("tempdir");
         let storage = root.path();
         for name in ["corestore", "peer-old"] {
             let dir = storage.join(name);
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join("saved"), b"film").unwrap();
+            fs::create_dir(&dir).expect("create store");
+            fs::write(dir.join("saved"), b"film").expect("save film");
         }
-        open_receiver_storage(storage).unwrap();
+        open_receiver_storage(storage).expect("open storage");
         let marker = storage.join(crate::storage_format::STORAGE_FORMAT_FILE);
-        fs::write(&marker, br#"{"format":9999}"#).unwrap();
+        fs::write(&marker, br#"{"format":9999}"#).expect("write newer format");
         let error = open_receiver_storage(storage).unwrap_err();
         assert!(error.starts_with("STORAGE_FORMAT_TOO_NEW"));
-        assert_eq!(fs::read(marker).unwrap(), br#"{"format":9999}"#);
+        assert_eq!(fs::read(marker).expect("marker"), br#"{"format":9999}"#);
         for name in ["corestore", "peer-old"] {
             assert_eq!(fs::read(storage.join(name).join("saved")).unwrap(), b"film");
         }
