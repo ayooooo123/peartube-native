@@ -414,6 +414,39 @@ async fn a_start_rejected_after_the_node_opened_puts_the_old_account_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_rejected_replacement_restores_only_the_vault_marker() {
+    let device = Device::new();
+    let (channel, key) = found_a_with_vault(&device.node_dir()).await;
+    let vault = device.file("vault.enc");
+    let marker = device.identity();
+    // Enrollment reached vault.enc but left the plaintext account (including its
+    // stale channel selection) on disk. Unlock must scrub it BEFORE the snapshot.
+    let mut leftover = marker.clone();
+    leftover["mnemonic"] = json!(A_WORDS);
+    leftover["openChannel"] = json!(derive_identity(B_WORDS).expect("B").channel_key);
+    write(
+        &device.node_dir().join("identity.json"),
+        &leftover.to_string(),
+    );
+    let mut app = device.rejecting(None);
+    let error = app
+        .start(
+            json!({ "mnemonic": B_WORDS }),
+            json!({ "replaceAccount": true, "vaultKey": key }),
+        )
+        .expect_err("API rejected start");
+    assert!(error.contains("loopback API"), "{error}");
+    app.close();
+    assert_eq!(device.file("vault.enc"), vault);
+    assert_eq!(
+        device.identity(),
+        marker,
+        "only the clean marker comes back"
+    );
+    assert_eq!(marker["founded"], channel);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_competing_writer_leaves_both_files_and_reports_account_rollback_failed() {
     let device = Device::new();
     let (_channel, vault_key) = found_a_with_vault(&device.node_dir()).await;

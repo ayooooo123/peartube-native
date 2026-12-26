@@ -187,6 +187,46 @@ async fn setup_vault(node: &CoreNode) {
     assert_eq!(setup.vmk_hex, VAULT_KEY, "the vault key of these tests");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_deferred_unlock_opens_the_creator_in_place() {
+    let dir = tempfile::tempdir().expect("folder");
+    let guest = open(dir.path(), json!({ "guest": true })).await;
+    setup_vault(&guest).await;
+    close(guest).await;
+    let key = read_json(&dir.path().join("identity.json"))["newChannel"]
+        .as_str()
+        .expect("channel")
+        .to_owned();
+    for unlock in [false, true] {
+        let node = open(dir.path(), json!({})).await;
+        let status = node.status_value().await;
+        assert_eq!(status.channel, key);
+        assert_eq!(status.writer, "", "no writer before unlock");
+        assert!(!status.writable);
+        assert!(
+            !node
+                .store()
+                .storage()
+                .has_core(&hypercore::crypto::discovery_key(&key32(&key)))
+                .expect("probe")
+        );
+        if unlock {
+            node.unlock_vault(json!({ "vmkHex": VAULT_KEY }))
+                .await
+                .expect("unlock");
+            let status = node.status_value().await;
+            assert_eq!(status.writer, key);
+            assert!(status.writable);
+            publish(&node, "imdb:tt0920008").await;
+            assert_eq!(items(&node).await, ["imdb:tt0920008"]);
+        }
+        close(node).await;
+    }
+    let node = open(dir.path(), json!({})).await;
+    assert_eq!(node.status_value().await.writer, key);
+    close(node).await;
+}
+
 /// A folder holding only `vault.enc` for `words`, under `VAULT_KEY`.
 async fn vault_enc_for(words: &str) -> (TempDir, Vec<u8>) {
     let dir = tempfile::tempdir().expect("tempdir");

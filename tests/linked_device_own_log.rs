@@ -720,6 +720,72 @@ async fn a_channel_this_store_joined_is_not_founded_again_when_its_words_return_
     close(node).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_interrupted_creation_reopens_the_empty_creator() {
+    let dir = empty_store();
+    // Creating an account while following another channel records the decision before
+    // the creator core exists. Stop the subsequent open before it records CREATED.
+    let (target, _) = start(
+        dir.path(),
+        json!({ "tracker": OTHER.channel_key, "mnemonic": PHRASE, "found": true }),
+    )
+    .await;
+    assert_eq!(target, OTHER.channel_key);
+    let key = key32(channel_key());
+    let store = Corestore::open(&dir.path().join("corestore")).expect("store");
+    assert!(
+        !store
+            .storage()
+            .has_core(&hypercore::crypto::discovery_key(&key))
+            .expect("probe")
+    );
+    let log = store
+        .namespace(format!("channel:{}", channel_key()))
+        .get(GetOptions::name("local"))
+        .await
+        .expect("log");
+    assert_eq!(
+        log.user_data("peartube/founding").expect("mark").as_deref(),
+        Some(&key[..])
+    );
+    log.close();
+    store.close().await;
+    faulty_channel_start(dir.path(), &format!("channel:{}", channel_key())).await;
+    let (_, writer) = start(dir.path(), json!({ "mnemonic": PHRASE, "join": true })).await;
+    assert_eq!(writer, channel_key());
+    assert!(creator_log_length(dir.path()).await > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_legacy_tracker_referrer_survives_missing_genesis() {
+    for namespace in [
+        "tracker".to_owned(),
+        "channel:primary".to_owned(),
+        format!("channel:{}", channel_key()),
+    ] {
+        let dir = empty_store();
+        let store = Corestore::open(&dir.path().join("corestore")).expect("store");
+        let log = store
+            .namespace(namespace)
+            .get(GetOptions::name("local"))
+            .await
+            .expect("log");
+        log.set_user_data("referrer", Some(&key32(channel_key())))
+            .await
+            .expect("referrer");
+        log.close();
+        store.close().await;
+        let file = dir.path().join("identity.json");
+        let saved =
+            json!({ "newChannel": channel_key(), "masterSeed": IDENTITY.master_seed_hex() });
+        fs::write(&file, saved.to_string()).expect("save");
+        assert_waits_with_its_own_log(dir.path(), json!({})).await;
+        let saved: Value = serde_json::from_slice(&fs::read(file).expect("read")).expect("json");
+        assert!(saved.get("newChannel").is_none());
+        assert_eq!(creator_log_length(dir.path()).await, 0);
+    }
+}
+
 /// The app's `test/create-killed.test.js` at the state a kill leaves: "Create channel" saved its
 /// words and the mark, and no store holds the channel yet. Every retry the app sends — Create again,
 /// the channel alone, empty settings — still founds the channel here, because the store holds no

@@ -2203,6 +2203,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recovery_guest_retry_never_writes_plaintext() {
+        let dir = tempfile::tempdir().expect("folder");
+        let guest = || {
+            let mut ctx = context(dir.path());
+            ctx.guest = true;
+            Identity::new(ctx).expect("guest")
+        };
+        let mut id = guest();
+        for attempt in 0..3 {
+            if attempt == 2 {
+                id = guest();
+            }
+            assert!(id.setup_vault(&json!({ "vmkHex": "bad" })).is_err());
+            assert!(!dir.path().join("vault.enc").exists());
+            let saved = identity_json(dir.path());
+            assert_eq!(
+                saved["newChannel"],
+                id.id_vault().expect("seed").channel_key
+            );
+            assert!(saved["masterSeed"] == "" && saved.get("mnemonic").is_none());
+        }
+        let key = "ab".repeat(32);
+        id.setup_vault(&json!({ "rawKeyHex": key, "vmkHex": key }))
+            .expect("retry");
+        let mut opened = guest();
+        opened
+            .unlock_vault(&json!({ "vmkHex": key }))
+            .expect("unlock");
+        assert_eq!(
+            identity_json(dir.path())["newChannel"],
+            opened.id_vault().expect("vault").channel_key
+        );
+    }
+
+    #[test]
+    fn recovery_interrupted_plaintext_scrub_on_both_unlock_paths() {
+        let dir = tempfile::tempdir().expect("folder");
+        let key = "ab".repeat(32);
+        let mut id = Identity::new(context(dir.path())).expect("identity");
+        let channel = id
+            .ensure_vault_persisted()
+            .expect("seed")
+            .channel_key
+            .clone();
+        let seed = identity_json(dir.path())["masterSeed"].clone();
+        id.setup_vault(&json!({ "rawKeyHex": key, "vmkHex": key }))
+            .expect("vault");
+        for at_start in [false, true] {
+            for field in ["masterSeed", "mnemonic"] {
+                let mut leftover = json!({ "newChannel": channel, "extra": "keep" });
+                leftover[field] = if field == "masterSeed" {
+                    seed.clone()
+                } else {
+                    json!(
+                        "legal winner thank year wave sausage worth useful legal winner thank yellow"
+                    )
+                };
+                std::fs::write(dir.path().join("identity.json"), leftover.to_string())
+                    .expect("leftover");
+                let mut ctx = context(dir.path());
+                ctx.vault_key = at_start.then(|| key.clone());
+                let mut opened = Identity::new(ctx).expect("open");
+                if !at_start {
+                    assert!(
+                        opened
+                            .unlock_vault(&json!({ "vmkHex": "ff".repeat(32) }))
+                            .is_err()
+                    );
+                    assert_eq!(identity_json(dir.path()), leftover);
+                    opened
+                        .unlock_vault(&json!({ "vmkHex": key }))
+                        .expect("unlock");
+                }
+                let saved = identity_json(dir.path());
+                assert!(saved["masterSeed"] == "" && saved.get("mnemonic").is_none());
+                assert_eq!(saved["newChannel"], channel);
+                assert_eq!(saved["extra"], "keep");
+            }
+        }
+    }
+
     /// App #1116: a vault encrypts the seed, and the mark stays in identity.json beside it.
     #[test]
     fn a_vault_keeps_the_new_channel_mark() {
