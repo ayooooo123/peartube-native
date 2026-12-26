@@ -56,28 +56,98 @@ fn sites_matching(matches: fn(&str) -> bool) -> BTreeMap<String, usize> {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        for line in text.lines() {
+        let code = without_comments(&text);
+        let mut original = text.lines();
+        for line in code.lines() {
             let t = line.trim();
+            let key_line = original.next().unwrap_or_default().trim();
             if !matches(t) {
                 continue;
             }
-            *counts.entry(format!("{rel}::{t}")).or_default() += 1;
+            *counts.entry(format!("{rel}::{key_line}")).or_default() += 1;
         }
     }
     counts
 }
 
+/// `text` with Rust comments replaced by spaces: `//` runs to the end of the line, and
+/// `/* ... */` may span lines. String and char literals are left alone, so a `//` inside one is
+/// not read as a comment. Line structure is kept, so a caller can still scan line by line.
+fn without_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        let n = b.get(i + 1).copied().unwrap_or(0);
+        match b[i] {
+            b'"' | b'\'' => {
+                let quote = b[i];
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        c if c == quote => break,
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'/' if n == b'/' => {
+                while i < b.len() && b[i] != b'\n' {
+                    out[i] = b' ';
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if n == b'*' => {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                i += 2;
+                while i < b.len() {
+                    if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        out[i] = b' ';
+                        out[i + 1] = b' ';
+                        i += 2;
+                        break;
+                    }
+                    if b[i] != b'\n' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// True when `needle` at byte offset `at` in `t` is a whole identifier: the character before it
+/// is not part of one. So `not_keep_copy` and `my_purge_dir_contents_safe` do not match, while
+/// `x.purge(` still does - a needle that starts with a non-identifier character is exempt,
+/// because the receiver in front of it is not part of the name.
+fn is_word_start(t: &str, at: usize, needle: &str) -> bool {
+    if !needle.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return true;
+    }
+    !t.get(..at)
+        .and_then(|head| head.chars().next_back())
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
 /// True when `needle` appears in `t` followed only by whitespace and then `(`.
 fn call_after(t: &str, needle: &str) -> bool {
-    let mut rest = t;
-    while let Some(at) = rest.find(needle) {
-        let Some(after) = rest.get(at + needle.len()..) else {
-            return false;
-        };
-        if after.trim_start().starts_with('(') {
-            return true;
+    let mut base = 0usize;
+    while let Some(at) = t.get(base..).and_then(|rest| rest.find(needle)) {
+        let at = base + at;
+        if is_word_start(t, at, needle) {
+            let after = t.get(at + needle.len()..).unwrap_or_default();
+            if after.trim_start().starts_with('(') {
+                return true;
+            }
         }
-        rest = after;
+        base = at + needle.len();
     }
     false
 }
@@ -86,17 +156,20 @@ fn call_after(t: &str, needle: &str) -> bool {
 /// parentheses are balanced rather than stopped at the first `)`, so `keep_copy(key.as_str(),
 /// false)` reads its second argument and not the `)` of `as_str()`.
 fn call_args<'a>(t: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = t;
-    while let Some(at) = rest.find(name) {
-        let after = rest.get(at + name.len()..)?;
-        if let Some(open) = after.find('(')
-            && after.get(..open).is_some_and(|gap| gap.trim().is_empty())
-            && let Some(args) = after.get(open + 1..)
-            && let Some(end) = matching_close(args)
-        {
-            return args.get(..end);
+    let mut base = 0usize;
+    while let Some(at) = t.get(base..).and_then(|rest| rest.find(name)) {
+        let at = base + at;
+        if is_word_start(t, at, name) {
+            let after = t.get(at + name.len()..)?;
+            if let Some(open) = after.find('(')
+                && after.get(..open).is_some_and(|gap| gap.trim().is_empty())
+                && let Some(args) = after.get(open + 1..)
+                && let Some(end) = matching_close(args)
+            {
+                return args.get(..end);
+            }
         }
-        rest = after;
+        base = at + name.len();
     }
     None
 }
@@ -146,7 +219,7 @@ fn second_arg(args: &str) -> Option<&str> {
 fn keep_copy_release_in(t: &str) -> bool {
     call_args(t, "keep_copy")
         .and_then(second_arg)
-        .is_some_and(|arg| arg.trim() == "false")
+        .is_some_and(|arg| without_comments(arg).trim() == "false")
 }
 
 /// True when the line is a call to `needle`. A comment-only line is not a call.
@@ -171,7 +244,7 @@ fn is_keep_copy_release(t: &str) -> bool {
 /// whitespace collapsed, so a call split across lines is counted. The line-based scan cannot
 /// see those. The same argument-aware reader is used, so both agree on what a call is.
 fn keep_copy_releases_in_joined_text(text: &str) -> usize {
-    let joined = text
+    let joined = without_comments(text)
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
@@ -421,7 +494,10 @@ fn every_keep_copy_release_is_visible_to_the_line_scan() {
             continue;
         };
         let joined = keep_copy_releases_in_joined_text(&text);
-        let lines = text
+        // Both sides read the comment-stripped text. Comparing a stripped joined text against
+        // the raw lines would count a call inside a block comment as visible to the line scan
+        // when the scan cannot see it either.
+        let lines = without_comments(&text)
             .lines()
             .filter(|line| is_keep_copy_release(line.trim()))
             .count();
@@ -453,6 +529,62 @@ fn every_named_door_carries_a_reason() {
             "{key} must carry a reason of at least 40 characters"
         );
     }
+}
+
+/// A comment inside an argument must not hide a release. `second_arg` reads the literal text, so
+/// without stripping comments `keep_copy(key, /* release */ false)` reads as `/* release */ false`
+/// and the site goes unnamed while the scan stays green.
+#[test]
+fn a_comment_inside_an_argument_does_not_hide_a_release() {
+    assert!(
+        is_keep_copy_release("self.node.keep_copy(key, /* release */ false);"),
+        "a release with a comment in front of the flag is still a release"
+    );
+    assert!(
+        is_keep_copy_release("self.node.keep_copy(key, /* x */ false);"),
+        "the same, with a shorter comment"
+    );
+    assert!(
+        !is_keep_copy_release("self.node.keep_copy(key, /* keep */ true);"),
+        "a comment does not turn a keep into a release"
+    );
+}
+
+/// A name that merely ends with a door name is not that door. Without the identifier boundary
+/// `not_keep_copy`, `do_not_prune_unreferenced` and `my_purge_dir_contents_safe` each count as a
+/// site and fail the check for a reason that is not there.
+#[test]
+fn an_identifier_that_ends_with_a_door_name_is_not_a_door() {
+    assert!(!is_keep_copy_release("not_keep_copy(key, false);"));
+    assert!(!is_prune("do_not_prune_unreferenced();"));
+    assert!(!is_dir_purge("my_purge_dir_contents_safe(&dir, 8);"));
+    assert!(!is_purge("self.store.not_purge(&discovery).await;"));
+}
+
+/// A receiver in front of a dotted call is not part of the name, so the call still matches.
+#[test]
+fn a_receiver_in_front_of_a_dotted_call_still_matches() {
+    assert!(is_purge("self.store.purge(&discovery).await;"));
+    assert!(is_purge_with("self.store.purge_with(&key, true);"));
+    assert!(!is_purge("self.store.purge_with(&key, true);"));
+}
+
+/// A block comment that spans lines is removed before the file is scanned, so a call hidden
+/// inside one is not counted and a call after one still is.
+#[test]
+fn a_multiline_block_comment_is_not_code() {
+    let text = "let x = 1; /* keep_copy(key, false);\n   still a comment */ self.node.keep_copy(k, false);\n";
+    let code = without_comments(text);
+    assert!(!code.contains("/*"), "the opening marker is gone: {code:?}");
+    assert!(
+        code.contains("self.node.keep_copy(k, false);"),
+        "code after the comment survives: {code:?}"
+    );
+    assert_eq!(
+        keep_copy_releases_in_joined_text(text),
+        1,
+        "only the real call counts"
+    );
 }
 
 #[test]
