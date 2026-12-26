@@ -616,6 +616,118 @@ async fn saved_list_delete_funnel_rejects_partial_eviction_without_job_history()
 }
 
 #[tokio::test]
+async fn saved_list_real_acquirer_releases_only_the_failed_sibling() {
+    use peartube_native::acquire::{
+        AcquireOptions, Acquirer, HyperHttp, LocalJobFiles, OsRandom, UbitPages,
+    };
+    use peartube_native::node::core::NodeStreams;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = create_node(json!({
+        "storage":dir.path(), "bootstrap":["127.0.0.1:9"]
+    }))
+    .await
+    .unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let blocks = vec![payload_block(1, BLOCK); 6];
+    let key = replicate_readonly_core(&writer, node.store(), "films", &blocks).await;
+    writer.close().await;
+    let hex = hex_encode(&key);
+    let size = 3 * BLOCK;
+    let mut digest = Sha256::new();
+    for block in &blocks[3..] {
+        digest.update(block);
+    }
+    node.hold_copy(&hex).await.unwrap();
+    node.append(json!({
+        "type":"announce","id":"imdb:tt9900001","title":"A","size":size,
+        "sha256":hex_encode(&digest.finalize()),"blobs":hex,
+        "blob":{"blockOffset":3,"blockLength":3,"byteOffset":size,"byteLength":size}
+    }))
+    .await
+    .unwrap();
+    let a = node.search(None, SearchOptions::default()).await.unwrap();
+    let a = &a.iter().find(|item| item.title == "A").unwrap().key;
+    let jobs = dir.path().join("jobs.json");
+    for case in ["restart", "queued", "running", "dismiss"] {
+        let status = match case {
+            "queued" => "queued",
+            "dismiss" => "failed",
+            _ => "copying",
+        };
+        // The restarted copy fails its digest check. The running cancellation
+        // waits for a seventh block the offline writer cannot supply.
+        let offset = if case == "running" { 4 } else { 0 };
+        let job = json!({
+            "jobId":"b","id":"imdb:tt9900002","title":"B","status":status,
+            "existing":{"blobs":hex,"size":size,"sha256":"00".repeat(32),
+                "blob":{"blockOffset":offset,"blockLength":3,"byteOffset":offset*BLOCK,"byteLength":size}}
+        });
+        std::fs::write(&jobs, json!([job]).to_string()).unwrap();
+        let acquirer = Acquirer::new(
+            node.clone(),
+            Arc::new(LocalJobFiles::new(jobs.clone())),
+            Arc::new(UbitPages {
+                ubit: String::new(),
+            }),
+            Arc::new(HyperHttp {
+                allow_private_urls: true,
+            }),
+            Arc::new(NodeStreams),
+            Arc::new(OsRandom),
+            AcquireOptions {
+                concurrency: usize::from(case != "queued"),
+                max_attempts: 1,
+                ..AcquireOptions::default()
+            },
+        );
+        if case == "running" {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while acquirer.get("b").unwrap()["bytes"].as_u64().unwrap_or(0) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(acquirer.get("b").unwrap()["status"], "copying");
+        } else if case != "restart" {
+            assert_eq!(acquirer.get("b").unwrap()["status"], status);
+        }
+        if case != "restart" {
+            acquirer.cancel("b").unwrap().unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), acquirer.wait_idle())
+            .await
+            .unwrap();
+        match case {
+            "dismiss" => assert!(acquirer.get("b").is_none()),
+            "restart" => assert_eq!(acquirer.get("b").unwrap()["error"], "Job has no source"),
+            _ => assert_eq!(acquirer.get("b").unwrap()["status"], "cancelled"),
+        }
+        acquirer.close();
+        // Pin takes the same core gate, so the detached release has finished
+        // before inspecting the saved list. Remove the pin before eviction.
+        node.pin(a, true).await.unwrap();
+        node.pin(a, false).await.unwrap();
+        let list = std::fs::read(dir.path().join("kept-copies.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&list).unwrap(),
+            json!([hex]),
+            "{case}"
+        );
+        node.clear_cache(None, None).await.unwrap();
+        assert_eq!(
+            node.blob_core(&hex).await.unwrap().count_local(3, 6),
+            3,
+            "{case}"
+        );
+    }
+    node.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn saved_list_release_checks_other_films_jobs_and_pins_on_the_same_core() {
     use autobee::encoding::{Oplog, OplogMessageV4, encode_oplog};
 
