@@ -71,13 +71,82 @@ fn sites_matching(matches: fn(&str) -> bool) -> BTreeMap<String, usize> {
 fn call_after(t: &str, needle: &str) -> bool {
     let mut rest = t;
     while let Some(at) = rest.find(needle) {
-        let after = rest[at + needle.len()..].trim_start();
-        if after.starts_with('(') {
+        let Some(after) = rest.get(at + needle.len()..) else {
+            return false;
+        };
+        if after.trim_start().starts_with('(') {
             return true;
         }
-        rest = &rest[at + needle.len()..];
+        rest = after;
     }
     false
+}
+
+/// The argument list of a call to `name` in `t`, with nested parentheses skipped. The
+/// parentheses are balanced rather than stopped at the first `)`, so `keep_copy(key.as_str(),
+/// false)` reads its second argument and not the `)` of `as_str()`.
+fn call_args<'a>(t: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = t;
+    while let Some(at) = rest.find(name) {
+        let after = rest.get(at + name.len()..)?;
+        if let Some(open) = after.find('(')
+            && after.get(..open).is_some_and(|gap| gap.trim().is_empty())
+            && let Some(args) = after.get(open + 1..)
+            && let Some(end) = matching_close(args)
+        {
+            return args.get(..end);
+        }
+        rest = after;
+    }
+    None
+}
+
+/// The index of the `)` that closes an argument list, skipping nested parentheses.
+fn matching_close(args: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in args.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The text of the second top-level argument, or `None` when there is no comma.
+fn second_arg(args: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut commas = 0usize;
+    let mut start = 0usize;
+    for (i, c) in args.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                commas += 1;
+                if commas == 1 {
+                    start = i + 1;
+                } else if commas == 2 {
+                    return args.get(start..i);
+                }
+            }
+            _ => {}
+        }
+    }
+    if commas == 1 {
+        return args.get(start..);
+    }
+    None
+}
+
+/// `keep_copy(<first>, false)`: a saved-copy hold released, read from the argument list. The
+/// `true` calls, the definitions, and a later `, false)` on the same line are not matches.
+fn keep_copy_release_in(t: &str) -> bool {
+    call_args(t, "keep_copy")
+        .and_then(second_arg)
+        .is_some_and(|arg| arg.trim() == "false")
 }
 
 /// True when the line is a call to `needle`. A comment-only line is not a call.
@@ -95,26 +164,28 @@ fn is_purge(t: &str) -> bool {
 /// (`on: bool`) are deliberately not matched. The `, false)` must follow the call on the same
 /// line, so `keep_copy(key, true); log(key, false);` is not a match.
 fn is_keep_copy_release(t: &str) -> bool {
-    if !is_call(t, "keep_copy") {
-        return false;
-    }
-    let at = t.find("keep_copy").expect("checked by is_call");
-    t[at..].contains(", false)")
+    !t.starts_with("//") && keep_copy_release_in(t)
 }
 
-/// The `keep_copy(` calls in one file's text with all whitespace collapsed, so a call split
-/// across lines is counted. The line-based families cannot see those.
+/// The `keep_copy(..., false)` calls in one file's text with comment lines dropped and all
+/// whitespace collapsed, so a call split across lines is counted. The line-based scan cannot
+/// see those. The same argument-aware reader is used, so both agree on what a call is.
 fn keep_copy_releases_in_joined_text(text: &str) -> usize {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut n = 0;
     let mut rest = joined.as_str();
-    while let Some(at) = rest.find("keep_copy(") {
-        let call = &rest[at + "keep_copy(".len()..];
-        let end = call.find(')').unwrap_or(call.len());
-        if call[..end].contains(", false") {
+    while let Some(at) = rest.find("keep_copy") {
+        let Some(after) = rest.get(at + "keep_copy".len()..) else {
+            break;
+        };
+        if keep_copy_release_in(rest) {
             n += 1;
         }
-        rest = call;
+        rest = after;
     }
     n
 }
