@@ -3983,6 +3983,7 @@ impl Node for CoreNode {
         if !st.configured {
             return st;
         }
+        self.blobs().on_vault_lock();
         if let Some(account) = self.inner.account.get() {
             account.on_vault_lock().await;
         }

@@ -41,6 +41,7 @@ use hypercore::{CoreError, CoreEvent, GetOptions, RequestBag, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use zeroize::Zeroize;
 
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
@@ -4929,6 +4930,25 @@ where
         }
         if let Some(streams) = lock(&self.inner.media_streams).clone() {
             streams.abort_streams(only, except);
+        }
+    }
+
+    /// `onVaultLock` in the app: the vault locked, so its unwrapped video keys are gone and every
+    /// open reader of a private title stops. The next unlock derives the keys again from the
+    /// wrapped key in the announce.
+    pub fn on_vault_lock(&self) {
+        let keys: Vec<[u8; 32]> = {
+            let mut ledger = lock(&self.inner.ledger);
+            let mut keys: HashSet<[u8; 32]> = ledger.encrypted.keys().copied().collect();
+            keys.extend(ledger.unlocked.keys().copied());
+            for key in ledger.unlocked.values_mut() {
+                key.zeroize();
+            }
+            ledger.unlocked.clear();
+            keys.into_iter().collect()
+        };
+        for key in keys {
+            self.abort_all_streams(Some(key), None);
         }
     }
 
