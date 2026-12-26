@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use crate::app_settings::js_truthy;
+use crate::discover::normalize_creator_avatar_url;
 use crate::discover_channels::{
     DEFAULT_RUMBLE_SITE, extract_rumble_embed_id, fetch_rumble_oembed,
     fetch_youtube_channel_page_with_opts, parse_rumble_channel_url, resolve_rumble_video,
@@ -3433,10 +3434,11 @@ impl DiscoverVideo {
         let in_lib = is_in_library(&lib_ids, &lib_titles, &acquire_id, &title);
         let followed = ops.followed_creators();
         let creator_followed = is_followed(&followed, "youtube", &chan_url, &creator_id);
-        let avatar = if next_meta.avatar_url.is_empty() {
+        let avatar_url = normalize_creator_avatar_url(&next_meta.avatar_url);
+        let avatar = if avatar_url.is_empty() {
             String::new()
         } else {
-            ops.register_thumb(&next_meta.avatar_url)
+            ops.register_thumb(&avatar_url)
         };
 
         self.prewarm_stream_token(&picked.stream_url);
@@ -3460,6 +3462,7 @@ impl DiscoverVideo {
                 "url": chan_url,
                 "channelId": chan_id,
                 "avatar": avatar,
+                "avatarUrl": avatar_url,
                 "subscriberText": next_meta.subscriber_text,
                 "followed": creator_followed,
             },
@@ -4210,6 +4213,7 @@ impl DiscoverVideo {
                             "url": yt.creator.url,
                             "channelId": yt.creator.channel_id,
                             "avatar": if yt.creator.avatar_url.is_empty() { String::new() } else { ops.register_thumb(&yt.creator.avatar_url) },
+                            "avatarUrl": normalize_creator_avatar_url(&yt.creator.avatar_url),
                             "banner": if yt.creator.banner_url.is_empty() { String::new() } else { ops.register_thumb(&yt.creator.banner_url) },
                             "description": yt.creator.description,
                             "subscriberText": yt.creator.subscriber_text,
@@ -4405,6 +4409,7 @@ impl DiscoverVideo {
                         "url": canonical,
                         "channelId": format!("{kind}/{slug}"),
                         "avatar": avatar,
+                        "avatarUrl": normalize_creator_avatar_url(raw_avatar),
                         "banner": "",
                         "description": "",
                         "subscriberText": subscriber_text,
@@ -4540,6 +4545,7 @@ impl DiscoverVideo {
                 "url": record.url,
                 "channelId": record.channel_id,
                 "avatar": if record.avatar_url.is_empty() { String::new() } else { ops.register_thumb(&record.avatar_url) },
+                "avatarUrl": normalize_creator_avatar_url(&record.avatar_url),
                 "banner": if record.banner_url.is_empty() { String::new() } else { ops.register_thumb(&record.banner_url) },
                 "description": record.description,
                 "subscriberText": record.subscriber_text,

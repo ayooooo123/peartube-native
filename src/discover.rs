@@ -62,6 +62,58 @@ const THUMB_URLS_MAX: usize = 2048;
 const THUMB_CACHE_MAX: usize = 512;
 const THUMB_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
 
+/// Permissive URL normalization for thumbnails and storyboard sheets. Private/loopback
+/// addresses are allowed here because the fetch path enforces `allow_private_urls`.
+fn normalize_thumb_url(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.starts_with("//") {
+        return format!("https:{clean}");
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        clean.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// `normalizeCreatorAvatarUrl` (`src/discover-store.js`): an external http(s) URL, `//` read as https.
+pub(crate) fn normalize_creator_avatar_url(raw: &str) -> String {
+    let clean = raw.trim();
+    let normalized = if clean.starts_with("//") {
+        format!("https:{clean}")
+    } else {
+        clean.to_owned()
+    };
+    let Ok(parsed) = Url::parse(&normalized) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let Some(host) = parsed.host() else {
+        return String::new();
+    };
+    let loopback = match host {
+        url::Host::Domain(domain) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost") || host == "peartube.ipc"
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
+        url::Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    };
+    if loopback {
+        return String::new();
+    }
+    normalized
+}
+
 pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         return Some("image/png");
@@ -153,13 +205,8 @@ impl State {
     }
 
     fn register_thumb_with_kind(&mut self, raw_url: &str, storyboard_sheet: bool) -> String {
-        let trimmed = raw_url.trim();
-        let normalized = if trimmed.starts_with("//") {
-            format!("https:{trimmed}")
-        } else {
-            trimmed.to_owned()
-        };
-        if !(normalized.starts_with("http://") || normalized.starts_with("https://")) {
+        let normalized = normalize_thumb_url(raw_url);
+        if normalized.is_empty() {
             return String::new();
         }
         let token = sha256_hex(&normalized);
@@ -234,10 +281,11 @@ impl State {
     }
 
     fn hydrate_creator(&mut self, creator: &SavedCreator) -> Value {
-        let avatar = if creator.avatar_url.is_empty() {
+        let avatar_url = normalize_creator_avatar_url(&creator.avatar_url);
+        let avatar = if avatar_url.is_empty() {
             String::new()
         } else {
-            self.register_thumb(&creator.avatar_url)
+            self.register_thumb(&avatar_url)
         };
         json!({
             "id": creator.id,
@@ -247,6 +295,7 @@ impl State {
             "url": creator.url,
             "channelId": creator.channel_id,
             "avatar": avatar,
+            "avatarUrl": avatar_url,
             "followedAt": creator.followed_at,
         })
     }
@@ -283,8 +332,9 @@ impl DiscoverHost {
         let creators = load_saved(&file);
         let mut state = State::default();
         for c in &creators {
-            if !c.avatar_url.is_empty() {
-                let _ = state.register_thumb(&c.avatar_url);
+            let avatar_url = normalize_creator_avatar_url(&c.avatar_url);
+            if !avatar_url.is_empty() {
+                let _ = state.register_thumb(&avatar_url);
             }
         }
         state.creators = creators;
@@ -350,8 +400,9 @@ impl DiscoverHost {
             return false;
         }
         for creator in &missing {
-            if !creator.avatar_url.is_empty() {
-                let _ = state.register_thumb(&creator.avatar_url);
+            let avatar_url = normalize_creator_avatar_url(&creator.avatar_url);
+            if !avatar_url.is_empty() {
+                let _ = state.register_thumb(&avatar_url);
             }
         }
         true
@@ -429,6 +480,7 @@ impl DiscoverHost {
         } else {
             String::new()
         };
+        let raw_avatar = normalize_creator_avatar_url(&raw_avatar);
         if raw_avatar.is_empty() {
             return;
         }
@@ -573,11 +625,12 @@ impl DiscoverHost {
         initial_channel_id: String,
         initial_handle: String,
         fallback_name: &str,
+        known_avatar_url: &str,
     ) -> Result<SavedCreator, HttpError> {
         let mut channel_id = initial_channel_id;
         let mut handle = initial_handle;
         let mut name = fallback_name.to_owned();
-        let mut avatar_url = String::new();
+        let mut avatar_url = normalize_creator_avatar_url(known_avatar_url);
 
         if let Ok(parsed) = Url::parse(raw_url) {
             let path = parsed.path();
@@ -595,24 +648,41 @@ impl DiscoverHost {
             }
         }
 
-        if channel_id.is_empty() {
-            let is_watch = raw_url.contains("/watch") || raw_url.contains("youtu.be/");
-            let (status, html) = self.fetch_text(raw_url, 4 * 1024 * 1024, true).await?;
-            if !(200..300).contains(&status) {
-                return Err(HttpError::new(502, format!("YouTube answered {status}")));
-            }
-            channel_id = extract_youtube_channel_id(&html, is_watch).ok_or_else(|| {
-                HttpError::new(400, "Could not find a YouTube channel ID for that link")
-            })?;
-            if !is_watch {
-                if let Some(og_title) = meta_content(&html, "og:title") {
-                    name = og_title;
+        let is_watch = raw_url.contains("/watch") || raw_url.contains("youtu.be/");
+        if channel_id.is_empty() || (!is_watch && (avatar_url.is_empty() || name.is_empty())) {
+            match self.fetch_text(raw_url, 4 * 1024 * 1024, true).await {
+                Ok((status, html)) if (200..300).contains(&status) => {
+                    let resolved_id = if channel_id.is_empty() {
+                        extract_youtube_channel_id(&html, is_watch).ok_or_else(|| {
+                            HttpError::new(400, "Could not find a YouTube channel ID for that link")
+                        })?
+                    } else {
+                        channel_id.clone()
+                    };
+                    channel_id = resolved_id;
+                    if !is_watch {
+                        if let Some(og_title) = meta_content(&html, "og:title") {
+                            name = og_title;
+                        }
+                        if let Some(og_img) = meta_content(&html, "og:image")
+                            && !normalize_creator_avatar_url(&og_img).is_empty()
+                        {
+                            avatar_url = normalize_creator_avatar_url(&og_img);
+                        }
+                    } else if let Some(author) = extract_video_details_author(&html) {
+                        name = author;
+                    }
                 }
-                if let Some(og_img) = meta_content(&html, "og:image") {
-                    avatar_url = og_img;
+                Ok((status, _)) => {
+                    if channel_id.is_empty() {
+                        return Err(HttpError::new(502, format!("YouTube answered {status}")));
+                    }
                 }
-            } else if let Some(author) = extract_video_details_author(&html) {
-                name = author;
+                Err(err) => {
+                    if channel_id.is_empty() {
+                        return Err(err);
+                    }
+                }
             }
         }
 
@@ -1287,7 +1357,7 @@ impl DiscoverCreatorOps for DiscoverHost {
                         .as_ref()
                         .map(|d| d.handle.clone())
                         .unwrap_or_default();
-                    self.resolve_youtube(target_url, cid, handle, fallback_name)
+                    self.resolve_youtube(target_url, cid, handle, fallback_name, "")
                         .await?
                 }
                 "soundcloud" => self.resolve_soundcloud(target_url, fallback_name).await?,
@@ -1359,18 +1429,7 @@ impl DiscoverBridge for DiscoverHost {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let explicit_avatar =
-                if let Some(tok) = explicit_avatar_raw.strip_prefix("/v1/discover/thumb/") {
-                    self.lock_state().thumb_url(tok).unwrap_or_default()
-                } else if explicit_avatar_raw.starts_with("//") {
-                    format!("https:{explicit_avatar_raw}")
-                } else if explicit_avatar_raw.starts_with("http://")
-                    || explicit_avatar_raw.starts_with("https://")
-                {
-                    explicit_avatar_raw.to_owned()
-                } else {
-                    String::new()
-                };
+            let explicit_avatar = normalize_creator_avatar_url(explicit_avatar_raw);
 
             let mut record = if DISCOVER_SOURCES.contains(&explicit_source.as_str())
                 && !explicit_channel.is_empty()
@@ -1411,6 +1470,7 @@ impl DiscoverBridge for DiscoverHost {
                             detected.channel_id,
                             detected.handle,
                             &fallback_name,
+                            &explicit_avatar,
                         )
                         .await?
                     }
@@ -1433,9 +1493,14 @@ impl DiscoverBridge for DiscoverHost {
                     _ => self.resolve_rumble(&detected.url, &fallback_name).await?,
                 }
             };
-            if record.avatar_url.is_empty() && !explicit_avatar.is_empty() {
-                record.avatar_url = explicit_avatar;
-            }
+            record.avatar_url = {
+                let normalized = normalize_creator_avatar_url(&record.avatar_url);
+                if normalized.is_empty() {
+                    explicit_avatar
+                } else {
+                    normalized
+                }
+            };
 
             let mut state = self.lock_state();
             let mut creators = state.creators.clone();
@@ -1444,7 +1509,8 @@ impl DiscoverBridge for DiscoverHost {
                     record.followed_at = existing.followed_at;
                 }
                 if record.avatar_url.is_empty() {
-                    record.avatar_url = std::mem::take(&mut existing.avatar_url);
+                    record.avatar_url =
+                        normalize_creator_avatar_url(&std::mem::take(&mut existing.avatar_url));
                 }
                 *existing = record.clone();
             } else {
@@ -3049,6 +3115,83 @@ mod tests {
             .expect("unfollow");
         assert_eq!(removed["removed"], true);
         assert_eq!(removed["creators"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn normalize_creator_avatar_url_keeps_only_external_http_urls() {
+        assert_eq!(
+            normalize_creator_avatar_url(" //yt3.ggpht.com/avatar=s88 "),
+            "https://yt3.ggpht.com/avatar=s88"
+        );
+        assert_eq!(
+            normalize_creator_avatar_url("https://img.example.test/av.jpg"),
+            "https://img.example.test/av.jpg"
+        );
+        assert_eq!(
+            normalize_creator_avatar_url("http://img.example.test/av.jpg"),
+            "http://img.example.test/av.jpg"
+        );
+        assert_eq!(
+            normalize_creator_avatar_url("/v1/discover/thumb/0123456789abcdef0123"),
+            ""
+        );
+        for rejected in [
+            "http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://127.1.2.3/avatar.jpg",
+            "http://localhost:8174/avatar.jpg",
+            "http://relay.localhost/avatar.jpg",
+            "http://peartube.ipc/v1/discover/thumb/0123456789abcdef0123",
+            "http://0.0.0.0/avatar.jpg",
+            "http://[::1]:8174/avatar.jpg",
+            "http://[::ffff:127.0.0.1]/avatar.jpg",
+        ] {
+            assert_eq!(normalize_creator_avatar_url(rejected), "", "{rejected}");
+        }
+        assert_eq!(normalize_creator_avatar_url("  "), "");
+    }
+
+    #[test]
+    fn follow_creator_keeps_external_avatar_and_drops_proxy_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let added = rt
+            .block_on(host.follow_creator(json!({
+                "source": "youtube",
+                "channelId": "UCSJ4gkVC6NrvII8umztf0Ow",
+                "url": "https://www.youtube.com/channel/UCSJ4gkVC6NrvII8umztf0Ow",
+                "name": "Lofi Girl",
+                "avatarUrl": "//yt3.ggpht.com/avatar=s88"
+            })))
+            .expect("follow");
+        assert_eq!(
+            added["creator"]["avatarUrl"],
+            "https://yt3.ggpht.com/avatar=s88"
+        );
+        assert!(
+            added["creator"]["avatar"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("/v1/discover/thumb/")
+        );
+
+        let dropped = rt
+            .block_on(host.follow_creator(json!({
+                "source": "youtube",
+                "channelId": "UCWRONG00000000000000000",
+                "url": "https://www.youtube.com/channel/UCWRONG00000000000000000",
+                "name": "Other Channel",
+                "avatarUrl": "/v1/discover/thumb/0123456789abcdef0123"
+            })))
+            .expect("follow");
+        assert_eq!(dropped["creator"]["avatarUrl"], "");
+        let listed = host.list_creators();
+        let creators = listed["creators"].as_array().expect("creators");
+        let lofi = creators
+            .iter()
+            .find(|c| c["id"] == "youtube:UCSJ4gkVC6NrvII8umztf0Ow")
+            .expect("saved creator");
+        assert_eq!(lofi["avatarUrl"], "https://yt3.ggpht.com/avatar=s88");
     }
 
     #[test]
