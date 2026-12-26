@@ -33,7 +33,7 @@ The JS relay stays at `ghcr.io/ayooooo123/peartube-relay`.
 | Tag | Moves |
 | --- | --- |
 | `sha-<commit>` | never to another commit: use it to pin a relay or roll it back |
-| `main`, `latest` | to the newest `main` commit, once its tests pass |
+| `main`, `latest` | only when a person runs the "Promote relay image" workflow with a commit |
 
 ```sh
 podman pull ghcr.io/ayooooo123/peartube-relay-rs:latest
