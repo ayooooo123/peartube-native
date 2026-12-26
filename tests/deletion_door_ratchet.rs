@@ -177,18 +177,6 @@ fn call_after(t: &str, needle: &str) -> bool {
 
 /// The argument list of a call to `name` in `t`, with nested parentheses skipped. The
 /// parentheses are balanced rather than stopped at the first `)`, so `keep_copy(key.as_str(),
-/// The argument list of a call whose `(` follows immediately, when the list is balanced. Written
-/// without a let chain so the file also builds under edition 2021.
-fn args_of(after: &str) -> Option<&str> {
-    let open = after.find('(')?;
-    if !after.get(..open).is_some_and(|gap| gap.trim().is_empty()) {
-        return None;
-    }
-    let args = after.get(open + 1..)?;
-    let end = matching_close(args)?;
-    Some(&args[..end])
-}
-
 /// false)` reads its second argument and not the `)` of `as_str()`.
 fn call_args<'a>(t: &'a str, name: &str) -> Option<&'a str> {
     let mut base = 0usize;
@@ -203,6 +191,18 @@ fn call_args<'a>(t: &'a str, name: &str) -> Option<&'a str> {
         base = at + name.len();
     }
     None
+}
+
+/// The argument list of a call whose `(` follows immediately, when the list is balanced. Written
+/// without a let chain so the file also builds under edition 2021.
+fn args_of(after: &str) -> Option<&str> {
+    let open = after.find('(')?;
+    if !after.get(..open).is_some_and(|gap| gap.trim().is_empty()) {
+        return None;
+    }
+    let args = after.get(open + 1..)?;
+    let end = matching_close(args)?;
+    Some(&args[..end])
 }
 
 /// The index of the `)` that closes an argument list, skipping nested parentheses.
