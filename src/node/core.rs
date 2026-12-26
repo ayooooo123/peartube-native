@@ -2407,21 +2407,22 @@ async fn open_node(
     Ok(node)
 }
 
-/// Startup and same-process unlock use the same writer decision, init and replication.
-async fn activate_primary(
+async fn boot_primary<'a>(
     shared: &Arc<Shared>,
-    channel: &Arc<Channel>,
+    channel: &'a Channel,
+    primary: &str,
     target: Option<[u8; 32]>,
     joining: bool,
-    explicit: bool,
-    no_sources: bool,
-) -> Result<(), NodeError> {
-    let primary = channel.primary_key();
-    let guest = channel.is_guest();
+) -> Result<(&'a Arc<autobee::Autobee>, bool), NodeError> {
+    // Only a deferred unlock can retry here. Keep its writer and replication
+    // registration if opening succeeded but settling the channel failed.
+    if let Some(auto) = channel.auto() {
+        return Ok((auto, channel.created_here()));
+    }
     let (created_here, signer) = if target.is_some() {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        founder::decide_channel_founder(shared.storage.store(), identity, &primary, joining).await?
+        founder::decide_channel_founder(shared.storage.store(), identity, primary, joining).await?
     } else {
         (false, None)
     };
@@ -2433,7 +2434,7 @@ async fn activate_primary(
         .boot(
             open_key,
             signer,
-            primary_apply(shared, &primary),
+            primary_apply(shared, primary),
             replication.wakeup_for(&scope),
         )
         .await?;
@@ -2442,7 +2443,21 @@ async fn activate_primary(
     replication.register_bee(&scope, auto.clone()).await;
     shared.watch_core_anomalies(auto.bootstrap.core());
     shared.watch_core_anomalies(&auto.local);
+    Ok((auto, founding))
+}
 
+/// Startup and same-process unlock use the same writer decision, init and replication.
+async fn activate_primary(
+    shared: &Arc<Shared>,
+    channel: &Arc<Channel>,
+    target: Option<[u8; 32]>,
+    joining: bool,
+    explicit: bool,
+    no_sources: bool,
+) -> Result<(), NodeError> {
+    let primary = channel.primary_key();
+    let guest = channel.is_guest();
+    let (auto, founding) = boot_primary(shared, channel, &primary, target, joining).await?;
     let genesis = !guest && channel.signs_genesis();
     if founding && genesis {
         founder::record_creator(auto).await?;
@@ -2477,6 +2492,10 @@ async fn activate_primary(
             op.insert("owner".to_owned(), Value::String(owner));
         }
         op.insert("epoch".to_owned(), json!(1));
+        #[cfg(test)]
+        if lock(&tests::FAIL_INIT_APPEND).remove(&primary) {
+            return Err(NodeError("injected init failure".into()));
+        }
         channel.append(Value::Object(op)).await?;
     }
     if !guest && !channel.records().await.is_empty() {
@@ -2484,7 +2503,7 @@ async fn activate_primary(
     }
     if !guest
         && (explicit
-            || open_key.is_some()
+            || (!founding && target.is_some())
             || no_sources
             || channel.local_length() > 1
             || channel.has_entries())
@@ -4117,7 +4136,7 @@ impl Node for CoreNode {
             res
         };
         let channel = self.channel();
-        let deferred = channel.auto().is_none();
+        let deferred = !self.channel_ready();
         if deferred {
             if self.inner.closing.load(Ordering::Acquire) {
                 return Err("Node closing".into());
@@ -5066,6 +5085,47 @@ mod tests {
             .expect("next node");
         assert_eq!(next.status().await.writer, first_channel);
         next.close().await.expect("close");
+    }
+
+    pub(super) static FAIL_INIT_APPEND: std::sync::LazyLock<Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unlock_retries_channel_readiness_after_a_failed_init() {
+        let dir = tempfile::tempdir().expect("folder");
+        let guest = create_node(offline(dir.path(), json!({ "guest": true })))
+            .await
+            .expect("guest");
+        let key = guest
+            .setup_vault(json!({ "rawKeyHex": "5a".repeat(32) }))
+            .await
+            .expect("setup")
+            .vmk_hex;
+        guest.close().await.expect("close guest");
+        let node = create_node(offline(dir.path(), json!({})))
+            .await
+            .expect("locked");
+        let channel = node.channel();
+        let unlocks = node.on_vault_unlock();
+        lock(&FAIL_INIT_APPEND).insert(channel.primary_key());
+        let creds = json!({ "vmkHex": key });
+        let failure = node
+            .unlock_vault(creds.clone())
+            .await
+            .expect_err("failed init");
+        assert_eq!(failure, "injected init failure");
+        let booted = channel.auto().expect("booted");
+        assert!(!node.channel_ready());
+        assert!(!unlocks.has_changed().expect("subscribed"));
+        node.unlock_vault(creds).await.expect("retry");
+        assert!(
+            node.channel_ready(),
+            "mirror startup still waiting after retry"
+        );
+        assert!(unlocks.has_changed().expect("subscribed"));
+        assert!(Arc::ptr_eq(booted, channel.auto().expect("same channel")));
+        assert_eq!(channel.local_length(), 1, "one init");
+        node.close().await.expect("close");
     }
 
     /// Both write orders have shipped. A legacy store proves creation by its creator
