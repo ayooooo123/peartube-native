@@ -107,6 +107,8 @@ struct ChannelState {
     primary: [u8; 32],
     ops: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     has_entries: AtomicBool,
+    /// No view block is on disk, so a start can read no entry.
+    unreadable: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -173,6 +175,12 @@ impl ChannelView for TestChannel {
     fn entries(&self) -> SendFuture<'_, Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error>> {
         let entries = lock(&self.0.ops).clone();
         Box::pin(async move { Ok(entries) })
+    }
+    fn readable_entries(&self) -> SendFuture<'_, Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error>> {
+        if self.0.unreadable.load(Ordering::Acquire) {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        self.entries()
     }
     fn append<'a>(&'a self, op: &Value) -> SendFuture<'a, Result<(), Self::Error>> {
         self.push(op);
@@ -1955,6 +1963,77 @@ async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
     );
     // The ledger forgets the cleared core and keeps reporting the owned one.
     assert_eq!(h.blobs.owned(&owned_key).map(|m| m.length), Some(1));
+}
+
+/// After a start that could not read the channel view, a file this device wrote is in neither the
+/// owned nor the kept list. A full clear must still keep it: no other device may have a copy.
+#[tokio::test]
+async fn a_full_clear_keeps_an_own_file_that_a_short_start_did_not_list() {
+    const BLOCKS: u64 = 3;
+    let primary = [0x95; 32];
+    let h = harness(primary, [0x96; 32], 1_000_000).await;
+    let put = h
+        .blobs
+        .put(
+            put_meta("youtube:own", "Own", "video:own"),
+            BufferSource::new(data(BLOCKS as usize * BLOCK)),
+        )
+        .await
+        .expect("put");
+    let own = unhex32(&put.blobs);
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer = Corestore::open(writer_dir.path()).expect("writer store");
+    let cached = replicate_core(&writer, &h.store, "cached", &[data(64 * 1024)]).await;
+    writer.close().await;
+    let Harness {
+        _dir: dir,
+        store,
+        channel,
+        blobs,
+        ..
+    } = h;
+    drop(blobs);
+    store.close().await;
+    drop(store);
+
+    // An intact list that names neither file.
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!(["ef".repeat(32)]).to_string(),
+    )
+    .expect("kept list");
+    channel.0.unreadable.store(true, Ordering::Release);
+    let store = Corestore::open_with_primary_key(dir.path(), primary).expect("reopen");
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        channel,
+        TestSwarm::default(),
+        TestHost::new(2_000_000, false),
+        false,
+    )
+    .await
+    .expect("blobs");
+    // Playback puts both cores in the set that a full clear goes through.
+    blobs.blob_core(&own).await.expect("own core");
+    blobs.blob_core(&cached).await.expect("cached core");
+    assert!(!blobs.is_owned_blob(&own), "the short start lists no file");
+    assert!(!blobs.is_held(&own), "no other rule protects the file");
+
+    blobs.clear_cache(None, None).await.expect("clear");
+
+    let own = store.get(StoreGetOptions::key(own)).await.expect("own");
+    let cached = store
+        .get(StoreGetOptions::key(cached))
+        .await
+        .expect("cached");
+    assert_eq!(own.length(), BLOCKS);
+    assert_eq!(
+        own.core().count_local(0, BLOCKS),
+        BLOCKS,
+        "the own file lost blocks"
+    );
+    assert!(!cached.has(0), "the clear removed the cached file");
 }
 
 // ---------------------------------------------------------------------------------------------
