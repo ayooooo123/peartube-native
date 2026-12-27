@@ -908,20 +908,31 @@ impl HiverelaySeeder {
                     if inner.closed.load(Ordering::SeqCst) {
                         break;
                     }
-                    HiverelaySeeder(inner.clone()).open_seed(&pair_conn, &pair_mux, remote);
+                    // The mux asks only when no local open waits for an answer. `opening` can still
+                    // name an open that the relay refused before it had its seed plugin: another
+                    // task reads that refusal, maybe later than this. To stop here then would leave
+                    // the relay without a channel, and it would count as a viewer.
+                    HiverelaySeeder(inner.clone()).open_channel(&pair_conn, &pair_mux, remote);
                     drop(request);
                 }
             });
         }
-        self.open_seed(&shared, &mux, remote);
+        let first = self
+            .0
+            .opening
+            .lock()
+            .expect("opening")
+            .insert(shared.as_ref().id());
+        if first {
+            self.open_channel(&shared, &mux, remote);
+        }
     }
 
-    fn open_seed(&self, conn: &Arc<dyn Connection>, mux: &Mux, remote: [u8; 32]) {
-        if self.closed() || conn.destroyed() || mux.is_opened(PROTOCOL, None) {
-            return;
-        }
+    /// Opens the seed channel, unless the connection has one.
+    fn open_channel(&self, conn: &Arc<dyn Connection>, mux: &Mux, remote: [u8; 32]) {
         let conn_id = conn.as_ref().id();
-        if !self.0.opening.lock().expect("opening").insert(conn_id) {
+        if self.closed() || conn.destroyed() || mux.is_opened(PROTOCOL, None) {
+            self.0.opening.lock().expect("opening").remove(&conn_id);
             return;
         }
         let Some(mut channel) = super::open_channel(mux) else {
@@ -1756,6 +1767,56 @@ mod tests {
         detach();
         server.abort();
         node.close().await.expect("close");
+    }
+
+    /// The relay refuses the first open, because it has no seed plugin yet, and then opens the
+    /// channel itself. Two tasks read the refusal and the open, in either order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_that_refuses_the_first_open_still_gets_its_channel() {
+        const CONNECTIONS: usize = 2_000;
+        let dir = tempfile::tempdir().expect("dir");
+        let node = publishing_node(dir.path()).await;
+        let (traffic, detach) = node.traffic_gate(0.0);
+        let seeder = HiverelaySeeder::new(
+            node.clone(),
+            traffic.clone(),
+            HiverelayConfig::default(),
+            None,
+        );
+        let mut relays = Vec::with_capacity(CONNECTIONS);
+        for n in 0..CONNECTIONS {
+            let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+            let info = protomux::StreamInfo {
+                is_initiator: true,
+                ..Default::default()
+            };
+            let relay = Mux::new(br, bw, protomux::StreamInfo::default());
+            relay.ready();
+            let mut peer = [7u8; 32];
+            peer[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            let conn = ConnectionHandle::for_test(peer, Mux::new(ar, aw, info), false, Vec::new());
+            seeder.attach(conn);
+            // From before the refusal to well after it.
+            let at = std::time::Instant::now();
+            while at.elapsed() < Duration::from_micros(n as u64 % 100) {
+                tokio::task::yield_now().await;
+            }
+            let channel = super::super::open_channel(&relay).expect("the relay opens");
+            relays.push((relay, channel));
+        }
+        let at = std::time::Instant::now();
+        while traffic.info().bulk_peers < CONNECTIONS && at.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            traffic.info().bulk_peers,
+            CONNECTIONS,
+            "every relay has a seed channel"
+        );
+        drop(relays);
+        seeder.stop().await;
+        detach();
+        node.close().await.expect("closes");
     }
 
     /// A relay that denied a core is not offered it again for `DENY_RETRY_MS`; other relays and
