@@ -483,7 +483,11 @@ impl HiverelaySeeder {
             let Some(pair) = writer_publisher(&inner.node) else {
                 return false;
             };
-            let _ = inner.publisher.set(pair);
+            // One key for the seeder's life, as in the app. The hook leaves the list once it has
+            // set the key, so a second key is a fault: the first one stays.
+            if inner.publisher.set(pair).is_err() {
+                eprintln!("hiverelay: refused a second publisher key");
+            }
             true
         });
         seeder.ensure_swarm_wiring();

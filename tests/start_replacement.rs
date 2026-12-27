@@ -266,10 +266,8 @@ impl Device {
             cast: native.cast,
         };
         let (tx, lines) = mpsc::channel();
-        let backend = Backend::spawn_with(json!({}), adapters, move |line| {
-            let _ = tx.send(line);
-        })
-        .expect("the backend starts");
+        let backend =
+            Backend::spawn_with(json!({}), adapters, forward(tx)).expect("the backend starts");
         Engine {
             backend,
             lines,
@@ -281,15 +279,22 @@ impl Device {
     /// A backend wired like the app's: the real loopback API starts, so a start can succeed.
     fn accepting(&self) -> Engine {
         let (tx, lines) = mpsc::channel();
-        let backend = Backend::spawn_with(json!({}), native_adapters(0), move |line| {
-            let _ = tx.send(line);
-        })
-        .expect("the backend starts");
+        let backend = Backend::spawn_with(json!({}), native_adapters(0), forward(tx))
+            .expect("the backend starts");
         Engine {
             backend,
             lines,
             next: 0,
             node_dir: self.node_dir(),
+        }
+    }
+}
+
+/// Passes the backend's lines to the test. A line can come after the test dropped its engine.
+fn forward(tx: mpsc::Sender<String>) -> impl Fn(String) + Send + 'static {
+    move |line| {
+        if tx.send(line).is_err() {
+            eprintln!("the backend wrote a line after the test ended");
         }
     }
 }
@@ -335,7 +340,7 @@ impl Engine {
     }
 
     fn close(self) {
-        let _ = self.backend.shutdown();
+        assert!(self.backend.shutdown(), "the backend stops in time");
     }
 }
 
@@ -484,7 +489,7 @@ async fn a_competing_writer_leaves_both_files_and_reports_account_rollback_faile
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_start_keeps_the_new_account() {
     let device = Device::new();
-    let _ = found_a(&device.node_dir()).await;
+    found_a(&device.node_dir()).await;
     let b: Identity = derive_identity(B_WORDS).expect("B's words");
 
     let mut app = device.accepting();

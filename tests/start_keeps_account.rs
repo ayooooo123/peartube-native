@@ -77,8 +77,8 @@ fn a_clean_restart_keeps_the_account() {
 fn engine_child() {
     let backend = Backend::spawn(json!({ "apiPort": 0 }), |line| {
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(line.as_bytes());
-        let _ = out.flush();
+        out.write_all(line.as_bytes()).expect("the test reads");
+        out.flush().expect("the test reads");
     })
     .expect("backend starts");
     for line in std::io::stdin().lock().lines() {
@@ -158,20 +158,22 @@ impl Engine {
     }
 
     fn kill(mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        self.process.kill().expect("kill the engine");
+        self.process.wait().expect("the engine's exit");
     }
 
     fn close(mut self) {
         self.stdin = None;
-        let _ = self.process.wait();
+        self.process.wait().expect("the engine's exit");
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        // No panic here: a failed test may be unwinding.
+        if let Err(error) = self.process.kill().and_then(|()| self.process.wait()) {
+            eprintln!("the engine may still run: {error}");
+        }
     }
 }
 
@@ -213,7 +215,10 @@ impl Device {
                 // The test harness prints lines of its own.
                 let Some(at) = line.find('{') else { continue };
                 if let Ok(value) = serde_json::from_str(&line[at..]) {
-                    let _ = tx.send(value);
+                    // The test has dropped its engine, so nobody reads further.
+                    if tx.send(value).is_err() {
+                        break;
+                    }
                 }
             }
         });
