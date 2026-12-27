@@ -55,7 +55,7 @@ const node = {
   close: async () => {}
 }
 
-export async function createNode (options) {
+export async function createNode (options, finishStart = null) {
   node.options = options
-  return node
+  return finishStart ? finishStart(node) : node
 }

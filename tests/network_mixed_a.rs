@@ -765,7 +765,7 @@ fn rust_acquire_before_first_sync_survives_a_restart() {
     let mnemonic = peartube_native::mnemonic::generate_mnemonic(12);
     let _a = js.call(
         "node",
-        json!({"name": "a", "bootstrap": bootstrap, "mnemonic": mnemonic}),
+        json!({"name": "a", "bootstrap": bootstrap, "mnemonic": mnemonic, "found": true}),
     );
 
     let storage = tempdir("restart-rust");
@@ -844,7 +844,7 @@ fn js_acquire_before_first_sync_survives_a_restart() {
     let mnemonic = peartube_native::mnemonic::generate_mnemonic(12);
     let a = js.call(
         "node",
-        json!({"name": "a", "bootstrap": bootstrap, "mnemonic": mnemonic}),
+        json!({"name": "a", "bootstrap": bootstrap, "mnemonic": mnemonic, "found": true}),
     );
 
     let dir = tempdir("restart-js");
