@@ -31,6 +31,16 @@ use crate::protocol::{clean_text, decode_op, hex_encode, is_hex64, is_system_vie
 
 /// A read waits at most this long for the view to apply (channel.js `applied`).
 const APPLIED_TIMEOUT: Duration = Duration::from_secs(1);
+/// `VIEW_READ_TIMEOUT_MS`: how long one view read may wait for a block.
+const VIEW_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `isViewUnavailable`: the block is not on disk and no peer served it in time.
+fn is_view_unavailable(error: &hyperbee::Error) -> bool {
+    matches!(
+        error,
+        hyperbee::Error::BlockNotAvailable | hyperbee::Error::Core(hypercore::CoreError::Timeout)
+    )
+}
 
 async fn bounded_update<E: std::fmt::Display>(
     limit: Duration,
@@ -999,7 +1009,7 @@ impl Channel {
         let Some(view) = self.view() else {
             return 1;
         };
-        match tokio::time::timeout(Duration::from_secs(5), view.get(b"meta/epoch")).await {
+        match tokio::time::timeout(VIEW_READ_TIMEOUT, view.get(b"meta/epoch")).await {
             Ok(Ok(Some(entry))) => {
                 let text = String::from_utf8_lossy(&entry.value);
                 let parsed = text.trim().parse::<u64>().unwrap_or(1);
@@ -1011,12 +1021,7 @@ impl Channel {
 
     /// Raw bytes for `key` under a timeout so sparse reads never hang.
     pub async fn view_get_raw_timeout(&self, key: &[u8]) -> Option<Bytes> {
-        Self::read_timeout(self.view()?, key).await
-    }
-
-    // Startup checks for the raw owner key, not a JSON channel operation.
-    pub(super) async fn read_timeout(view: &Bee, key: &[u8]) -> Option<Bytes> {
-        match tokio::time::timeout(Duration::from_secs(5), view.get(key)).await {
+        match tokio::time::timeout(VIEW_READ_TIMEOUT, self.view()?.get(key)).await {
             Ok(Ok(Some(entry))) => Some(entry.value),
             _ => None,
         }
@@ -1630,17 +1635,43 @@ impl Channel {
         }
     }
 
-    /// The view's decoded announce/source records.
-    pub(super) async fn has_boot_records(auto: &Autobee) -> bool {
-        let mut stream = auto.view.view().range(RangeOptions::default());
-        while let Ok(Some(entry)) = stream.next().await {
-            if !is_system_view_key(&String::from_utf8_lossy(&entry.key))
-                && decode_op(entry.value).is_some()
-            {
-                return true;
+    /// `hasPersistedEntries`: whether the view shows a record. The node reads this before its
+    /// network exists, so a block that is not on disk ends the read. False is then "none seen",
+    /// never proof of an empty channel.
+    pub(super) async fn has_boot_records(auto: &Autobee) -> Result<bool, ChannelError> {
+        let read = hyperbee::ReadOptions {
+            timeout: Some(VIEW_READ_TIMEOUT),
+            ..Default::default()
+        };
+        let mut stream = auto
+            .view
+            .view()
+            .range_with_options(RangeOptions::default(), read);
+        loop {
+            match stream.next().await {
+                Ok(Some(entry)) => {
+                    if !is_system_view_key(&String::from_utf8_lossy(&entry.key))
+                        && decode_op(entry.value).is_some()
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(None) => return Ok(false),
+                Err(error) if is_view_unavailable(&error) => return Ok(false),
+                Err(error) => return Err(error.into()),
             }
         }
-        false
+    }
+
+    /// Whether the view proves that the channel has no owner record. A record that cannot be read
+    /// in time counts as present, as in the app: the founder must not write a second one.
+    pub(super) async fn lacks_owner(auto: &Autobee) -> Result<bool, ChannelError> {
+        let read = auto.view.view().get(b"meta/owner");
+        match tokio::time::timeout(VIEW_READ_TIMEOUT, read).await {
+            Err(_) => Ok(false),
+            Ok(Err(error)) if is_view_unavailable(&error) => Ok(false),
+            Ok(owner) => Ok(owner?.is_none()),
+        }
     }
 
     /// `await (isWorklet ? applied(channel) : channel.update())` when the primary is in use.

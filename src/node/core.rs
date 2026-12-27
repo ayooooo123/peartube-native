@@ -878,12 +878,7 @@ async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Resu
         .await
         .as_ref()
         .is_some_and(|identity| identity.founded_key() == primary);
-    if auto.writable()
-        && founded_here
-        && Channel::read_timeout(auto.view.view(), b"meta/owner")
-            .await
-            .is_none()
-    {
+    if auto.writable() && founded_here && Channel::lacks_owner(auto).await? {
         let owner = lock(&shared.vault)
             .as_ref()
             .map(|vault| vault.owner_public_key.clone());
@@ -2524,9 +2519,6 @@ async fn activate_primary(
         }
         channel.append_on(auto, Value::Object(op)).await?;
     }
-    if !guest && Channel::has_boot_records(auto).await {
-        channel.mark_has_entries();
-    }
     if !guest
         && (explicit
             || (!founding && target.is_some())
@@ -2537,8 +2529,12 @@ async fn activate_primary(
         channel.mark_use_primary();
     }
     channel.prime(auto).await;
-    if !guest && !channel.has_entries() && Channel::has_boot_records(auto).await {
+    if !guest && Channel::has_boot_records(auto).await? {
         channel.mark_has_entries();
+        if !channel.use_primary() {
+            channel.mark_use_primary();
+            channel.prime(auto).await;
+        }
     }
     if !guest {
         ensure_owner_and_claim(shared, channel).await?;
