@@ -61,6 +61,8 @@ async fn open(dir: &Path, phrase: &str, bootstrap: &Value, join: bool) -> Arc<Co
         "storage": dir.display().to_string(),
         "mnemonic": phrase,
         "join": join,
+        // Words alone never make a device the creator, and only a creator admits the others.
+        "found": !join,
         "bootstrap": bootstrap,
     });
     tokio::time::timeout(WAIT, create_node(options))
