@@ -89,7 +89,7 @@ struct Rig {
     channel: String,
     owner: Arc<CoreNode>,
     tv_dir: tempfile::TempDir,
-    _owner_dir: tempfile::TempDir,
+    owner_dir: tempfile::TempDir,
     _udx: libudx::UdxRuntime,
 }
 
@@ -111,7 +111,7 @@ impl Rig {
             bootstrap,
             owner,
             tv_dir: tempfile::tempdir().expect("tv dir"),
-            _owner_dir: owner_dir,
+            owner_dir,
             _udx: udx,
         }
     }
@@ -205,4 +205,221 @@ async fn a_whole_copy_starts_every_time_without_a_peer() {
         assert_eq!(rows(&node).await, RECORDS, "{label}");
         close(node).await;
     }
+}
+
+/// An update can hold the system lock while it waits for a block. A peer sends that block only if
+/// its core is registered, so the registration cannot wait for the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_system_lock_does_not_hold_the_registration_of_its_cores() {
+    let rig = Rig::new().await;
+    let tv = rig.link().await;
+    let auto = tv.channel().auto().expect("open").clone();
+    tokio::time::timeout(WAIT, async {
+        while !tv.channel().writable() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the owner admits the device");
+    // Its own entry gives the device its own system core, which names the owner's core.
+    tokio::time::timeout(WAIT, tv.append(announce(RECORDS)))
+        .await
+        .expect("the device writes in time")
+        .expect("announce");
+
+    let (system, cores) = tokio::time::timeout(WAIT, async {
+        loop {
+            let system = auto.system.lock().await;
+            let cores = system.bee.cores(false).await.expect("the list reads");
+            let saved = auto.local.user_data("autobee/head").expect("user data");
+            let saved = saved.map(|head| {
+                autobee::encoding::decode_boot_record(head)
+                    .expect("a boot record")
+                    .key
+            });
+            if cores.iter().any(|key| *key != system.bee.key()) && saved == Some(system.bee.key()) {
+                break (system, cores);
+            }
+            drop(system);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the saved system head names a second core");
+
+    let scope = "bucket:held-lock";
+    let replication = tv.replication();
+    replication.register_bee(scope, auto.clone()).await;
+    let registered = tokio::time::timeout(Duration::from_secs(10), async {
+        while !cores.iter().chain([&system.bee.key()]).all(|key| {
+            replication
+                .scopes_for_discovery(&hypercore::crypto::discovery_key(key))
+                .iter()
+                .any(|name| name == scope)
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        registered.is_ok(),
+        "the registration waits for the system lock"
+    );
+    drop(system);
+    drop(auto);
+    close(tv).await;
+    close(rig.owner.clone()).await;
+}
+
+/// Two muxes that are connected in memory.
+fn muxes() -> (protomux::Mux, protomux::Mux) {
+    let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+    let info = |is_initiator| protomux::StreamInfo {
+        is_initiator,
+        handshake_hash: Some([7; 64]),
+        remote_public_key: None,
+    };
+    (
+        protomux::Mux::new(ar, aw, info(true)),
+        protomux::Mux::new(br, bw, info(false)),
+    )
+}
+
+/// Tells the closed store in `to` the length that the closed store in `from` has for `key`, and
+/// sends no block.
+async fn tell_length(from: &Path, to: &Path, key: [u8; 32]) {
+    let from = Corestore::open(&from.join("corestore")).expect("owner store");
+    let to = Corestore::open(&to.join("corestore")).expect("device store");
+    let (ma, mb) = muxes();
+    let a = from.get(GetOptions::key(key)).await.expect("owner core");
+    let b = to.get(GetOptions::key(key)).await.expect("device core");
+    assert!(b.length() < a.length(), "the owner's core grew");
+    from.replicate(&ma);
+    to.replicate(&mb);
+    tokio::time::timeout(WAIT, async {
+        while b.length() < a.length() {
+            // An update that finds no peer yet is tried again until `WAIT`.
+            let _ = b.core().update(Some(Duration::from_secs(1))).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the device learns the length");
+    assert!(!b.core().has(b.length() - 1), "the last block is missing");
+    drop((a, b));
+    ma.destroy();
+    mb.destroy();
+    tokio::time::timeout(WAIT, async { tokio::join!(from.close(), to.close()) })
+        .await
+        .expect("the stores close");
+}
+
+/// A device can hear of a new length and lose the peer before the block comes. The start must not
+/// wait for that block, and the block must still come when the peer is back.
+async fn a_length_without_its_block(grown: &str) {
+    const NEW: u64 = 3;
+    let rig = Rig::new().await;
+    let tv = rig.link().await;
+    let view = view_key(&tv);
+    let system = {
+        let auto = tv.channel().auto().expect("open").clone();
+        auto.system.lock().await.bee.key()
+    };
+    close(rig.owner.clone()).await;
+    close(tv).await;
+
+    let owner = || {
+        open(json!({
+            "storage": rig.owner_dir.path(), "tracker": rig.channel, "mnemonic": PHRASE,
+            "bootstrap": rig.bootstrap,
+        }))
+    };
+    let away = owner().await;
+    for i in RECORDS..RECORDS + NEW {
+        tokio::time::timeout(WAIT, away.append(announce(i)))
+            .await
+            .expect("the owner writes in time")
+            .expect("announce");
+    }
+    close(away).await;
+    let key = if grown == "system" { system } else { view };
+    tell_length(rig.owner_dir.path(), rig.tv_dir.path(), key).await;
+
+    let node = rig.restart(&format!("{grown} length only"), true).await;
+    assert!(
+        node.is_some(),
+        "{grown}: the start waits for a peer after {START:?}"
+    );
+    // What two updates do. Both must still wait for the block when the node closes.
+    let node = node.expect("checked");
+    let auto = node.channel().auto().expect("open").clone();
+    let updates = [(); 2].map(|()| {
+        let (replication, auto) = (node.replication().clone(), auto.clone());
+        let scope = format!("channel:{}", rig.channel);
+        tokio::spawn(async move { replication.sync_bee_cores(&scope, &auto).await })
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        updates.iter().all(|update| !update.is_finished()),
+        "{grown}: no read waits, so this close proves nothing"
+    );
+    let free = async || {
+        tokio::time::timeout(Duration::from_secs(5), auto.system.lock())
+            .await
+            .is_ok()
+    };
+    assert!(free().await, "{grown}: sync_bee_cores waits with the lock");
+    // A cache clear and the storage page ask which cores belong to the channel.
+    let discs = tokio::spawn({
+        let node = node.clone();
+        async move { node.channel().known_system_discs().await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !discs.is_finished(),
+        "{grown}: the core search reads a list"
+    );
+    assert!(
+        free().await,
+        "{grown}: known_system_discs waits with the lock"
+    );
+    discs.abort();
+    let _ = discs.await;
+    drop(auto);
+    eprintln!("STEP {grown}: close while reads wait");
+    close(node).await;
+    for update in updates {
+        tokio::time::timeout(WAIT, update)
+            .await
+            .expect("the close ends a waiting read")
+            .expect("the read does not panic");
+    }
+    eprintln!("STEP {grown}: open again");
+
+    let node = rig
+        .restart(&format!("{grown} length only, reopened"), true)
+        .await;
+    let node = node.expect("the store opens again after the close");
+    eprintln!("STEP {grown}: the owner is back");
+    let back = owner().await;
+    node.join_peer(&back.peer_key(), false).await;
+    tokio::time::timeout(WAIT, async {
+        while rows(&node).await < RECORDS + NEW {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the missing records come when the owner is back");
+    close(node).await;
+    close(back).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_system_length_without_its_block_does_not_hold_the_next_start() {
+    a_length_without_its_block("system").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_length_without_its_block_does_not_hold_the_next_start() {
+    a_length_without_its_block("view").await;
 }

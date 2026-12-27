@@ -525,9 +525,10 @@ pub(crate) async fn collect_autobee_discs(bee: &Arc<Autobee>, out: &mut HashSet<
     out.insert(*bee.bootstrap.discovery_key());
     out.insert(*bee.local.discovery_key());
     {
-        let system = bee.system.lock().await;
-        out.insert(hypercore::crypto::discovery_key(&system.bee.key()));
-        if let Ok(cores) = system.bee.cores(false).await {
+        // The read can wait for a peer, and the updates of the bee need the lock.
+        let system = bee.system.lock().await.bee.clone();
+        out.insert(hypercore::crypto::discovery_key(&system.key()));
+        if let Ok(cores) = system.cores(false).await {
             for key in cores {
                 out.insert(hypercore::crypto::discovery_key(&key));
             }
