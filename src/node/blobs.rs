@@ -440,6 +440,11 @@ pub trait ChannelView: Send + Sync {
     fn update(&self) -> SendFuture<'_, Result<(), Self::Error>>;
     /// `channel.view.createReadStream()`: every view key and value, newest first.
     fn entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>>;
+    /// `entries()` for a start: it ends at the first block that is not on disk and that no peer
+    /// serves in time. The list can be short, so never read an absent entry as a removed one.
+    fn readable_entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
+        self.entries()
+    }
     fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>>;
     fn mark_has_entries(&self);
     fn sync_writer_cores(&self) -> SendFuture<'_, ()>;
@@ -2627,7 +2632,7 @@ where
         let mut candidates: Vec<[u8; 32]> = Vec::new();
         let mut seen = HashSet::new();
         for (raw_key, value) in channel
-            .entries()
+            .readable_entries()
             .await
             .map_err(|e| BlobsError::Channel(e.to_string()))?
         {

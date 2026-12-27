@@ -987,12 +987,39 @@ impl Channel {
         Self::read_prefix(view, prefix).await
     }
 
+    /// A view read that waits at most [`VIEW_READ_TIMEOUT`] for each block.
+    fn bounded_range(view: &Bee, range: RangeOptions) -> hyperbee::RangeStream {
+        let read = hyperbee::ReadOptions {
+            timeout: Some(VIEW_READ_TIMEOUT),
+            ..Default::default()
+        };
+        view.range_with_options(range, read)
+    }
+
+    /// The blob store's `readable_entries`.
+    async fn readable_entries(&self) -> Result<ViewEntries, ChannelError> {
+        let Some(view) = self.view() else {
+            return Ok(Vec::new());
+        };
+        let mut stream = Self::bounded_range(view, RangeOptions::default());
+        let mut out = Vec::new();
+        loop {
+            match stream.next().await {
+                Ok(Some(entry)) => out.push((entry.key.to_vec(), entry.value.to_vec())),
+                Ok(None) => return Ok(out),
+                Err(error) if is_view_unavailable(&error) => return Ok(out),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     async fn read_prefix(view: &Bee, prefix: &str) -> Result<Vec<(String, Bytes)>, ChannelError> {
-        let mut stream = view.range(RangeOptions {
+        let range = RangeOptions {
             gte: Some(Bytes::from(prefix.as_bytes().to_vec())),
             lt: Some(Bytes::from([prefix.as_bytes(), &[0xff]].concat())),
             ..RangeOptions::default()
-        });
+        };
+        let mut stream = Self::bounded_range(view, range);
         let mut out = Vec::new();
         while let Some(entry) = stream.next().await? {
             out.push((
@@ -1639,14 +1666,7 @@ impl Channel {
     /// network exists, so a block that is not on disk ends the read. False is then "none seen",
     /// never proof of an empty channel.
     pub(super) async fn has_boot_records(auto: &Autobee) -> Result<bool, ChannelError> {
-        let read = hyperbee::ReadOptions {
-            timeout: Some(VIEW_READ_TIMEOUT),
-            ..Default::default()
-        };
-        let mut stream = auto
-            .view
-            .view()
-            .range_with_options(RangeOptions::default(), read);
+        let mut stream = Self::bounded_range(auto.view.view(), RangeOptions::default());
         loop {
             match stream.next().await {
                 Ok(Some(entry)) => {
@@ -1789,6 +1809,10 @@ impl ChannelView for Arc<Channel> {
         })
     }
 
+    fn readable_entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
+        Box::pin(Channel::readable_entries(self))
+    }
+
     fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>> {
         let op = op.clone();
         Box::pin(async move { Channel::append(self, op).await })
@@ -1846,6 +1870,10 @@ impl ChannelView for Channel {
             }
             Ok(out)
         })
+    }
+
+    fn readable_entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
+        Box::pin(Channel::readable_entries(self))
     }
 
     fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>> {

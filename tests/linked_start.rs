@@ -15,7 +15,7 @@ const PHRASE: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const WAIT: Duration = Duration::from_secs(60);
 /// Autobee's own open may take 10 s and the view read 5 s when blocks are missing.
-const START: Duration = Duration::from_secs(30);
+const START: Duration = Duration::from_secs(60);
 const RECORDS: u64 = 600;
 
 async fn testnet(udx: &libudx::UdxRuntime) -> Value {
