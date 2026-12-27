@@ -3,7 +3,7 @@
 //! peer.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use corestore::{Corestore, GetOptions};
@@ -11,12 +11,14 @@ use peartube_native::node::Node;
 use peartube_native::node::core::{CoreNode, create_node};
 use serde_json::{Value, json};
 
-const PHRASE: &str =
-    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const WAIT: Duration = Duration::from_secs(60);
+/// How long one count of the titles may take.
+const READ: Duration = Duration::from_secs(20);
 /// Autobee's own open may take 10 s and the view read 5 s when blocks are missing.
 const START: Duration = Duration::from_secs(60);
 const RECORDS: u64 = 600;
+/// What the owner writes while the device is away.
+const NEW: u64 = 3;
 
 async fn testnet(udx: &libudx::UdxRuntime) -> Value {
     let mut config = peeroxide_dht::hyperdht::HyperDhtConfig::default();
@@ -60,17 +62,21 @@ fn view_length(node: &CoreNode) -> u64 {
     node.channel().view().map_or(0, |view| view.length())
 }
 
-async fn rows(node: &CoreNode) -> u64 {
-    let entries = tokio::time::timeout(WAIT, node.channel().view_entries())
+/// The titles the node's view shows. A read that does not finish is an error, never a count of 0.
+async fn titles(node: &CoreNode) -> Result<u64, String> {
+    if node.channel().view().is_none() {
+        return Err("no view".to_owned());
+    }
+    let entries = tokio::time::timeout(READ, node.channel().view_entries())
         .await
-        .expect("the view reads in time")
-        .expect("the view reads");
-    entries
+        .map_err(|_| "timeout".to_owned())?
+        .map_err(|error| error.to_string())?;
+    Ok(entries
         .iter()
         .filter(|(_, value)| {
             serde_json::from_slice::<Value>(value).is_ok_and(|op| op["type"] == "announce")
         })
-        .count() as u64
+        .count() as u64)
 }
 
 /// The view's length, and how many of its blocks the closed store holds.
@@ -85,6 +91,12 @@ async fn held(dir: &Path, view: [u8; 32]) -> (u64, u64) {
 }
 
 struct Rig {
+    /// New for each rig, so that no other test run can share the channel.
+    words: String,
+    /// The view core and the system core of the owner.
+    owner_heads: ([u8; 32], [u8; 32]),
+    /// The device's own log, which stores its heads.
+    device_log: OnceLock<[u8; 32]>,
     bootstrap: Value,
     channel: String,
     owner: Arc<CoreNode>,
@@ -93,13 +105,29 @@ struct Rig {
     _udx: libudx::UdxRuntime,
 }
 
+/// A failed row keeps both stores, because they show what the device did not get.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.owner_dir.disable_cleanup(true);
+            self.tv_dir.disable_cleanup(true);
+            eprintln!(
+                "KEPT owner {} device {}",
+                self.owner_dir.path().display(),
+                self.tv_dir.path().display()
+            );
+        }
+    }
+}
+
 impl Rig {
     async fn new() -> Self {
         let udx = libudx::UdxRuntime::new().expect("udx");
         let bootstrap = testnet(&udx).await;
+        let words = peartube_native::mnemonic::generate_mnemonic(12);
         let owner_dir = tempfile::tempdir().expect("owner dir");
         let owner = open(json!({
-            "storage": owner_dir.path(), "mnemonic": PHRASE, "found": true,
+            "storage": owner_dir.path(), "mnemonic": words, "found": true,
             "bootstrap": bootstrap,
         }))
         .await;
@@ -108,6 +136,9 @@ impl Rig {
         }
         Self {
             channel: owner.channel().primary_key(),
+            owner_heads: (view_key(&owner), system_key(&owner).await),
+            device_log: OnceLock::new(),
+            words,
             bootstrap,
             owner,
             tv_dir: tempfile::tempdir().expect("tv dir"),
@@ -116,31 +147,110 @@ impl Rig {
         }
     }
 
-    /// A device that joined the channel and knows the length of the owner's view.
+    /// A device that joined the channel with the owner's words and landed on the owner's view. It
+    /// can still miss most blocks of that view. Its claim can land at any time after that.
     async fn link(&self) -> Arc<CoreNode> {
-        let tv = open(json!({
-            "storage": self.tv_dir.path(), "mnemonic": PHRASE, "join": true,
+        self.land(json!({
+            "storage": self.tv_dir.path(), "mnemonic": self.words, "join": true,
             "tracker": self.channel, "bootstrap": self.bootstrap, "worklet": true,
         }))
-        .await;
+        .await
+    }
+
+    /// The same, but the device has no words. It sends no claim, so its heads stay on the owner's
+    /// cores.
+    async fn link_without_claim(&self) -> Arc<CoreNode> {
+        self.land(json!({
+            "storage": self.tv_dir.path(), "join": true,
+            "tracker": self.channel, "bootstrap": self.bootstrap, "worklet": true,
+        }))
+        .await
+    }
+
+    async fn land(&self, options: Value) -> Arc<CoreNode> {
+        let tv = open(options).await;
         tv.join_peer(&self.owner.peer_key(), false).await;
-        tokio::time::timeout(WAIT, async {
-            while view_length(&tv) < RECORDS / 2 {
+        let landed = tokio::time::timeout(WAIT, async {
+            while !names_owner(&tv, self.owner_heads.0).await {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
-        .await
-        .expect("the device lands on the owner's view");
+        .await;
+        if landed.is_err() {
+            let auto = tv.channel().auto().expect("open").clone();
+            let connections = tv.net().connections();
+            panic!(
+                "the device does not land on the owner's view: titles {:?} of {RECORDS}, \
+                 on the owner's core {}, view length {}, bootstrap length {}, own log {}, \
+                 open connections {}, topics on each {:?}, error {:?}",
+                titles(&tv).await,
+                view_key(&tv) == self.owner_heads.0,
+                view_length(&tv),
+                auto.bootstrap.length(),
+                auto.local.length(),
+                connections.iter().filter(|conn| !conn.destroyed()).count(),
+                connections
+                    .iter()
+                    .map(|conn| conn.topics().len())
+                    .collect::<Vec<_>>(),
+                auto.last_error()
+            );
+        }
+        let log = *tv.channel().auto().expect("open").local.key();
+        self.device_log.set(log).expect("one device per rig");
         tv
+    }
+
+    /// Whether the closed device's saved head is the owner's system core. Only then does the next
+    /// start read the owner's blocks: a landed claim saves a head on the device's own core.
+    async fn saved_on_owner(&self, label: &str) -> bool {
+        let store = Corestore::open(&self.tv_dir.path().join("corestore")).expect("store");
+        let log = *self.device_log.get().expect("linked");
+        let log = store.get(GetOptions::key(log)).await.expect("own log");
+        let head = log.user_data("autobee/head").expect("user data");
+        let head = head.map(|head| {
+            autobee::encoding::decode_boot_record(head)
+                .expect("a boot record")
+                .key
+        });
+        let on_owner = head == Some(self.owner_heads.1);
+        eprintln!(
+            "REPORT {label}: saved head on the owner's core {on_owner}, own log {}",
+            log.length()
+        );
+        log.close();
+        store.close().await;
+        on_owner
+    }
+
+    async fn reopen_owner(&self) -> Arc<CoreNode> {
+        open(json!({
+            "storage": self.owner_dir.path(), "tracker": self.channel, "mnemonic": self.words,
+            "bootstrap": self.bootstrap,
+        }))
+        .await
     }
 
     /// Opens the device's store again with no peer. `None`: the start still waits after `START`.
     async fn restart(&self, label: &str, worklet: bool) -> Option<Arc<CoreNode>> {
-        let at = Instant::now();
         let options = json!({
             "storage": self.tv_dir.path(), "tracker": self.channel,
             "bootstrap": self.bootstrap, "worklet": worklet,
         });
+        self.start(label, options).await
+    }
+
+    /// The same with the owner's words, so the device sends its claim.
+    async fn restart_with_words(&self, label: &str) -> Option<Arc<CoreNode>> {
+        let options = json!({
+            "storage": self.tv_dir.path(), "mnemonic": self.words, "join": true,
+            "tracker": self.channel, "bootstrap": self.bootstrap, "worklet": true,
+        });
+        self.start(label, options).await
+    }
+
+    async fn start(&self, label: &str, options: Value) -> Option<Arc<CoreNode>> {
+        let at = Instant::now();
         let node = tokio::time::timeout(START, create_node(options)).await;
         eprintln!(
             "REPORT {label}: opened {} in {:?}",
@@ -151,6 +261,22 @@ impl Rig {
     }
 }
 
+/// Whether the view is the owner's view core, or a later core of the device that names it. A claim
+/// moves the view to the device's own core, so the first case alone can come and go unseen. Only
+/// the second case reads, and then only the newest block of the device's own core.
+async fn names_owner(node: &CoreNode, owner_view: [u8; 32]) -> bool {
+    let Some(view) = node.channel().view() else {
+        return false;
+    };
+    if view.key() == owner_view {
+        return view.length() >= RECORDS / 2;
+    }
+    matches!(
+        tokio::time::timeout(READ, view.cores(false)).await,
+        Ok(Ok(cores)) if cores.contains(&owner_view)
+    )
+}
+
 fn view_key(node: &CoreNode) -> [u8; 32] {
     node.channel().view().expect("open view").key()
 }
@@ -158,13 +284,13 @@ fn view_key(node: &CoreNode) -> [u8; 32] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_short_sync_does_not_hold_the_next_start() {
     let rig = Rig::new().await;
-    let tv = rig.link().await;
-    let view = view_key(&tv);
+    let tv = rig.link_without_claim().await;
     close(rig.owner.clone()).await;
     close(tv).await;
-    let (length, held) = held(rig.tv_dir.path(), view).await;
+    let (length, held) = held(rig.tv_dir.path(), rig.owner_heads.0).await;
     assert!(held < length, "the sync was not cut short: {held}/{length}");
     for worklet in [true, false] {
+        assert!(rig.saved_on_owner("cut short").await, "a wrong saved head");
         let node = rig.restart("cut short", worklet).await;
         assert!(
             node.is_some(),
@@ -184,12 +310,12 @@ async fn a_cut_short_sync_does_not_hold_the_next_start() {
 async fn a_whole_copy_starts_every_time_without_a_peer() {
     let rig = Rig::new().await;
     let tv = rig.link().await;
-    tokio::time::timeout(WAIT, tv.claim_with_mnemonic(PHRASE, "TV"))
+    tokio::time::timeout(WAIT, tv.claim_with_mnemonic(&rig.words, "TV"))
         .await
         .expect("the claim lands in time")
         .expect("claimed");
     tokio::time::timeout(WAIT, async {
-        while !tv.channel().writable() || rows(&tv).await < RECORDS {
+        while !tv.channel().writable() || titles(&tv).await != Ok(RECORDS) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -202,9 +328,61 @@ async fn a_whole_copy_starts_every_time_without_a_peer() {
         let node = rig.restart(&label, true).await;
         assert!(node.is_some(), "{label} still waits after {START:?}");
         let node = node.expect("checked");
-        assert_eq!(rows(&node).await, RECORDS, "{label}");
+        assert_eq!(titles(&node).await, Ok(RECORDS), "{label}");
         close(node).await;
     }
+}
+
+/// A device that linked, closed and opens again gets what the owner wrote while it was away.
+/// The titles are counted, not the view length: the device's claim moves its head to its own core,
+/// which is short and points into the owner's core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_link_of_the_same_store_lands_on_the_owner() {
+    let rig = Rig::new().await;
+    // The controls: the count sees every title of the owner, and none on a device with no link.
+    let empty = tempfile::tempdir().expect("empty dir");
+    let unlinked = open(json!({
+        "storage": empty.path(), "bootstrap": rig.bootstrap, "worklet": true,
+    }))
+    .await;
+    let (full, none) = (titles(&rig.owner).await, titles(&unlinked).await);
+    eprintln!("REPORT controls: owner {full:?}, unlinked device {none:?}");
+    close(unlinked).await;
+    assert_eq!((full, none), (Ok(RECORDS), Ok(0)), "the count is wrong");
+    close(rig.link().await).await;
+    let mut records = RECORDS;
+    for link in 2..=3 {
+        for i in records..records + NEW {
+            tokio::time::timeout(WAIT, rig.owner.append(announce(i)))
+                .await
+                .expect("the owner writes in time")
+                .expect("announce");
+        }
+        records += NEW;
+        assert_eq!(titles(&rig.owner).await, Ok(records), "the owner's titles");
+        let at = Instant::now();
+        let tv = open(json!({
+            "storage": rig.tv_dir.path(), "mnemonic": rig.words, "join": true,
+            "tracker": rig.channel, "bootstrap": rig.bootstrap, "worklet": true,
+        }))
+        .await;
+        eprintln!("REPORT link {link}: opened in {:?}", at.elapsed());
+        tv.join_peer(&rig.owner.peer_key(), false).await;
+        let landed = tokio::time::timeout(WAIT, async {
+            while titles(&tv).await != Ok(records) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let after = at.elapsed();
+        let (length, shown) = (view_length(&tv), titles(&tv).await);
+        eprintln!(
+            "REPORT link {link}: view length {length}, titles {shown:?} of {records} after {after:?}"
+        );
+        landed.expect("the later link lands on the new records");
+        close(tv).await;
+    }
+    close(rig.owner.clone()).await;
 }
 
 /// An update can hold the system lock while it waits for a block. A peer sends that block only if
@@ -231,12 +409,7 @@ async fn a_held_system_lock_does_not_hold_the_registration_of_its_cores() {
         loop {
             let system = auto.system.lock().await;
             let cores = system.bee.cores(false).await.expect("the list reads");
-            let saved = auto.local.user_data("autobee/head").expect("user data");
-            let saved = saved.map(|head| {
-                autobee::encoding::decode_boot_record(head)
-                    .expect("a boot record")
-                    .key
-            });
+            let saved = saved_system(&auto);
             if cores.iter().any(|key| *key != system.bee.key()) && saved == Some(system.bee.key()) {
                 break (system, cores);
             }
@@ -271,6 +444,21 @@ async fn a_held_system_lock_does_not_hold_the_registration_of_its_cores() {
     close(rig.owner.clone()).await;
 }
 
+/// The system core that the next start opens.
+fn saved_system(auto: &autobee::Autobee) -> Option<[u8; 32]> {
+    let saved = auto.local.user_data("autobee/head").expect("user data");
+    saved.map(|head| {
+        autobee::encoding::decode_boot_record(head)
+            .expect("a boot record")
+            .key
+    })
+}
+
+async fn system_key(node: &CoreNode) -> [u8; 32] {
+    let auto = node.channel().auto().expect("open").clone();
+    auto.system.lock().await.bee.key()
+}
+
 /// Two muxes that are connected in memory.
 fn muxes() -> (protomux::Mux, protomux::Mux) {
     let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
@@ -299,7 +487,9 @@ async fn tell_length(from: &Path, to: &Path, key: [u8; 32]) {
     tokio::time::timeout(WAIT, async {
         while b.length() < a.length() {
             // An update that finds no peer yet is tried again until `WAIT`.
-            let _ = b.core().update(Some(Duration::from_secs(1))).await;
+            if let Err(error) = b.core().update(Some(Duration::from_secs(1))).await {
+                eprintln!("the device's update failed: {error}");
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -314,27 +504,32 @@ async fn tell_length(from: &Path, to: &Path, key: [u8; 32]) {
         .expect("the stores close");
 }
 
-/// A device can hear of a new length and lose the peer before the block comes. The start must not
-/// wait for that block, and the block must still come when the peer is back.
-async fn a_length_without_its_block(grown: &str) {
-    const NEW: u64 = 3;
+/// Leaves the closed store of a linked device that knows the length of the owner's `grown` core
+/// but not its last block. The owner is closed too, and has `RECORDS + NEW` titles.
+/// `whole`: the device holds the first `RECORDS` titles, else it closes as soon as it lands.
+async fn length_only(grown: &str, whole: bool) -> Rig {
     let rig = Rig::new().await;
-    let tv = rig.link().await;
-    let view = view_key(&tv);
-    let system = {
-        let auto = tv.channel().auto().expect("open").clone();
-        auto.system.lock().await.bee.key()
-    };
+    let (view, system) = rig.owner_heads;
+    // A claim would move both heads to cores that the owner does not grow.
+    let tv = rig.link_without_claim().await;
+    assert_eq!(
+        (view_key(&tv), system_key(&tv).await),
+        (view, system),
+        "the device's heads are the owner's cores"
+    );
+    if whole {
+        tokio::time::timeout(WAIT, async {
+            while titles(&tv).await != Ok(RECORDS) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the device gets all titles");
+    }
     close(rig.owner.clone()).await;
     close(tv).await;
 
-    let owner = || {
-        open(json!({
-            "storage": rig.owner_dir.path(), "tracker": rig.channel, "mnemonic": PHRASE,
-            "bootstrap": rig.bootstrap,
-        }))
-    };
-    let away = owner().await;
+    let away = rig.reopen_owner().await;
     for i in RECORDS..RECORDS + NEW {
         tokio::time::timeout(WAIT, away.append(announce(i)))
             .await
@@ -344,7 +539,14 @@ async fn a_length_without_its_block(grown: &str) {
     close(away).await;
     let key = if grown == "system" { system } else { view };
     tell_length(rig.owner_dir.path(), rig.tv_dir.path(), key).await;
+    rig
+}
 
+/// A device can hear of a new length and lose the peer before the block comes. The start must not
+/// wait for that block, and the block must still come when the peer is back.
+async fn a_length_without_its_block(grown: &str) {
+    let rig = length_only(grown, false).await;
+    assert!(rig.saved_on_owner(grown).await, "a wrong saved head");
     let node = rig.restart(&format!("{grown} length only"), true).await;
     assert!(
         node.is_some(),
@@ -384,7 +586,9 @@ async fn a_length_without_its_block(grown: &str) {
         "{grown}: known_system_discs waits with the lock"
     );
     discs.abort();
-    let _ = discs.await;
+    if let Err(error) = discs.await {
+        assert!(error.is_cancelled(), "{grown}: the core search: {error}");
+    }
     drop(auto);
     eprintln!("STEP {grown}: close while reads wait");
     close(node).await;
@@ -395,16 +599,16 @@ async fn a_length_without_its_block(grown: &str) {
             .expect("the read does not panic");
     }
     eprintln!("STEP {grown}: open again");
-
+    assert!(rig.saved_on_owner(grown).await, "a wrong saved head");
     let node = rig
         .restart(&format!("{grown} length only, reopened"), true)
         .await;
     let node = node.expect("the store opens again after the close");
     eprintln!("STEP {grown}: the owner is back");
-    let back = owner().await;
+    let back = rig.reopen_owner().await;
     node.join_peer(&back.peer_key(), false).await;
     tokio::time::timeout(WAIT, async {
-        while rows(&node).await < RECORDS + NEW {
+        while titles(&node).await != Ok(RECORDS + NEW) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -417,6 +621,81 @@ async fn a_length_without_its_block(grown: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_system_length_without_its_block_does_not_hold_the_next_start() {
     a_length_without_its_block("system").await;
+}
+
+/// A guard for a device with the words: its claim lands with no peer and without the owner's last
+/// system block, and that costs it no titles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_lands_without_the_last_system_block_and_keeps_the_titles() {
+    let rig = length_only("system", true).await;
+    assert!(rig.saved_on_owner("claim").await, "a wrong saved head");
+    let node = rig.restart_with_words("claim, system length only").await;
+    let node = node.expect("the start does not wait for a peer");
+    let auto = node.channel().auto().expect("open").clone();
+    let at = Instant::now();
+    let landed = tokio::time::timeout(WAIT, async {
+        while !node.channel().writable()
+            || auto.local.length() == 0
+            || view_key(&node) == rig.owner_heads.0
+            || saved_system(&auto) == Some(rig.owner_heads.1)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    eprintln!(
+        "REPORT claim: landed {} after {:?}, own log {}, writable {}, connections {}, error {:?}",
+        landed.is_ok(),
+        at.elapsed(),
+        auto.local.length(),
+        node.channel().writable(),
+        node.net().connections().len(),
+        auto.last_error()
+    );
+    landed.expect("the claim lands without a peer");
+    let shown = titles(&node).await;
+    eprintln!("REPORT claim: titles {shown:?} of {RECORDS} with no peer");
+    if shown != Ok(RECORDS) {
+        let stores = (
+            rig.tv_dir.path().to_owned(),
+            rig.owner_dir.path().to_owned(),
+        );
+        std::mem::forget(rig);
+        panic!("the claim costs the device titles: {shown:?}; stores kept in {stores:?}");
+    }
+    drop(auto);
+    let at = Instant::now();
+    close(node).await;
+    eprintln!("REPORT claim: closed in {:?}", at.elapsed());
+
+    rig.saved_on_owner("claim, closed").await;
+    let node = rig.restart_with_words("claim, reopened").await;
+    let node = node.expect("the store opens again after the close");
+    let back = rig.reopen_owner().await;
+    node.join_peer(&back.peer_key(), false).await;
+    let synced = tokio::time::timeout(WAIT, async {
+        while titles(&node).await != Ok(RECORDS + NEW) || !node.channel().writable() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    eprintln!(
+        "REPORT claim: owner back, titles {:?}, writable {}",
+        titles(&node).await,
+        node.channel().writable()
+    );
+    synced.expect("all titles come when the owner is back");
+    let record = format!("writer/{}", node.channel().local_key());
+    let known = tokio::time::timeout(WAIT, async {
+        while !back.channel().view_has_key_timeout(record.as_bytes()).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    eprintln!("REPORT claim: the owner knows the writer {}", known.is_ok());
+    known.expect("the owner accepts the claim");
+    close(node).await;
+    close(back).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
