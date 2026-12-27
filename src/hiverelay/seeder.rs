@@ -953,8 +953,9 @@ impl HiverelaySeeder {
                             channel.close();
                             return;
                         }
-                        seeder.register_channel(&remote_hex, id, channel.sender());
-                        inner.traffic.mark_bulk(conn.clone());
+                        if !seeder.register_channel(&remote_hex, id, &conn, channel.sender()) {
+                            continue;
+                        }
                         let page: Vec<(String, SeedRequest)> = inner
                             .current_requests
                             .lock()
@@ -994,8 +995,23 @@ impl HiverelaySeeder {
             .cloned()
     }
 
-    fn register_channel(&self, remote: &str, id: u64, sender: ChannelSender) {
-        self.0.channels.lock().expect("channels").insert(
+    /// Records an open channel and marks its connection bulk; false when the channel is closed.
+    /// A task can read `Opened` after its channel closed and the next one registered. A mux holds
+    /// one open seed channel, so a channel that is still open has no successor. The mark is in the
+    /// lock too: a successor registers after it, and a request on the successor clears it for good.
+    fn register_channel(
+        &self,
+        remote: &str,
+        id: u64,
+        conn: &Arc<dyn Connection>,
+        sender: ChannelSender,
+    ) -> bool {
+        let mut channels = self.0.channels.lock().expect("channels");
+        if sender.is_closed() {
+            return false;
+        }
+        self.0.traffic.mark_bulk(conn.clone());
+        channels.insert(
             remote.to_owned(),
             Arc::new(SeedChannel {
                 id,
@@ -1003,6 +1019,7 @@ impl HiverelaySeeder {
                 last_sent_at: AtomicU64::new(0),
             }),
         );
+        true
     }
 
     fn unregister_channel(&self, remote: &str, id: u64) {
@@ -1814,6 +1831,132 @@ mod tests {
             "every relay has a seed channel"
         );
         drop(relays);
+        seeder.stop().await;
+        detach();
+        node.close().await.expect("closes");
+    }
+
+    /// The relay opens a channel, closes it, opens the next one and sends a request on it, all
+    /// before the task of the first channel runs. That task has its own runtime here, which stands
+    /// still until then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_closed_channel_does_not_replace_the_next_one() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().expect("dir");
+        let node = publishing_node(dir.path()).await;
+        let (traffic, detach) = node.traffic_gate(0.0);
+        let config = HiverelayConfig {
+            discover: true,
+            replicas: 3,
+            ttl_days: 30,
+            ..HiverelayConfig::default()
+        };
+        let seeder = HiverelaySeeder::new(node.clone(), traffic.clone(), config, None);
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let info = protomux::StreamInfo {
+            is_initiator: true,
+            ..Default::default()
+        };
+        let relay = Mux::new(br, bw, protomux::StreamInfo::default());
+        let peer = [7u8; 32];
+        let conn = ConnectionHandle::for_test(peer, Mux::new(ar, aw, info), false, Vec::new());
+        let shared: Arc<dyn Connection> = Arc::new(conn.clone());
+        let mux: Mux = shared.mux();
+
+        let late = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut closed = super::super::open_channel(&relay).expect("the relay opens");
+        {
+            let _late = late.enter();
+            seeder.open_channel(&shared, &mux, peer);
+        }
+        let opened = tokio::time::timeout(WAIT, closed.opened()).await;
+        assert!(opened.expect("in time").is_some(), "the first one opens");
+        closed.close();
+        tokio::time::timeout(WAIT, async {
+            while mux.is_opened(PROTOCOL, None) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first one closes");
+
+        let mut live = super::super::open_channel(&relay).expect("the relay opens again");
+        seeder.attach(conn);
+        let opened = tokio::time::timeout(WAIT, live.opened()).await;
+        assert!(opened.expect("in time").is_some(), "the next one opens");
+        let recorded = || {
+            let channels = seeder.0.channels.lock().expect("channels");
+            channels.get(&hex(&peer)).map(|channel| channel.id)
+        };
+        let next = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(id) = recorded() {
+                    return id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the next one has a record");
+
+        // A request names the remote as a publisher, which is not a bulk peer.
+        let bulk_peers = async |want: usize| {
+            tokio::time::timeout(WAIT, async {
+                while traffic.info().bulk_peers != want {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+        bulk_peers(1).await.expect("the next one is bulk at first");
+        let request = SeedRequest {
+            app_key: [1; 32],
+            discovery_keys: vec![[1; 32]],
+            replication_factor: 3,
+            geo_preference: String::new(),
+            max_storage_bytes: 1,
+            bounty_rate: 0,
+            ttl_seconds: 1,
+            publisher_pubkey: [0; 32],
+            publisher_signature: [0; 64],
+            revocable: 1,
+            unseed_freeze_ms: 0,
+            durability: 0,
+        };
+        assert!(super::super::send_seed(&live, &request), "the request goes");
+        bulk_peers(0).await.expect("the request clears the mark");
+
+        // Now the first task reads its `Opened`, then its `Closed`, and ends.
+        tokio::task::spawn_blocking(move || {
+            let tasks = late.metrics();
+            late.block_on(tokio::time::timeout(WAIT, async {
+                while tasks.num_alive_tasks() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }))
+        })
+        .await
+        .expect("runs")
+        .expect("the first task ends");
+        let after = (recorded(), traffic.info().bulk_peers);
+
+        seeder.sync_once(&json!({})).await.expect("offers");
+        let offered = matches!(
+            tokio::time::timeout(Duration::from_secs(5), live.recv()).await,
+            Ok(Some(Event::Message(message)))
+                if matches!(
+                    SeedMessage::decode(message.kind, &message.data),
+                    Ok(SeedMessage::Request(_))
+                )
+        );
+        assert_eq!(
+            (after, offered),
+            ((Some(next), 0), true),
+            "the open channel keeps its record, the publisher is not bulk, and the offer arrives"
+        );
         seeder.stop().await;
         detach();
         node.close().await.expect("closes");
