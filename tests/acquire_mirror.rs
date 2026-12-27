@@ -1301,11 +1301,14 @@ impl Node for FakeNode {
             up_bps: serde_json::Number::from(0),
         };
         peartube_native::node::api::Status {
+            settings_account: String::new(),
+            account_channel: String::new(),
             guest: false,
             tracker: String::new(),
             channel: String::new(),
             writer: String::new(),
             writable: self.writable.load(Ordering::SeqCst),
+            channel_problem: String::new(),
             blobs: String::new(),
             blob_bytes: 0,
             cached_bytes: 0,

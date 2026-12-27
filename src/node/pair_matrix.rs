@@ -250,6 +250,8 @@ impl Peer {
             options["guest"] = json!(true);
         } else {
             options["mnemonic"] = json!(generate_recovery_phrase(12).0);
+            // Words alone never make a device the creator, and only a creator can grant.
+            options["found"] = json!(true);
         }
         let node = create_node(options).await.expect("create_node");
         Self { node, _dir: dir }

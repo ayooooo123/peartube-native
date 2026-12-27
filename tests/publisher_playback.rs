@@ -80,7 +80,8 @@ async fn private_playback_uses_only_the_followed_publisher() {
     let offline = json!(["127.0.0.1:9"]);
     let x = create_node(json!({
         "storage": publisher.path(), "bootstrap": offline, "lanDiscovery": false,
-        "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "found": true
     }))
     .await
     .expect("X");

@@ -515,3 +515,11 @@ start, the fallback folder when the drive is offline: it names no other folder.
   caller can be dropped mid-wait (the 4 s limit of the unified search), so `RunShare` releases it on drop, and the
   relays it asked still answer the search on screen. `external.prewarm` searches as `SearchMode::Prewarm`, and the
   worker's `searchGlobal` takes `cached`.
+- 2026-12-26: app `2de940242` distinguishes a pending Create from a link even after the
+  genesis core is lost. The pending marker names the channel, but only the store's writer
+  records can authorize creation. A locked pending channel has no writer until unlock.
+  `linked_device_own_log`, `locked_start` and `start_replacement` exercise the restart and
+  rejection paths. Guest enrollment writes a marker before sealing the seed; an interrupted
+  plaintext migration is scrubbed before a replacement can snapshot it. `check.mjs`: 16 of
+  16 match. The native mirror and HiveRelay keep their module layout; the app's file split
+  does not change the protocol.

@@ -25,6 +25,8 @@ mod holds;
 pub use holds::CoreHold;
 
 const WAKEUP_PROTOCOL: &str = "wakeup";
+/// The pause before `register_bee` reads the core lists again when one was short of a block.
+const CORE_LIST_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
@@ -254,6 +256,12 @@ struct GrantEffects {
     reinstall_router: bool,
 }
 
+/// The core of the system head that `Autobee` saved after its last drain, read without its lock.
+fn saved_system_key(bee: &Autobee) -> Option<[u8; 32]> {
+    let head = bee.local.user_data("autobee/head").ok()??;
+    Some(autobee::encoding::decode_boot_record(head).ok()?.key)
+}
+
 /// Single-Corestore scoped replication manager.
 pub struct ScopedReplication {
     weak: Weak<Self>,
@@ -429,6 +437,10 @@ impl ScopedReplication {
 
     /// Tracks an `Autobee` under `scope_id`: registers its bootstrap/local/system/view/writer
     /// cores and attaches its wakeup coupler to connections already holding `scope_id`.
+    ///
+    /// Never waits for a block: a start calls this before the network opens. The app registers a
+    /// core when Autobase opens it. Here the core lists are read from the bees, so a background
+    /// task reads them again until none is short of a block.
     pub async fn register_bee(&self, scope_id: &str, bee: Arc<Autobee>) {
         if self.closing.load(Ordering::Acquire) || scope_id.is_empty() {
             return;
@@ -452,7 +464,26 @@ impl ScopedReplication {
                 .map(|(&conn_id, conn)| (conn_id, conn.mux.clone()))
                 .collect::<Vec<_>>()
         };
-        self.sync_bee_cores(scope_id, &bee).await;
+        self.register_core(bee.bootstrap.core(), scope_id);
+        self.register_core(&bee.local, scope_id);
+        self.register_keys(
+            &[bee.view.view().key(), bee.working_view.view().key()],
+            scope_id,
+        );
+        let (weak, cores_of, scope) =
+            (self.weak.clone(), Arc::downgrade(&bee), scope_id.to_owned());
+        tokio::spawn(async move {
+            while let (Some(rep), Some(bee)) = (weak.upgrade(), cores_of.upgrade()) {
+                if rep.closing.load(Ordering::Acquire)
+                    || bee.local.is_closed()
+                    || rep.sync_bee_cores(&scope, &bee).await
+                {
+                    return;
+                }
+                drop((rep, bee));
+                tokio::time::sleep(CORE_LIST_RETRY).await;
+            }
+        });
         for (conn_id, mux) in targets {
             if mux.is_destroyed() {
                 continue;
@@ -464,46 +495,79 @@ impl ScopedReplication {
     }
 
     /// Registers every core currently held by `bee` (bootstrap, local, system, view, working_view,
-    /// active writers) under `scope_id`.
-    pub async fn sync_bee_cores(&self, scope_id: &str, bee: &Arc<Autobee>) {
+    /// active writers) under `scope_id`. `false`: a core list could not be read, so cores may be
+    /// missing. Can wait for a peer when the last block of a bee is not on disk; no lock of the
+    /// `Autobee` is held then, as its updates need them.
+    pub async fn sync_bee_cores(&self, scope_id: &str, bee: &Arc<Autobee>) -> bool {
         if self.closing.load(Ordering::Acquire) || scope_id.is_empty() {
-            return;
+            return true;
         }
         self.register_core(bee.bootstrap.core(), scope_id);
         self.register_core(&bee.local, scope_id);
-        let mut keys: Vec<[u8; 32]> = Vec::new();
-        {
-            let system = bee.system.lock().await;
-            keys.push(system.bee.key());
-            if let Ok(cores) = system.bee.cores(false).await {
-                keys.extend(cores);
-            }
-        }
-        keys.push(bee.view.view().key());
-        if let Ok(cores) = bee.view.view().cores(false).await {
-            keys.extend(cores);
-        }
-        keys.push(bee.working_view.view().key());
-        if let Ok(cores) = bee.working_view.view().cores(false).await {
-            keys.extend(cores);
-        }
-        let writer_cores: Vec<Core> = {
-            let writers = bee.writers.lock().await;
-            let mut out = Vec::new();
-            for key in writers.keys() {
-                keys.push(key);
-                if let Some(writer) = writers.get(&key) {
-                    out.push(writer.core.core().clone());
+        // Another task can hold the system lock while it waits for a block that only a core of the
+        // list can bring, so the list of the saved head is read without that lock.
+        let locked = async {
+            let system = bee.system.lock().await.bee.clone();
+            self.register_list(&system, scope_id).await
+        };
+        let saved = async {
+            if let Some(key) = saved_system_key(bee) {
+                self.register_keys(&[key], scope_id);
+                if let Ok(system) = hyperbee::Bee::open(&bee.store, Some(key)).await {
+                    self.register_list(&system, scope_id).await;
                 }
             }
-            for &key in writers.pending.as_slice() {
-                keys.push(key);
-            }
-            out
+            std::future::pending::<bool>().await
         };
-        for core in &writer_cores {
-            self.register_core(core, scope_id);
+        let system = async {
+            // A close ends the locked read, and that drops the session of the saved one.
+            tokio::select! {
+                read = locked => read,
+                read = saved => read,
+            }
+        };
+        let writers = async {
+            let mut keys = Vec::new();
+            let mut cores: Vec<Core> = Vec::new();
+            {
+                let writers = bee.writers.lock().await;
+                for key in writers.keys() {
+                    keys.push(key);
+                    if let Some(writer) = writers.get(&key) {
+                        cores.push(writer.core.core().clone());
+                    }
+                }
+                keys.extend_from_slice(writers.pending.as_slice());
+            }
+            for core in &cores {
+                self.register_core(core, scope_id);
+            }
+            self.register_keys(&keys, scope_id);
+        };
+        let (system, view, working_view, ()) = tokio::join!(
+            system,
+            self.register_list(bee.view.view(), scope_id),
+            self.register_list(bee.working_view.view(), scope_id),
+            writers,
+        );
+        system && view && working_view
+    }
+
+    /// Registers the core of `bee` and then the cores it names. `false`: the list was not read.
+    async fn register_list(&self, bee: &hyperbee::Bee, scope_id: &str) -> bool {
+        // First the bee itself: a peer can only send a missing block of a registered core.
+        self.register_keys(&[bee.key()], scope_id);
+        match bee.cores(false).await {
+            Ok(cores) => {
+                self.register_keys(&cores, scope_id);
+                true
+            }
+            Err(_) => false,
         }
+    }
+
+    /// Lets `scope_id` open the cores of `keys`, and registers those that are open already.
+    fn register_keys(&self, keys: &[[u8; 32]], scope_id: &str) {
         let wanted_discs: HashSet<[u8; 32]> = keys
             .iter()
             .map(|key| {

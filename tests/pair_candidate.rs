@@ -141,8 +141,15 @@ async fn guest(dir: &Path, bootstrap: &Value) -> Arc<CoreNode> {
     open(json!({ "storage": storage(dir), "guest": true, "bootstrap": bootstrap })).await
 }
 
+/// The device that created the account of `phrase`. Words alone never make a device the creator.
 async fn seeded(dir: &Path, phrase: &str, bootstrap: &Value) -> Arc<CoreNode> {
-    open(json!({ "storage": storage(dir), "mnemonic": phrase, "bootstrap": bootstrap })).await
+    open(json!({
+        "storage": storage(dir),
+        "mnemonic": phrase,
+        "found": true,
+        "bootstrap": bootstrap,
+    }))
+    .await
 }
 
 fn now_ms() -> u64 {
@@ -1939,6 +1946,7 @@ mod private_routing {
         let phone = open(json!({
             "storage": storage(phone_dir.path()),
             "mnemonic": PHRASE_PHONE,
+            "found": true,
             "bootstrap": bootstrap,
             "privateRouting": true,
         }))

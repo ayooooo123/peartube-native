@@ -107,12 +107,13 @@ const ops = {
     return { bootstrap: testnet.bootstrap }
   },
 
-  async node ({ name, storage, bootstrap, tracker = null, mnemonic = null, join = false, privateRouting = false, worklet = false }) {
+  async node ({ name, storage, bootstrap, tracker = null, mnemonic = null, found = false, join = false, privateRouting = false, worklet = false }) {
     const opened = await createNode({
       storage: storage || tmp(),
       ...(bootstrap ? { bootstrap } : {}),
       ...(tracker ? { tracker } : {}),
       ...(mnemonic ? { mnemonic } : {}),
+      ...(found ? { found } : {}),
       ...(join ? { join } : {}),
       ...(privateRouting ? { privateRouting } : {}),
       ...(worklet ? { worklet } : {})

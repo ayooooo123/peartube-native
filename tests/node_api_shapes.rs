@@ -22,7 +22,7 @@ fn node_json_shapes() {
         json!({"tier":"leecher","seededBytes":0,"contributingPeers":0,"ratio":0,"inflightMax":0});
     roundtrip::<Reciprocity>(reciprocity.clone());
     roundtrip::<Status>(
-        json!({"guest":false,"tracker":"","channel":"","writer":"","writable":false,"blobs":"","blobBytes":0,"cachedBytes":0,"cacheMaxBytes":0,"peers":0,"lanPeers":0,"downBps":0,"upBps":0,"rxBytes":0,"txBytes":0,"routes":routes,"inflightBlocks":0,"rtt":0,"retransmits":0,"sources":[],"reciprocity":reciprocity}),
+        json!({"guest":false,"tracker":"","channel":"","writer":"","writable":false,"channelProblem":"","blobs":"","blobBytes":0,"cachedBytes":0,"cacheMaxBytes":0,"peers":0,"lanPeers":0,"downBps":0,"upBps":0,"rxBytes":0,"txBytes":0,"routes":routes,"inflightBlocks":0,"rtt":0,"retransmits":0,"sources":[],"reciprocity":reciprocity}),
     );
     roundtrip::<Source>(source.clone());
     roundtrip::<Source>(
@@ -129,7 +129,7 @@ fn node_json_shapes() {
         roundtrip::<WorkerEvent>(event);
     }
     roundtrip::<AccountSyncStatus>(
-        json!({"open":true,"writable":true,"blindMirror":false,"accountKey":"key","authenticatedPeers":1,"recordCount":2,"lastSyncAt":123}),
+        json!({"open":true,"problem":"","writable":true,"blindMirror":false,"accountKey":"key","authenticatedPeers":1,"recordCount":2,"lastSyncAt":123}),
     );
     roundtrip::<AccountPutResult>(json!({"key":"music:state","slotKey":"aa","rev":1,"ts":100}));
     roundtrip::<AccountDeleteResult>(

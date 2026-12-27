@@ -274,11 +274,14 @@ fn zero_route() -> Route {
 
 fn status() -> Status {
     Status {
+        settings_account: String::new(),
+        account_channel: String::new(),
         guest: false,
         tracker: "trk".to_owned(),
         channel: "chan".to_owned(),
         writer: "wr".to_owned(),
         writable: true,
+        channel_problem: String::new(),
         blobs: "bl".to_owned(),
         blob_bytes: 3,
         cached_bytes: 4,
@@ -383,6 +386,9 @@ fn identity(_reveal: bool) -> Identity {
         role: Some("owner".to_owned()),
         writable: true,
         guest: false,
+        previous_accounts: Vec::new(),
+        settings_account: String::new(),
+        account_channel: String::new(),
         mnemonic_set: true,
         vault_configured: None,
         vault_locked: None,

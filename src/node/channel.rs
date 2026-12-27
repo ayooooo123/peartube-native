@@ -17,6 +17,7 @@ use autobee::types::Key;
 use autobee::updates::Changes;
 use bytes::Bytes;
 use corestore::{Corestore, GetOptions as StoreGetOptions};
+use futures_util::future::BoxFuture;
 use hyperbee::{Bee, RangeOptions};
 use hypercore::core::Session;
 use hypercore::crypto::KeyPair;
@@ -30,6 +31,16 @@ use crate::protocol::{clean_text, decode_op, hex_encode, is_hex64, is_system_vie
 
 /// A read waits at most this long for the view to apply (channel.js `applied`).
 const APPLIED_TIMEOUT: Duration = Duration::from_secs(1);
+/// `VIEW_READ_TIMEOUT_MS`: how long one view read may wait for a block.
+const VIEW_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `isViewUnavailable`: the block is not on disk and no peer served it in time.
+fn is_view_unavailable(error: &hyperbee::Error) -> bool {
+    matches!(
+        error,
+        hyperbee::Error::BlockNotAvailable | hyperbee::Error::Core(hypercore::CoreError::Timeout)
+    )
+}
 
 async fn bounded_update<E: std::fmt::Display>(
     limit: Duration,
@@ -99,6 +110,8 @@ pub trait AppendAuthority: Send + Sync {
     fn owner_public_key(&self) -> Option<String>;
     /// `ctx.identity.idVault.signClaim(primaryKey, writerHex)`.
     fn sign_claim(&self, channel: &str, writer: &str) -> Option<String>;
+    /// `ctx.identity.markAccountUsed()`: before a record reaches the log.
+    fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>>;
     /// `ctx.identity.epochAccess(epoch)`: `(epochKey, accessUri)` when this device manages epoch keys.
     fn epoch_access(&self, _epoch: u64) -> Option<(String, String)> {
         None
@@ -512,9 +525,10 @@ pub(crate) async fn collect_autobee_discs(bee: &Arc<Autobee>, out: &mut HashSet<
     out.insert(*bee.bootstrap.discovery_key());
     out.insert(*bee.local.discovery_key());
     {
-        let system = bee.system.lock().await;
-        out.insert(hypercore::crypto::discovery_key(&system.bee.key()));
-        if let Ok(cores) = system.bee.cores(false).await {
+        // The read can wait for a peer, and the updates of the bee need the lock.
+        let system = bee.system.lock().await.bee.clone();
+        out.insert(hypercore::crypto::discovery_key(&system.key()));
+        if let Ok(cores) = system.cores(false).await {
             for key in cores {
                 out.insert(hypercore::crypto::discovery_key(&key));
             }
@@ -584,7 +598,11 @@ async fn view_announces(view: &Bee) -> Result<Vec<Value>, ChannelError> {
 
 /// A unified Channel tracker.
 pub struct Channel {
-    auto: Arc<Autobee>,
+    // A locked first launch has a primary key but no tracker. The same channel
+    // handle is shared by identity, catalog and blobs across the first unlock.
+    auto: std::sync::OnceLock<Arc<Autobee>>,
+    // An unlock may have booted the writer but still owe the first record.
+    ready: AtomicBool,
     primary_key: String,
     primary_buf: [u8; 32],
     writer_cores: Mutex<HashMap<String, Session>>,
@@ -594,6 +612,8 @@ pub struct Channel {
     use_primary: AtomicBool,
     /// `isGuest`: a throwaway `channel:guest` with no role and no writers.
     guest: AtomicBool,
+    /// `createdHere`: this store created the channel (`founder.rs`).
+    created_here: AtomicBool,
     has_entries: AtomicBool,
     authority: Mutex<Option<Arc<dyn AppendAuthority>>>,
     hooks: Hooks,
@@ -641,12 +661,42 @@ impl Channel {
         worklet: bool,
         replication: Option<Arc<ScopedReplication>>,
     ) -> Result<Arc<Self>, ChannelError> {
-        let store = tracker.clone();
+        let channel = Self::pending(tracker, primary, hooks, closing, worklet, replication);
+        channel.boot(target, founder, apply, wakeup).await?;
+        channel.set_use_primary(target.is_some());
+        channel.mark_ready();
+        Ok(channel)
+    }
+
+    pub(super) async fn boot(
+        &self,
+        target: Option<[u8; 32]>,
+        founder: Option<KeyPair>,
+        apply: Apply,
+        wakeup: Arc<WakeupSwarm>,
+    ) -> Result<&Arc<Autobee>, ChannelError> {
         let handlers = Arc::new(ChannelHandlers {
             apply,
             key_pair: founder,
         });
-        let auto = Autobee::open_with_wakeup(&tracker, target, handlers, wakeup).await?;
+        let auto = Autobee::open_with_wakeup(&self.tracker, target, handlers, wakeup).await?;
+        if self.closing() || self.closed.load(Ordering::Acquire) {
+            auto.close()
+                .await
+                .map_err(|e| ChannelError(e.to_string()))?;
+            return Err(ChannelError("Node closing".into()));
+        }
+        Ok(self.auto.get_or_init(|| auto))
+    }
+
+    pub(super) fn pending(
+        store: Corestore,
+        primary: [u8; 32],
+        hooks: Hooks,
+        closing: Arc<AtomicBool>,
+        worklet: bool,
+        replication: Option<Arc<ScopedReplication>>,
+    ) -> Arc<Self> {
         let primary_key = hex_encode(&primary);
         let landings = Landings::new_with_options(
             store.clone(),
@@ -654,15 +704,17 @@ impl Channel {
             worklet,
             replication.clone(),
         );
-        Ok(Arc::new(Self {
-            auto,
+        Arc::new(Self {
+            auto: std::sync::OnceLock::new(),
+            ready: AtomicBool::new(false),
             primary_key,
             primary_buf: primary,
             writer_cores: Mutex::new(HashMap::new()),
             writer_sync: tokio::sync::Mutex::new(()),
             landings,
-            use_primary: AtomicBool::new(target.is_some()),
+            use_primary: AtomicBool::new(false),
             guest: AtomicBool::new(false),
+            created_here: AtomicBool::new(false),
             has_entries: AtomicBool::new(false),
             authority: Mutex::new(None),
             hooks,
@@ -671,7 +723,7 @@ impl Channel {
             closed: AtomicBool::new(false),
             worklet,
             replication,
-        }))
+        })
     }
 
     /// `ctx.channel.findingPeers`: the primary tracker's namespace holds its cores' update
@@ -690,7 +742,9 @@ impl Channel {
     pub async fn known_system_discs(&self) -> HashSet<[u8; 32]> {
         let mut discs = HashSet::new();
         discs.insert(hypercore::crypto::discovery_key(&self.primary_buf));
-        collect_autobee_discs(&self.auto, &mut discs).await;
+        if let Some(auto) = self.auto() {
+            collect_autobee_discs(auto, &mut discs).await;
+        }
         for session in lock(&self.writer_cores).values() {
             discs.insert(*session.discovery_key());
         }
@@ -705,8 +759,24 @@ impl Channel {
         *lock(&self.authority) = Some(authority);
     }
 
-    pub fn auto(&self) -> &Arc<Autobee> {
-        &self.auto
+    pub(super) fn booted(&self) -> Option<&Arc<Autobee>> {
+        self.auto.get()
+    }
+
+    pub(super) fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub fn auto(&self) -> Option<&Arc<Autobee>> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        self.booted()
+    }
+
+    fn require_live(&self) -> Result<&Arc<Autobee>, ChannelError> {
+        self.auto()
+            .ok_or_else(|| ChannelError("Vault is locked".into()))
     }
 
     pub fn primary_key(&self) -> String {
@@ -718,28 +788,34 @@ impl Channel {
     }
 
     pub fn key(&self) -> [u8; 32] {
-        self.auto.key
+        self.primary_buf
     }
 
     /// `channel.writable`: the local writer is granted and not removed (JS `base.writable`), not
     /// "we hold the bootstrap key" — a granted writer is writable, a stranger never is.
     pub fn writable(&self) -> bool {
-        self.auto.writable()
+        self.auto().is_some_and(|auto| auto.writable())
     }
 
     pub fn local_key(&self) -> String {
-        hex_encode(self.auto.local.key())
+        self.auto()
+            .map(|auto| hex_encode(auto.local.key()))
+            .unwrap_or_default()
     }
 
     /// `signsGenesis(bee)`: this store signs the base's genesis core, as its local writer. A
     /// Create retried after a failed one reopens a bootstrap first opened by key without the
     /// signer, and that bootstrap session stays read-only.
     pub fn signs_genesis(&self) -> bool {
-        self.auto.local.writable() && *self.auto.local.key() == self.auto.key
+        self.auto().is_some_and(|auto| Self::is_genesis(auto))
+    }
+
+    pub(super) fn is_genesis(auto: &Autobee) -> bool {
+        auto.local.writable() && *auto.local.key() == auto.key
     }
 
     pub fn use_primary(&self) -> bool {
-        self.use_primary.load(Ordering::Acquire)
+        self.auto().is_some() && self.use_primary.load(Ordering::Acquire)
     }
 
     pub fn mark_use_primary(&self) {
@@ -760,9 +836,30 @@ impl Channel {
         self.guest.load(Ordering::Acquire)
     }
 
+    /// `createdHere` at boot.
+    pub fn set_created_here(&self, value: bool) {
+        self.created_here.store(value, Ordering::Release);
+    }
+
+    pub fn created_here(&self) -> bool {
+        self.created_here.load(Ordering::Acquire)
+    }
+
+    /// `waitsForCopy`: this device may write (`vault_channel`, the channel of its vault, is this
+    /// one) but holds nothing of the channel yet. Its first write needs the channel's first record,
+    /// which any device or relay that has a copy can send.
+    pub fn waits_for_copy(&self, vault_channel: Option<&str>) -> bool {
+        !self.is_guest()
+            && !self.writable()
+            && vault_channel == Some(self.primary_key.as_str())
+            && self
+                .view()
+                .is_some_and(|view| view.head().is_none_or(|head| head.length == 0))
+    }
+
     /// `channel.local.length`: the local writer's oplog length.
     pub fn local_length(&self) -> u64 {
-        self.auto.local.length()
+        self.auto().map_or(0, |auto| auto.local.length())
     }
 
     /// `ctx.life.closing`.
@@ -781,15 +878,17 @@ impl Channel {
     /// `applied(bee)`: race the update against a one-second cap, best-effort. The last complete
     /// view stands when the budget expires or the update rejects.
     pub async fn applied(&self) {
-        let update = self.auto.update();
-        let _ = tokio::time::timeout(APPLIED_TIMEOUT, update).await;
+        if let Some(auto) = self.auto() {
+            let _ = tokio::time::timeout(APPLIED_TIMEOUT, auto.update()).await;
+        }
     }
 
     /// `applied` that surfaces an update which rejects before the cap expires; a timeout stays a
     /// benign budget expiry. The migrator uses this so a real update failure stops migration
     /// instead of trusting a stale view.
     pub async fn try_applied(&self) -> Result<(), String> {
-        bounded_update(APPLIED_TIMEOUT, self.auto.update()).await
+        let auto = self.require_live().map_err(|e| e.to_string())?;
+        bounded_update(APPLIED_TIMEOUT, auto.update()).await
     }
 
     /// `syncWriterCores`: hold an inactive core per linked device, straight from the
@@ -799,7 +898,10 @@ impl Channel {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
-        let wanted: HashSet<String> = match self.view_prefix("writer/").await {
+        let Some(auto) = self.booted() else {
+            return;
+        };
+        let wanted: HashSet<String> = match Self::read_prefix(auto.view.view(), "writer/").await {
             Ok(entries) => entries
                 .into_iter()
                 .filter_map(|(full, _)| {
@@ -849,27 +951,27 @@ impl Channel {
     }
 
     /// The applied view as a hyperbee.
-    pub fn view(&self) -> &Bee {
-        self.auto.view.view()
+    pub fn view(&self) -> Option<&Bee> {
+        self.auto().map(|auto| auto.view.view())
     }
 
     /// `view.get`: one decoded op.
     pub async fn view_get(&self, key: impl Into<Bytes>) -> Option<Value> {
-        let entry = self.view().get(key.into().as_ref()).await.ok()??;
+        let entry = self.view()?.get(key.into().as_ref()).await.ok()??;
         decode_op(entry.value)
     }
 
     /// `view.get` under a write timeout so a read never hangs on a sparse record.
     pub async fn view_get_timeout(&self, key: &[u8]) -> Option<Value> {
-        match tokio::time::timeout(Duration::from_secs(5), self.view().get(key)).await {
-            Ok(Ok(Some(entry))) => decode_op(entry.value),
-            _ => None,
-        }
+        decode_op(self.view_get_raw_timeout(key).await?)
     }
 
     /// Every non-system view key and value.
     pub async fn view_entries(&self) -> Result<Vec<(String, Bytes)>, ChannelError> {
-        let mut stream = self.view().range(RangeOptions::default());
+        let Some(view) = self.view() else {
+            return Ok(Vec::new());
+        };
+        let mut stream = view.range(RangeOptions::default());
         let mut out = Vec::new();
         while let Some(entry) = stream.next().await? {
             let key = String::from_utf8_lossy(&entry.key).into_owned();
@@ -880,11 +982,45 @@ impl Channel {
 
     /// A prefix range (`gte: prefix`, `lt: prefix\xff`).
     pub async fn view_prefix(&self, prefix: &str) -> Result<Vec<(String, Bytes)>, ChannelError> {
-        let mut stream = self.view().range(RangeOptions {
+        let Some(view) = self.view() else {
+            return Ok(Vec::new());
+        };
+        Self::read_prefix(view, prefix).await
+    }
+
+    /// A view read that waits at most [`VIEW_READ_TIMEOUT`] for each block.
+    fn bounded_range(view: &Bee, range: RangeOptions) -> hyperbee::RangeStream {
+        let read = hyperbee::ReadOptions {
+            timeout: Some(VIEW_READ_TIMEOUT),
+            ..Default::default()
+        };
+        view.range_with_options(range, read)
+    }
+
+    /// The blob store's `readable_entries`.
+    async fn readable_entries(&self) -> Result<ViewEntries, ChannelError> {
+        let Some(view) = self.view() else {
+            return Ok(Vec::new());
+        };
+        let mut stream = Self::bounded_range(view, RangeOptions::default());
+        let mut out = Vec::new();
+        loop {
+            match stream.next().await {
+                Ok(Some(entry)) => out.push((entry.key.to_vec(), entry.value.to_vec())),
+                Ok(None) => return Ok(out),
+                Err(error) if is_view_unavailable(&error) => return Ok(out),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    async fn read_prefix(view: &Bee, prefix: &str) -> Result<Vec<(String, Bytes)>, ChannelError> {
+        let range = RangeOptions {
             gte: Some(Bytes::from(prefix.as_bytes().to_vec())),
             lt: Some(Bytes::from([prefix.as_bytes(), &[0xff]].concat())),
             ..RangeOptions::default()
-        });
+        };
+        let mut stream = Self::bounded_range(view, range);
         let mut out = Vec::new();
         while let Some(entry) = stream.next().await? {
             out.push((
@@ -898,7 +1034,10 @@ impl Channel {
     /// `currentChannelEpoch()`.
     pub async fn current_epoch(&self) -> u64 {
         self.applied().await;
-        match tokio::time::timeout(Duration::from_secs(5), self.view().get(b"meta/epoch")).await {
+        let Some(view) = self.view() else {
+            return 1;
+        };
+        match tokio::time::timeout(VIEW_READ_TIMEOUT, view.get(b"meta/epoch")).await {
             Ok(Ok(Some(entry))) => {
                 let text = String::from_utf8_lossy(&entry.value);
                 let parsed = text.trim().parse::<u64>().unwrap_or(1);
@@ -910,7 +1049,7 @@ impl Channel {
 
     /// Raw bytes for `key` under a timeout so sparse reads never hang.
     pub async fn view_get_raw_timeout(&self, key: &[u8]) -> Option<Bytes> {
-        match tokio::time::timeout(Duration::from_secs(5), self.view().get(key)).await {
+        match tokio::time::timeout(VIEW_READ_TIMEOUT, self.view()?.get(key)).await {
             Ok(Ok(Some(entry))) => Some(entry.value),
             _ => None,
         }
@@ -934,7 +1073,7 @@ impl Channel {
 
     /// `localRole()`: owner, the granted role, or `None`.
     pub async fn local_role(&self) -> Option<String> {
-        if self.is_guest() {
+        if self.is_guest() || self.auto().is_none() {
             return None;
         }
         let writer = self.local_key();
@@ -965,7 +1104,7 @@ impl Channel {
 
     /// `listWriters()`.
     pub async fn list_writers(&self) -> Vec<Value> {
-        if self.is_guest() {
+        if self.is_guest() || self.auto().is_none() {
             return Vec::new();
         }
         self.applied().await;
@@ -1025,13 +1164,22 @@ impl Channel {
     /// until a grant lands it, with no limit: a caller that must give up bounds it with
     /// [`crate::node::admission::bound_admission`].
     pub async fn append(&self, op: Value) -> Result<(), ChannelError> {
+        self.append_on(self.require_live()?, op).await
+    }
+
+    // Startup also appends init and owner records before publishing the writer.
+    pub(super) async fn append_on(
+        &self,
+        auto: &Arc<Autobee>,
+        op: Value,
+    ) -> Result<(), ChannelError> {
         // Checked when this node writes, not in `decode_op`: replicated apply must index the same
         // ops as older nodes do.
         if let Some(reason) = crate::protocol::announce_write_error(&op, self.hooks.fixture) {
             return Err(ChannelError(reason.into()));
         }
-        match self.start_write(op).await? {
-            Some((before, writable)) => self.landed(before, writable).await,
+        match self.start_write(auto, op).await? {
+            Some((before, writable)) => self.landed(auto, before, writable).await,
             None => Ok(()),
         }
     }
@@ -1044,7 +1192,9 @@ impl Channel {
         authority: &Arc<dyn AppendAuthority>,
     ) -> Result<Option<String>, ChannelError> {
         let generation = authority.vault_generation();
-        let owner = self.until_closing(self.view().get(b"meta/owner")).await??;
+        let owner = self
+            .until_closing(self.require_live()?.view.view().get(b"meta/owner"))
+            .await??;
         if authority.vault_generation() != generation {
             return Err(ChannelError(if authority.vault_locked() {
                 "Vault is locked".into()
@@ -1074,10 +1224,14 @@ impl Channel {
 
     /// Everything up to Autobee holding the op. `Some((before, writable))` once appended, `None`
     /// when the dry-run accepts it as a no-op.
-    async fn start_write(&self, op: Value) -> Result<Option<(u64, bool)>, ChannelError> {
-        let writer_hex = self.local_key();
+    async fn start_write(
+        &self,
+        auto: &Arc<Autobee>,
+        op: Value,
+    ) -> Result<Option<(u64, bool)>, ChannelError> {
+        let writer_hex = hex_encode(auto.local.key());
         let authority = lock(&self.authority).clone();
-        let writable = self.writable();
+        let writable = auto.writable();
         let vault_key = authority
             .as_ref()
             .and_then(|authority| authority.vault_channel_key());
@@ -1137,8 +1291,7 @@ impl Channel {
         // - When `!writable` (optimistic append), validate once the local view has `meta/owner`
         //   replicated, or reject immediately if this writer is already revoked in the view.
         if writable {
-            let would_mutate = self
-                .auto
+            let would_mutate = auto
                 .dry_run(vec![raw.clone()], false)
                 .await
                 .map_err(|error| ChannelError(error.to_string()))?;
@@ -1196,12 +1349,11 @@ impl Channel {
             // An unadmitted writer has no role yet, so the dry-run would drop the write that
             // Autobee holds for a grant.
             let should_dry_run = !unadmitted
-                && self.view().head().is_some_and(|head| head.length > 0)
+                && auto.view.view().head().is_some_and(|head| head.length > 0)
                 && (has_writer_record
                     || (has_claim && self.view_has_key_timeout(b"meta/owner").await));
             if should_dry_run {
-                let would_mutate = self
-                    .auto
+                let would_mutate = auto
                     .dry_run(vec![raw.clone()], true)
                     .await
                     .map_err(|error| ChannelError(error.to_string()))?;
@@ -1213,6 +1365,12 @@ impl Channel {
             }
         }
 
+        // The `init` record only founds the channel, at the open that made the account.
+        if op_type != "init"
+            && let Some(authority) = &authority
+        {
+            authority.mark_account_used().await.map_err(ChannelError)?;
+        }
         self.use_primary.store(true, Ordering::Release);
         match op_type {
             "announce" | "source" => self.mark_has_entries(),
@@ -1222,9 +1380,8 @@ impl Channel {
             join(&format!("channel:{}", self.primary_key));
         }
 
-        let before = self.auto.local.length();
-        self.auto
-            .append(vec![raw], !writable)
+        let before = auto.local.length();
+        auto.append(vec![raw], !writable)
             .await
             .map_err(|error| ChannelError(error.to_string()))?;
         Ok(Some((before, writable)))
@@ -1232,16 +1389,20 @@ impl Channel {
 
     /// Waits until the local core holds the write. An unadmitted write grows it only once a grant
     /// lands, which can be never; it stops only when the node or this channel closes.
-    async fn landed(&self, before: u64, writable: bool) -> Result<(), ChannelError> {
+    async fn landed(
+        &self,
+        auto: &Arc<Autobee>,
+        before: u64,
+        writable: bool,
+    ) -> Result<(), ChannelError> {
         if writable {
-            self.auto
-                .updated()
+            auto.updated()
                 .await
                 .map_err(|error| ChannelError(error.to_string()))?;
         } else {
-            let _ = tokio::time::timeout(Duration::from_secs(5), self.auto.updated()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), auto.updated()).await;
         }
-        while self.auto.local.length() <= before {
+        while auto.local.length() <= before {
             // A failed open closes the channel before the node sets `closing`, and an update of a
             // closed channel never advances: without the channel check the poll ran on forever.
             if self.closing() || self.closed.load(Ordering::Acquire) {
@@ -1250,7 +1411,7 @@ impl Channel {
                 ));
             }
             tokio::time::sleep(WRITE_POLL).await;
-            let _ = tokio::time::timeout(APPLIED_TIMEOUT, self.auto.update()).await;
+            let _ = tokio::time::timeout(APPLIED_TIMEOUT, auto.update()).await;
         }
         self.sync_writer_cores().await;
         Ok(())
@@ -1280,7 +1441,7 @@ impl Channel {
         if !is_hex64(&key) {
             return Err(ChannelError("Invalid source key".into()));
         }
-        let _ = self.auto.update().await;
+        let _ = self.require_live()?.update().await;
         let writer = self.local_key();
         let owner = self.local_role().await.as_deref() == Some("owner");
         if let Ok(entries) = self.view_prefix("source/").await {
@@ -1502,29 +1663,45 @@ impl Channel {
         }
     }
 
-    /// The view's decoded announce/source records.
-    pub async fn records(&self) -> Vec<(String, Value)> {
-        let mut out = Vec::new();
-        if let Ok(entries) = self.view_entries().await {
-            for (key, value) in entries {
-                if is_system_view_key(&key) {
-                    continue;
+    /// `hasPersistedEntries`: whether the view shows a record. The node reads this before its
+    /// network exists, so a block that is not on disk ends the read. False is then "none seen",
+    /// never proof of an empty channel.
+    pub(super) async fn has_boot_records(auto: &Autobee) -> Result<bool, ChannelError> {
+        let mut stream = Self::bounded_range(auto.view.view(), RangeOptions::default());
+        loop {
+            match stream.next().await {
+                Ok(Some(entry)) => {
+                    if !is_system_view_key(&String::from_utf8_lossy(&entry.key))
+                        && decode_op(entry.value).is_some()
+                    {
+                        return Ok(true);
+                    }
                 }
-                if let Some(op) = decode_op(value) {
-                    out.push((key, op));
-                }
+                Ok(None) => return Ok(false),
+                Err(error) if is_view_unavailable(&error) => return Ok(false),
+                Err(error) => return Err(error.into()),
             }
         }
-        out
+    }
+
+    /// Whether the view proves that the channel has no owner record. A record that cannot be read
+    /// in time counts as present, as in the app: the founder must not write a second one.
+    pub(super) async fn lacks_owner(auto: &Autobee) -> Result<bool, ChannelError> {
+        let read = auto.view.view().get(b"meta/owner");
+        match tokio::time::timeout(VIEW_READ_TIMEOUT, read).await {
+            Err(_) => Ok(false),
+            Ok(Err(error)) if is_view_unavailable(&error) => Ok(false),
+            Ok(owner) => Ok(owner?.is_none()),
+        }
     }
 
     /// `await (isWorklet ? applied(channel) : channel.update())` when the primary is in use.
-    pub async fn prime(&self) {
-        if self.use_primary() {
+    pub(super) async fn prime(&self, auto: &Arc<Autobee>) {
+        if self.use_primary.load(Ordering::Acquire) {
             if self.worklet {
-                self.applied().await;
+                let _ = tokio::time::timeout(APPLIED_TIMEOUT, auto.update()).await;
             } else {
-                let _ = self.auto.update().await;
+                let _ = auto.update().await;
             }
         }
     }
@@ -1537,31 +1714,33 @@ impl Channel {
             core.close();
         }
         self.landings.close().await;
-        let _ = self.auto.close().await;
+        if let Some(auto) = self.booted() {
+            let _ = auto.close().await;
+        }
     }
 
     /// `channel.flushes`: Autobee's fast-forward stamp count, the threshold the seedable list
     /// uses to pin the owner's system and view cores.
     pub fn flushes(&self) -> u64 {
-        self.auto.flushes()
+        self.auto().map_or(0, |auto| auto.flushes())
     }
 
     /// `channel.views().slice(0, 2)`: the local system and view cores `(key, length)`.
-    pub async fn view_cores(&self) -> [([u8; 32], u64); 2] {
+    pub async fn view_cores(&self) -> Option<[([u8; 32], u64); 2]> {
+        let auto = self.auto()?;
         let system_core = {
-            let system = self.auto.system.lock().await;
+            let system = auto.system.lock().await;
             (system.bee.key(), system.bee.length())
         };
-        let view = self.auto.working_view.view();
-        [system_core, (view.key(), view.length())]
+        let view = auto.working_view.view();
+        Some([system_core, (view.key(), view.length())])
     }
 
     /// The channel's seedable core record, for HiveRelays.
     pub fn bootstrap_len(&self) -> (u64, u64) {
-        (
-            self.auto.bootstrap.length(),
-            self.auto.bootstrap.byte_length(),
-        )
+        self.auto().map_or((0, 0), |auto| {
+            (auto.bootstrap.length(), auto.bootstrap.byte_length())
+        })
     }
 
     pub fn writer_core_len(&self, hex: &str) -> Option<(u64, u64)> {
@@ -1594,7 +1773,7 @@ impl ChannelView for Arc<Channel> {
         self.hooks.fixture
     }
 
-    fn local_writer(&self) -> [u8; 32] {
+    fn local_writer(&self) -> Option<[u8; 32]> {
         Channel::local_writer(self)
     }
 
@@ -1619,13 +1798,20 @@ impl ChannelView for Arc<Channel> {
 
     fn entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
         Box::pin(async move {
-            let mut stream = self.view().range(RangeOptions::default());
+            let Some(view) = self.view() else {
+                return Ok(Vec::new());
+            };
+            let mut stream = view.range(RangeOptions::default());
             let mut out = Vec::new();
             while let Some(entry) = stream.next().await? {
                 out.push((entry.key.to_vec(), entry.value.to_vec()));
             }
             Ok(out)
         })
+    }
+
+    fn readable_entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
+        Box::pin(Channel::readable_entries(self))
     }
 
     fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>> {
@@ -1650,8 +1836,8 @@ impl ChannelView for Channel {
         self.hooks.fixture
     }
 
-    fn local_writer(&self) -> [u8; 32] {
-        *self.auto.local.key()
+    fn local_writer(&self) -> Option<[u8; 32]> {
+        Some(*self.auto()?.local.key())
     }
 
     fn primary_key(&self) -> [u8; 32] {
@@ -1675,13 +1861,20 @@ impl ChannelView for Channel {
 
     fn entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
         Box::pin(async move {
-            let mut stream = self.view().range(RangeOptions::default());
+            let Some(view) = self.view() else {
+                return Ok(Vec::new());
+            };
+            let mut stream = view.range(RangeOptions::default());
             let mut out = Vec::new();
             while let Some(entry) = stream.next().await? {
                 out.push((entry.key.to_vec(), entry.value.to_vec()));
             }
             Ok(out)
         })
+    }
+
+    fn readable_entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
+        Box::pin(Channel::readable_entries(self))
     }
 
     fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>> {
@@ -1876,6 +2069,10 @@ mod tests {
         fn sign_claim(&self, channel: &str, writer: &str) -> Option<String> {
             Some(self.0.sign_claim(channel, writer))
         }
+
+        fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     fn memory_mux_pair() -> (protomux::Mux, protomux::Mux) {
@@ -1944,9 +2141,9 @@ mod tests {
         // Negative control: without vault authority, removing the sole owner must be refused.
         let (mux_ab, mux_ba) = memory_mux_pair();
         store_a.replicate(&mux_ab);
-        ch_a.auto().wakeup.add_stream(&mux_ab);
+        ch_a.auto().expect("open").wakeup.add_stream(&mux_ab);
         store_b.replicate(&mux_ba);
-        ch_b.auto().wakeup.add_stream(&mux_ba);
+        ch_b.auto().expect("open").wakeup.add_stream(&mux_ba);
 
         for _ in 0..200 {
             ch_b.applied().await;
@@ -1991,8 +2188,13 @@ mod tests {
 
         let _ = ch_a
             .auto()
-            .wakeup(ch_b.local_writer(), ch_b.local_length())
+            .expect("open")
+            .wakeup(ch_b.local_writer().expect("writer"), ch_b.local_length())
             .await;
+        // Both views decide the checks below: the promotion is read from B's view, and the
+        // last-owner guard at the end reads A's own view (`revoked/<A's local key>`). Wait for
+        // both, or A can still believe it may claim when its guard is exercised.
+        let revoked_key = format!("revoked/{primary_hex}");
         for _ in 0..200 {
             ch_a.applied().await;
             ch_b.applied().await;
@@ -2005,7 +2207,8 @@ mod tests {
             let primary_gone = !writers
                 .iter()
                 .any(|w| w.get("key").and_then(Value::as_str) == Some(primary_hex.as_str()));
-            if promoted && primary_gone {
+            let a_applied_revoke = ch_a.view_has_key_timeout(revoked_key.as_bytes()).await;
+            if promoted && primary_gone && a_applied_revoke {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

@@ -166,8 +166,10 @@ fn open(
         mnemonic: mnemonic_of(case),
         master_seed: master_seed_of(case),
         vault_key: None,
+        replace_account: false,
         best_effort_vault_key: false,
         guest: false,
+        found: false,
         channel,
     })
     .map_err(|error| {
@@ -408,8 +410,10 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         mnemonic: None,
         master_seed: None,
         vault_key: None,
+        replace_account: false,
         best_effort_vault_key: false,
         guest: false,
+        found: false,
         channel: channel.clone(),
     })
     .expect("open legacy identity.json");
@@ -453,6 +457,7 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
                 owner_public_key: expected.owner_public_key.clone(),
                 founded: expected.channel_key.clone(),
                 seal_public_key: expected.seal_public_key_hex.clone(),
+                account: Default::default(),
             },
             "",
             Some(&json!({
@@ -468,8 +473,10 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         mnemonic: None,
         master_seed: None,
         vault_key: None,
+        replace_account: false,
         best_effort_vault_key: false,
         guest: false,
+        found: false,
         channel,
     })
     .expect("open locked vault");

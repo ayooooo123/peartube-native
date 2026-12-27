@@ -226,6 +226,8 @@ pub struct StartRequest {
     pub settings: Value,
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
+    /// The person asked to restore or link the account of this start; else the saved one stays.
+    pub replace_account: bool,
     pub use_receiver_key: Option<Value>,
     /// A throwaway channel that saves no seed (a TV before it links).
     pub guest: Option<Value>,
@@ -358,6 +360,10 @@ impl Default for MigrateLocalLibraryRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct GenerateRecoveryPhraseRequest {
     pub word_count: Option<usize>,
+    /// The folder that Create will start in. Words that it would refuse are not made, unless the
+    /// person was asked and `replace_account` says so.
+    pub storage_dir: Option<String>,
+    pub replace_account: bool,
 }
 
 /// `claimDevice`.
@@ -1558,8 +1564,39 @@ where
         }
     }
 
-    /// The old swarm's listener goes first: closing it fires an update per connection.
-    async fn close_worker(&mut self) {
+    /// A start that fails after the node opened closes what it opened, then undoes the account
+    /// replacement that start made, if any. A rollback that cannot put the old account back
+    /// replaces the start's own failure, as the app reports `ACCOUNT_ROLLBACK_FAILED` for it.
+    ///
+    /// The node goes first: while it is open it still writes, so the files must not be restored
+    /// under it. A close that does not complete leaves the account replacement alone and reports
+    /// the rollback as failed.
+    async fn close_after_failed_start(&mut self, node: &Arc<N>, error: String) -> String {
+        if !self.close_worker().await {
+            crate::diagnostics::log(
+                crate::diagnostics::Level::Error,
+                format_args!("the node did not close; the account replacement was not undone"),
+            );
+            return "ACCOUNT_ROLLBACK_FAILED: Could not restore the previous account: the node did \
+                    not close"
+                .to_owned();
+        }
+        match node.rollback_start_replacement().await {
+            Ok(()) => error,
+            Err(failure) => {
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Error,
+                    format_args!("could not restore the previous account: {failure}"),
+                );
+                failure.to_string()
+            }
+        }
+    }
+
+    /// The old swarm's listener goes first: closing it fires an update per connection. Answers
+    /// whether the node closed (or there was none), so a caller that must not write under a live
+    /// node can check it.
+    async fn close_worker(&mut self) -> bool {
         let migrate = self.migrate_task.take();
         for task in self.node_tasks.iter().chain(&migrate) {
             task.abort();
@@ -1619,24 +1656,30 @@ where
                 );
             }
         }
-        let Some(node) = node else { return };
+        let Some(node) = node else { return true };
         if let Some(unlisten) = self.swarm_unlisten.take() {
             unlisten();
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, node.close()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => crate::diagnostics::log(
-                crate::diagnostics::Level::Error,
-                format_args!("node close failed: {error}"),
-            ),
-            Err(_) => crate::diagnostics::log(
-                crate::diagnostics::Level::Error,
-                format_args!(
-                    "app: node.close() timed out after {}s total shutdown budget",
-                    TEARDOWN_TIMEOUT.as_secs()
-                ),
-            ),
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Error,
+                    format_args!("node close failed: {error}"),
+                );
+                false
+            }
+            Err(_) => {
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Error,
+                    format_args!(
+                        "app: node.close() timed out after {}s total shutdown budget",
+                        TEARDOWN_TIMEOUT.as_secs()
+                    ),
+                );
+                false
+            }
         }
     }
 
@@ -1761,9 +1804,10 @@ where
             .map(|s| s.trim().to_lowercase())
             .filter(|s| protocol::is_hex64(s))
             .or(settings_seed);
-        options.join = !found
-            && (master_seed.is_some() || options.mnemonic.is_some())
-            && options.tracker.is_none();
+        // An iPhone sends the words of "Create channel" without the channel key too: `create_node`
+        // tells it from a link by the `found` mark, and only for words that are new to the folder.
+        options.join =
+            (master_seed.is_some() || options.mnemonic.is_some()) && options.tracker.is_none();
         // A guest start stays a guest: the host chose it because node/ held no account.
         let names = (!request.keep_current_storage && !guest).then(|| {
             (
@@ -1796,6 +1840,7 @@ where
             "bestEffortVaultKey": best_effort_vault_key,
             "join": options.join,
             "found": found,
+            "replaceAccount": request.replace_account,
             "guest": guest,
             "sources": options.sources,
             "relayThrough": options.relay_through,
@@ -1838,21 +1883,34 @@ where
         node.set_cache_max_bytes(options.cache_max_gb * 1e9).await;
         self.lan_wanted = options.lan;
         self.move_lan().await;
-        self.start_loopback_api(node.clone(), true).await?;
-        self.reconcile_post_start_migration(
-            &node,
-            &options.storage,
-            guest,
-            options.tracker.is_some(),
-            request.skip_auto_migrate,
-            &vault,
-        )
+        // A reported failure closes what this start opened, then puts back what an explicit
+        // replacement replaced; the failure itself still reaches the caller. Only a start the app
+        // accepts commits the replacement, so its records are dropped and the files stay.
+        let outcome = async {
+            self.start_loopback_api(node.clone(), true).await?;
+            self.reconcile_post_start_migration(
+                &node,
+                &options.storage,
+                guest,
+                options.tracker.is_some(),
+                request.skip_auto_migrate,
+                &vault,
+            )
+            .await;
+            let discovered = node
+                .discovered_sources()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(self.report(discovered).await)
+        }
         .await;
-        let discovered = node
-            .discovered_sources()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(self.report(discovered).await)
+        match outcome {
+            Ok(report) => {
+                node.commit_start_replacement().await;
+                Ok(report)
+            }
+            Err(error) => Err(self.close_after_failed_start(&node, error).await),
+        }
     }
 
     async fn reconcile_post_start_migration(
@@ -2537,6 +2595,12 @@ where
         &self,
         request: GenerateRecoveryPhraseRequest,
     ) -> Result<RecoveryPhrase, String> {
+        if let Some(dir) = request.storage_dir.as_deref().filter(|d| !d.is_empty())
+            && !request.replace_account
+        {
+            crate::identity::assert_room_for_new_account(std::path::Path::new(dir))
+                .map_err(|error| error.to_string())?;
+        }
         let (mnemonic, channel_key, account_key) =
             crate::mnemonic::generate_recovery_phrase(request.word_count.unwrap_or(12));
         Ok(RecoveryPhrase {
@@ -2999,11 +3063,14 @@ pub(crate) fn idle_status() -> Status {
         up_bps: zero(),
     };
     Status {
+        settings_account: String::new(),
+        account_channel: String::new(),
         guest: false,
         tracker: String::new(),
         channel: String::new(),
         writer: String::new(),
         writable: false,
+        channel_problem: String::new(),
         blobs: String::new(),
         blob_bytes: 0,
         cached_bytes: 0,
@@ -4756,6 +4823,46 @@ mod suspend_tests {
             "vault.enc must live in the single node directory"
         );
         host.shutdown();
+    }
+
+    /// App `test/create-keeps-words.test.js`: the iPhone sends "Create channel" as the words with the
+    /// `found` mark. New words found their channel. Words that linked this device found nothing.
+    #[test]
+    fn a_create_mark_founds_only_words_that_are_new_to_the_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let created = crate::mnemonic::derive_identity(words).expect("derive");
+        let start = |folder: &str, marks: &'static [bool]| {
+            let host = Arc::new(AppHost::spawn(None).expect("spawn"));
+            let folder = dir.path().join(folder).display().to_string();
+            let writer = done(&call(
+                &host,
+                Box::new(move |app| {
+                    Box::pin(async move {
+                        for found in marks {
+                            app.start(StartRequest {
+                                storage_dir: Some(folder.clone()),
+                                settings: json!({
+                                    "mnemonic": words,
+                                    "found": found,
+                                    "lanDiscovery": false,
+                                    "bootstrap": ["127.0.0.1:9"],
+                                }),
+                                ..StartRequest::default()
+                            })
+                            .await?;
+                        }
+                        let node = app.node().ok_or("missing node")?;
+                        Ok(node.status().await.writer)
+                    })
+                }),
+            ))
+            .expect("start");
+            host.shutdown();
+            writer
+        };
+        assert_eq!(start("created", &[true]), created.channel_key);
+        assert_ne!(start("linked", &[false, true]), created.channel_key);
     }
 
     /// `keepCurrentStorage: true` preserves the prior active storage directory even when a

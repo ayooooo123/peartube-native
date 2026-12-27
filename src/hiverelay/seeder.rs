@@ -288,7 +288,7 @@ struct Inner {
     replicas: u64,
     ttl_days: u64,
     include_cached: bool,
-    publisher: hypercore::crypto::KeyPair,
+    publisher: std::sync::OnceLock<hypercore::crypto::KeyPair>,
     accepted: Mutex<HashMap<String, AcceptedRelay>>,
     denied: Mutex<HashMap<String, DeniedRelay>>,
     /// The status lists keep their `Map` insertion order, so each first insertion is numbered.
@@ -359,16 +359,32 @@ fn is_hex64(text: &str) -> bool {
 
 /// `channel.local.keyPair?.secretKey || store.primaryKey`: the local writer core's secret when
 /// this node writes, so a relay keeps the publisher key it had.
-fn seed_material(node: &CoreNode) -> Vec<u8> {
-    let local = node.channel().auto().local.key();
-    let discovery = hypercore::crypto::discovery_key(local);
-    if let Ok(Some(auth)) = node.store().storage().get_auth(&discovery)
-        && let Some(pair) = auth.key_pair
-        && let Some(secret) = pair.secret_key
-    {
-        return secret.to_vec();
+fn writer_publisher(node: &CoreNode) -> Option<hypercore::crypto::KeyPair> {
+    let local = &node.channel().auto()?.local;
+    let auth = node
+        .store()
+        .storage()
+        .get_auth(local.discovery_key())
+        .ok()?;
+    let secret = auth
+        .and_then(|auth| auth.key_pair)
+        .and_then(|pair| pair.secret_key);
+    // Fall back only when a live writer has no secret, never when it was wiped.
+    match secret {
+        Some(mut secret) => {
+            let publisher = publisher_from_secret(&secret);
+            zeroize::Zeroize::zeroize(&mut secret);
+            publisher
+        }
+        None => publisher_from_secret(node.store().primary_key()),
     }
-    node.store().primary_key().to_vec()
+}
+
+fn publisher_from_secret(secret: &[u8]) -> Option<hypercore::crypto::KeyPair> {
+    secret
+        .iter()
+        .any(|byte| *byte != 0)
+        .then(|| publisher_key(secret))
 }
 
 /// `p2pAcceptedRelays`: every accepting relay in the order it first accepted.
@@ -421,7 +437,6 @@ impl HiverelaySeeder {
         onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let parsed = parse_config(&config.relays, config.api_key.as_deref(), config.discover);
-        let publisher = publisher_key(&seed_material(&node));
         let seeder = Self(Arc::new(Inner {
             node,
             traffic,
@@ -431,7 +446,7 @@ impl HiverelaySeeder {
             replicas: config.replicas.max(1),
             ttl_days: config.ttl_days.max(1),
             include_cached: config.include_cached,
-            publisher,
+            publisher: std::sync::OnceLock::new(),
             accepted: Mutex::new(HashMap::new()),
             denied: Mutex::new(HashMap::new()),
             relay_seq: AtomicU64::new(0),
@@ -457,6 +472,24 @@ impl HiverelaySeeder {
         // Wire every relay, not only recruiting ones, as the app does: a replica relay is marked
         // bulk only once this channel opens, and until then its backfill reads as a viewer here,
         // so this relay's busy claim holds that same backfill.
+        let weak = Arc::downgrade(&seeder.0);
+        seeder.0.node.on_channel_ready(move || {
+            let Some(inner) = weak.upgrade() else {
+                return true;
+            };
+            if inner.closed.load(Ordering::SeqCst) {
+                return true;
+            }
+            let Some(pair) = writer_publisher(&inner.node) else {
+                return false;
+            };
+            // One key for the seeder's life, as in the app. The hook leaves the list once it has
+            // set the key, so a second key is a fault: the first one stays.
+            if inner.publisher.set(pair).is_err() {
+                eprintln!("hiverelay: refused a second publisher key");
+            }
+            true
+        });
         seeder.ensure_swarm_wiring();
         seeder
     }
@@ -671,7 +704,10 @@ impl HiverelaySeeder {
         }
 
         let mut p2p_broadcasts = 0u64;
-        if need_p2p && !self.closed() {
+        if need_p2p
+            && !self.closed()
+            && let Some(publisher) = self.0.publisher.get()
+        {
             let last = self.0.last_page_at.load(Ordering::SeqCst);
             let now = now_ms();
             if last > 0 && now.saturating_sub(last) < PAGE_INTERVAL_MS {
@@ -726,13 +762,13 @@ impl HiverelaySeeder {
                     ),
                     bounty_rate: 0,
                     ttl_seconds: self.0.ttl_days * 86_400,
-                    publisher_pubkey: self.0.publisher.public_key,
+                    publisher_pubkey: publisher.public_key,
                     publisher_signature: [0; 64],
                     revocable: 1,
                     unseed_freeze_ms: 0,
                     durability: 0,
                 };
-                request.sign(&self.0.publisher);
+                request.sign(publisher);
                 requests.push((core.key.clone(), request));
             }
             *self.0.current_requests.lock().expect("requests") = requests.clone();
@@ -1369,7 +1405,13 @@ impl HiverelaySeeder {
         );
         out.insert(
             "publisherPubkey".into(),
-            json!(hex(&self.0.publisher.public_key)),
+            json!(
+                self.0
+                    .publisher
+                    .get()
+                    .map(|pair| hex(&pair.public_key))
+                    .unwrap_or_default()
+            ),
         );
         out.insert("beaconDriveKey".into(), json!(beacon_drive));
         out.insert("httpPinnedCores".into(), json!(pinned.len()));
@@ -1638,6 +1680,16 @@ mod tests {
         assert_eq!(rows[0]["pubkey"], "ff".repeat(32));
         assert_eq!(rows[0]["at"].as_u64(), Some(200), "the last denial wins");
         assert_eq!(rows[1]["pubkey"], "ee".repeat(32));
+    }
+
+    #[test]
+    fn a_wiped_secret_cannot_become_a_publisher() {
+        assert!(publisher_from_secret(&[0; 64]).is_none());
+        assert!(publisher_from_secret(&[0; 32]).is_none());
+        assert_eq!(
+            publisher_from_secret(&[7; 64]).expect("key").public_key,
+            publisher_key(&[7; 64]).public_key
+        );
     }
 
     /// A node with one published video, so it has seedable cores.

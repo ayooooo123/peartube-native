@@ -48,6 +48,7 @@ pub mod providers;
 pub mod relay;
 pub mod replicate;
 pub mod resolution;
+pub mod saved_account;
 pub mod search;
 pub mod settings;
 pub mod ssrf;

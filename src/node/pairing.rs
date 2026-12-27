@@ -364,6 +364,8 @@ pub struct SeedSwitchTx {
 /// What [`DevicePairing`] reads from and asks of the owning node.
 pub trait PairHost: Send + Sync + 'static {
     fn closing(&self) -> bool;
+    /// `ctx.identity.markAccountUsed()`: before the seed leaves this device.
+    fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>>;
     fn is_vault_locked(&self) -> bool;
     fn vault(&self) -> Option<VaultIdentity>;
     fn primary_key(&self) -> String;
@@ -1082,6 +1084,10 @@ impl DevicePairing {
             )
         };
 
+        if let Err(error) = self.host.mark_account_used().await {
+            invite_enc_key.zeroize();
+            return Err(error);
+        }
         if self.host.is_vault_locked() {
             invite_enc_key.zeroize();
             return Err("Vault is locked".to_owned());
@@ -1552,6 +1558,9 @@ mod tests {
     }
 
     impl PairHost for FakeHost {
+        fn mark_account_used(&self) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
         fn closing(&self) -> bool {
             false
         }

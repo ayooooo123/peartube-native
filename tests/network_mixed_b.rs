@@ -498,6 +498,7 @@ fn js_owner_limits_a_rust_cowriter_and_purges_it() {
         rt.block_on(
             channel
                 .auto()
+                .expect("open channel")
                 .append(vec![bytes::Bytes::from(spam.to_string())], true),
         )
         .expect("an ungranted writer still appends optimistically");
@@ -593,6 +594,7 @@ fn malformed_rust_announce_leaves_the_js_tracker_intact() {
         rt.block_on(
             channel
                 .auto()
+                .expect("open channel")
                 .append(vec![bytes::Bytes::from(HOSTILE_ANNOUNCE)], true),
         )
         .expect("the hostile announce is appended");
