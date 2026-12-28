@@ -3936,6 +3936,79 @@ async fn an_empty_copy_plan_still_keeps_the_history_when_the_marker_write_is_ref
     node.close().await.expect("close");
 }
 
+/// A run that cannot read one channel of the old folder stops before its finishing save. The
+/// titles that the library already holds must be saved by then, also when there is nothing to
+/// copy: else a title that the user deletes next is copied back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_copy_plan_that_stops_early_still_keeps_a_deleted_title_deleted() {
+    const FILM: &str = "imdb:tt9400006";
+    let (old, _) = old_folder(FILM, &[]).await;
+    let owner_dir = tempfile::tempdir().expect("owner");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    let primary = owner.status().await.channel;
+    let options = || MigrateOptions {
+        legacy_dirs: vec![storage(old.path())],
+        cleanup_ghosts: true,
+        force: false,
+    };
+    let copy = owner.migrate_local_library(options()).await.expect("copy");
+    assert_eq!(copy.copied, 1, "{copy:?}");
+    let marker = old.path().join(format!(
+        ".migrated-to-{}",
+        primary.get(..16).expect("prefix")
+    ));
+    std::fs::remove_file(&marker).expect("drop the marker");
+
+    // The folder also names a channel whose head record is damaged.
+    let store = corestore::Corestore::open(&old.path().join("corestore")).expect("old store");
+    let damaged = store
+        .namespace("damaged")
+        .get(corestore::GetOptions::name("local"))
+        .await
+        .expect("damaged channel");
+    damaged
+        .append(&[b"entry".as_slice()])
+        .await
+        .expect("a block");
+    let key = *damaged.key();
+    damaged
+        .set_user_data("autobee/local", Some(&key))
+        .await
+        .expect("local writer");
+    damaged
+        .set_user_data("autobee/head", Some(&[0xff]))
+        .await
+        .expect("damaged head");
+    damaged.close();
+    store.close().await;
+    let founded: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    std::fs::write(
+        old.path().join("identity.json"),
+        json!({ "mnemonic": PHRASE_PHONE, "founded": founded }).to_string(),
+    )
+    .expect("legacy identity");
+
+    for (run, expected) in [1, 0].into_iter().enumerate() {
+        let stopped = owner
+            .migrate_local_library(options())
+            .await
+            .expect_err("a channel that cannot be read stops the run");
+        assert!(
+            stopped.contains(&format!("legacy channel {founded} could not be read")),
+            "{stopped}"
+        );
+        let rows = owner
+            .search(Some(FILM), SearchOptions::default())
+            .await
+            .expect("search");
+        assert_eq!(rows.len(), expected, "run {run}: {rows:?}");
+        for film in rows {
+            owner.remove(&film.key).await.expect("remove");
+        }
+    }
+    owner.close().await.expect("close owner");
+}
+
 /// `saveMarkerOrHistory`: an old folder that refuses the marker write leaves the same history
 /// beside the active store, so a later start still knows what the copy had reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
