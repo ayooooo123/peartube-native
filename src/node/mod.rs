@@ -495,11 +495,10 @@ pub trait Node: Send + Sync + 'static {
     ) -> impl Future<Output = Value> + Send {
         async { Value::Null }
     }
-    /// `reclaimLegacyStorage({ legacyDirs, protectDirs, importDiscoverFollows })`.
+    /// `reclaimLegacyStorage({ legacyDirs, importDiscoverFollows })`.
     fn reclaim_legacy_storage(
         &self,
         _legacy_dirs: Vec<String>,
-        _protect_dirs: Vec<String>,
         _import_follows: Option<migrate::FollowsImporter>,
     ) -> impl Future<Output = Result<ReclaimLegacyStorageResult, String>> + Send {
         async { Ok(ReclaimLegacyStorageResult::default()) }

@@ -4,7 +4,7 @@
 //! running channel with no byte copied, videos in distinct legacy storage folders are streamed and
 //! verified into the running store, and those channels' ghost sources go.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,21 +14,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared as SharedRun};
-use hypercore::Session;
+use hypercore::{GetOptions as HypercoreGetOptions, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWriteExt};
 
 use super::PutSource;
 use super::account::probe_local;
 use super::api::{Blob, PutMeta};
 use super::blobs::{BlobsError, announce_from_op};
-use super::channel::{Channel, read_channel_announces};
+use super::channel::{Channel, open_channel_announces, read_channel_announces};
 use super::core::Shared;
 use super::meta_helpers::parse_hex32;
 use crate::app_settings::js_truthy;
+use crate::cast::disk::free_disk_bytes_or_unbounded;
 use crate::external::store::{find_quarantine_backup, write_json_state};
-use crate::protocol::{hex_encode, is_hex64, js_trim};
+use crate::protocol::{decode_op, hex_encode, is_hex64, js_trim};
 
 /// `migrateLocalLibrary(opts)`: `legacyDirs` are storage folders of older installs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,17 +51,13 @@ impl Default for MigrateOptions {
     }
 }
 
-/// Per-legacy-folder migration outcome used by `reclaimLegacyStorage`.
+/// Per-legacy-folder migration outcome.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyDirMigration {
     pub dir: String,
+    /// The folder's marker says that its copy finished.
     pub complete: bool,
-    pub locked: u64,
-    /// The folder held a valid `.migrated-to-` marker in this run, or this run wrote it. Not
-    /// part of the result JS sees.
-    #[serde(skip)]
-    pub marked: bool,
 }
 
 /// What `migrateLocalLibrary` moved into the running channel.
@@ -75,7 +73,8 @@ pub struct MigrateResult {
     pub dirs: Vec<LegacyDirMigration>,
 }
 
-/// Outcome of `reclaimLegacyStorage`.
+/// Outcome of `reclaimLegacyStorage`. No folder is ever deleted, so `removed` and `freed_bytes`
+/// are 0; `kept` and `kept_bytes` tell what stays on disk.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReclaimLegacyStorageResult {
@@ -83,6 +82,7 @@ pub struct ReclaimLegacyStorageResult {
     pub removed: u64,
     pub freed_bytes: u64,
     pub kept: u64,
+    pub kept_bytes: u64,
 }
 
 /// The running `migrateLocalLibrary` (`inflight`): a call while it runs gets its result.
@@ -94,6 +94,307 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn closing(shared: &Shared) -> bool {
     shared.closing.load(Ordering::Acquire)
+}
+
+/// `MIGRATION_MARKER_VERSION`. 3: the marker also exists while a copy is unfinished, and a
+/// finished one can name titles it could not copy.
+const MIGRATION_MARKER_VERSION: u64 = 3;
+
+/// `Number.MAX_SAFE_INTEGER`: the largest count the app's `readMarker` accepts
+/// (`Number.isSafeInteger`). A larger number proves nothing there, so this side rescans too.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// `COPY_FREE_MARGIN`: space a copy leaves free. The store still needs room for its log and its
+/// compaction.
+const COPY_FREE_MARGIN: u64 = 512 * 1024 * 1024;
+
+/// Maximum local writer oplog blocks scanned when upgrading a released v2 marker.
+const MAX_V2_LOG_BLOCKS: u64 = 100_000;
+
+/// One regular file entry inside `<old>/corestore` for the cross-engine store stamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreStampEntry {
+    pub rel: String,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
+
+/// Snapshot of `<old>/corestore` regular files (`readStoreStamp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreStamp {
+    pub hash: String,
+    pub max_mtime_ms: i64,
+}
+
+/// Cross-engine SHA-256 over sorted `<rel>\0<size>\0<mtimeMs>\n` lines (`hashStoreEntries`).
+pub fn hash_store_entries(entries: &[StoreStampEntry]) -> String {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.rel.as_bytes().cmp(b.rel.as_bytes()));
+    let mut hasher = Sha256::new();
+    for entry in &sorted {
+        hasher.update(format!("{}\0{}\0{}\n", entry.rel, entry.size, entry.mtime_ms).as_bytes());
+    }
+    hex_encode(&hasher.finalize())
+}
+
+fn system_time_to_mtime_ms(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).ok(),
+        Err(err) => {
+            let ms = i64::try_from(err.duration().as_millis()).ok()?;
+            ms.checked_neg()
+        }
+    }
+}
+
+fn collect_store_entries(base: &Path, prefix: &str, out: &mut Vec<StoreStampEntry>) -> Option<()> {
+    let entries = std::fs::read_dir(base).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_store_entries(&path, &rel, out)?;
+        } else if meta.is_file() {
+            let mtime_ms = system_time_to_mtime_ms(meta.modified().ok()?)?;
+            out.push(StoreStampEntry {
+                rel,
+                size: meta.len(),
+                mtime_ms,
+            });
+        }
+    }
+    Some(())
+}
+
+/// Cheap regular-file fingerprint of `<dir>/corestore` (`readStoreStamp`). Any I/O error returns
+/// `None` so callers rescan rather than trusting a partial read.
+pub fn read_store_stamp(dir: &Path) -> Option<StoreStamp> {
+    let cs_dir = dir.join("corestore");
+    let mut entries = Vec::new();
+    collect_store_entries(&cs_dir, "", &mut entries)?;
+    let max_mtime_ms = entries.iter().map(|e| e.mtime_ms).max().unwrap_or(0);
+    Some(StoreStamp {
+        hash: hash_store_entries(&entries),
+        max_mtime_ms,
+    })
+}
+
+/// What a copy run of an old folder reported.
+struct CopyResult {
+    copied: u64,
+    locked: u64,
+    unmigrated: u64,
+    missing: Vec<Value>,
+}
+
+/// What the copy of an old folder into the channel `to` has done, saved in that folder
+/// (`readMarker`). `titles` is kept in every marker state so a rescan never brings back a title
+/// the user deleted. `finished` is true only when `unmigrated == 0` and the folder's `corestore`
+/// has not changed since the marker was written. `follows`: its Discover follows were imported.
+struct Marker {
+    path: PathBuf,
+    to: String,
+    result: Option<CopyResult>,
+    store: Option<String>,
+    titles: BTreeSet<String>,
+    follows: bool,
+    finished: bool,
+    legacy_v2: bool,
+}
+
+impl Marker {
+    /// A damaged marker, an unfinished or retryable marker, or one whose old store changed since
+    /// the marker was written means a new scan.
+    fn read(dir: &Path, to: &str) -> Self {
+        let mut marker = Self {
+            path: dir.join(format!(".migrated-to-{}", to.get(..16).unwrap_or(to))),
+            to: to.to_owned(),
+            result: None,
+            store: None,
+            titles: BTreeSet::new(),
+            follows: false,
+            finished: false,
+            legacy_v2: false,
+        };
+        let saved = match std::fs::read(&marker.path) {
+            Ok(raw) => serde_json::from_slice::<Value>(&raw).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return marker,
+            Err(error) => Err(error.to_string()),
+        };
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                eprintln!("migration marker read failed; rescanning: {error}");
+                return marker;
+            }
+        };
+        if saved.get("to").and_then(Value::as_str) != Some(to) {
+            return marker;
+        }
+        let number = |field: &str| saved.get(field).and_then(Value::as_u64);
+        let rows = |field: &str| saved.get(field).and_then(Value::as_array);
+        let current = number("version") == Some(MIGRATION_MARKER_VERSION);
+        if current && let Some(titles) = rows("titles") {
+            marker.titles = titles
+                .iter()
+                .filter_map(|title| title.as_str().map(str::to_owned))
+                .collect();
+        }
+        marker.follows = current && saved.get("follows").and_then(Value::as_bool) == Some(true);
+        let unmigrated = number("unmigrated").filter(|count| *count <= MAX_SAFE_INTEGER);
+        if current && let Some(unmigrated) = unmigrated {
+            let saved_store = saved
+                .get("store")
+                .and_then(Value::as_str)
+                .filter(|s| is_hex64(s))
+                .map(str::to_ascii_lowercase);
+            marker.result = Some(CopyResult {
+                copied: number("copied").unwrap_or(0),
+                locked: number("locked").unwrap_or(0),
+                unmigrated,
+                missing: rows("missing").cloned().unwrap_or_default(),
+            });
+            marker.store = saved_store.clone();
+            if unmigrated == 0
+                && let (Some(want), Some(stamp)) = (saved_store.as_deref(), read_store_stamp(dir))
+                && stamp.hash == want
+            {
+                marker.finished = true;
+            }
+        } else if number("version") == Some(2) && unmigrated == Some(0) {
+            // A late save can have an mtime at or before `at`. Check the local log once before upgrading.
+            marker.legacy_v2 = true;
+        }
+        marker
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut saved = serde_json::json!({
+            "version": MIGRATION_MARKER_VERSION,
+            "to": self.to.as_str(),
+            "at": at,
+            "titles": self.titles,
+        });
+        if let Some(result) = &self.result {
+            saved["copied"] = result.copied.into();
+            saved["locked"] = result.locked.into();
+            saved["unmigrated"] = result.unmigrated.into();
+            saved["missing"] = Value::Array(result.missing.clone());
+            if result.unmigrated == 0
+                && let Some(store) = &self.store
+            {
+                saved["store"] = store.as_str().into();
+            }
+        }
+        if self.follows {
+            saved["follows"] = true.into();
+        }
+        write_json_state(&self.path, format!("{saved}\n").as_bytes()).map_err(|error| {
+            format!(
+                "writing migration marker {} failed: {}",
+                self.path.display(),
+                error.message()
+            )
+        })
+    }
+}
+
+/// Whether `dir` holds a finished marker for `primary` whose store stamp matches (`Marker::read`).
+pub(crate) fn is_marker_finished(dir: &Path, primary: &str) -> bool {
+    Marker::read(dir, primary).finished
+}
+
+/// `RECLAIM_HISTORY_FILE`: the marker's own history, kept beside the active store. The marker lives
+/// in the old folder, which can refuse the write; this copy is then what stops a later start from
+/// copying a deleted title back, or from importing a folder's follows again. Written only when the
+/// marker write failed.
+const RECLAIM_HISTORY_FILE: &str = ".reclaim-history.json";
+
+/// `readReclaimHistory`: the titles and imported folders a refused marker write left beside the
+/// active store. A file of another version, or one for another channel, is ignored.
+fn read_reclaim_history(storage: &Path, to: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let saved = match std::fs::read(storage.join(RECLAIM_HISTORY_FILE)) {
+        Ok(raw) => serde_json::from_slice::<Value>(&raw).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (BTreeSet::new(), BTreeSet::new());
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            eprintln!("reclaim history read failed; ignoring it: {error}");
+            return (BTreeSet::new(), BTreeSet::new());
+        }
+    };
+    if saved.get("version").and_then(Value::as_u64) != Some(1)
+        || saved.get("to").and_then(Value::as_str) != Some(to)
+    {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+    let strings = |field: &str| {
+        saved
+            .get(field)
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.as_str().map(str::to_owned))
+                    .collect::<BTreeSet<String>>()
+            })
+            .unwrap_or_default()
+    };
+    (strings("titles"), strings("follows"))
+}
+
+/// `saveMarkerOrHistory`: the marker first. When the old folder refuses that write, the same
+/// history is kept beside the active store instead, so a later start still knows the titles that
+/// were in the library and whose follows were imported. The marker's error is returned either way.
+fn save_marker_or_history(
+    marker: &Marker,
+    storage: &Path,
+    keep_titles: &BTreeSet<String>,
+    keep_follows: &[PathBuf],
+) -> Result<(), String> {
+    match marker.save() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let (mut titles, mut follows) = read_reclaim_history(storage, &marker.to);
+            titles.extend(keep_titles.iter().cloned());
+            follows.extend(keep_follows.iter().map(|dir| dir.display().to_string()));
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let saved = serde_json::json!({
+                "version": 1,
+                "to": marker.to,
+                "at": at,
+                "titles": titles.into_iter().collect::<Vec<String>>(),
+                "follows": follows.into_iter().collect::<Vec<String>>(),
+            });
+            if let Err(write) = write_json_state(
+                &storage.join(RECLAIM_HISTORY_FILE),
+                format!("{saved}\n").as_bytes(),
+            ) {
+                eprintln!("reclaim history not saved: {}", write.message());
+            }
+            Err(error)
+        }
+    }
 }
 
 /// `migrateLocalLibrary({ legacyDirs, cleanupGhosts, force })`. The run goes on when the caller
@@ -157,7 +458,6 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     let primary = channel.primary_key();
     let mut copied = 0u64;
     let mut failures: Vec<String> = Vec::new();
-    let mut any_store_unreadable = false;
     let mut dirs: Vec<LegacyDirMigration> = Vec::new();
     if !closing(shared) {
         let legacy = legacy_dirs_needing_copy(
@@ -184,23 +484,17 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
                     copied += report.copied;
                     skipped += report.skipped;
                     failed_channels.extend(report.failed_channels);
-                    any_store_unreadable |= report.store_unreadable;
                     failures.extend(report.failures);
                     dirs.push(LegacyDirMigration {
                         dir: dir.clone(),
                         complete: report.complete,
-                        locked: report.locked,
-                        marked: report.marked,
                     });
                 }
                 Err(error) => {
-                    any_store_unreadable = true;
                     failures.push(format!("legacy folder {dir}: {error}"));
                     dirs.push(LegacyDirMigration {
                         dir: dir.clone(),
                         complete: false,
-                        locked: 0,
-                        marked: false,
                     });
                 }
             }
@@ -209,7 +503,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     // Ghost sources must survive any run that did not finish clean: an unreadable store, an
     // unread channel, a copy failure, or a closing node all leave their sources in place.
     let clean_migrated: Vec<[u8; 32]> =
-        if any_store_unreadable || closing(shared) || !unread.is_empty() || !failures.is_empty() {
+        if closing(shared) || !unread.is_empty() || !failures.is_empty() {
             Vec::new()
         } else {
             let mut seen = HashSet::new();
@@ -256,6 +550,14 @@ fn entry_fingerprint(op: &Value) -> String {
     format!("{}\0{}\0{size}", text("id"), text("sha256"))
 }
 
+struct Candidate {
+    ns: String,
+    key: [u8; 32],
+    /// This device made the channel. An older build also kept the channel of another person under
+    /// `tracker`.
+    own: bool,
+}
+
 /// `discoverCandidateChannels(store, foundedKeys, primaryKey)`: the channels this device founded
 /// (the current one and those it replaced), the legacy `tracker` channel and the guest channel,
 /// each when it holds blocks and is not the running one.
@@ -263,10 +565,11 @@ async fn discover_candidate_channels(
     store: &Corestore,
     founded_keys: &[String],
     primary: &str,
-) -> Result<Vec<(String, [u8; 32])>, String> {
-    fn add(found: &mut Vec<(String, [u8; 32])>, primary: &str, ns: &str, key: [u8; 32]) {
-        if hex_encode(&key) != primary && !found.iter().any(|(_, seen)| *seen == key) {
-            found.push((ns.to_owned(), key));
+) -> Result<Vec<Candidate>, String> {
+    fn add(found: &mut Vec<Candidate>, primary: &str, ns: &str, key: [u8; 32], own: bool) {
+        if hex_encode(&key) != primary && !found.iter().any(|seen| seen.key == key) {
+            let ns = ns.to_owned();
+            found.push(Candidate { ns, key, own });
         }
     }
     let mut found = Vec::new();
@@ -277,7 +580,7 @@ async fn discover_candidate_channels(
         let Some(founded_key) = parse_hex32(founded) else {
             continue;
         };
-        if found.iter().any(|(_, seen)| *seen == founded_key) {
+        if found.iter().any(|seen: &Candidate| seen.key == founded_key) {
             continue;
         }
         for ns in ["tracker".to_owned(), format!("channel:{founded}")] {
@@ -291,13 +594,14 @@ async fn discover_candidate_channels(
             let has_blocks = core.length() > 0;
             core.close();
             if has_blocks {
-                add(&mut found, primary, &ns, founded_key);
+                add(&mut found, primary, &ns, founded_key, true);
                 break;
             }
         }
     }
 
     let (local_hex, has_local, ref_hex) = probe_local(&store.namespace("tracker")).await?;
+    let own = ref_hex.is_empty() || ref_hex == local_hex;
     let legacy_hex = if !ref_hex.is_empty() {
         ref_hex
     } else if has_local {
@@ -306,12 +610,12 @@ async fn discover_candidate_channels(
         String::new()
     };
     if let Some(key) = parse_hex32(&legacy_hex) {
-        add(&mut found, primary, "tracker", key);
+        add(&mut found, primary, "tracker", key, own);
     }
 
     let (guest_hex, guest_has_local, _) = probe_local(&store.namespace("channel:guest")).await?;
     if guest_has_local && let Some(key) = parse_hex32(&guest_hex) {
-        add(&mut found, primary, "channel:guest", key);
+        add(&mut found, primary, "channel:guest", key, true);
     }
     Ok(found)
 }
@@ -346,21 +650,54 @@ async fn migrate_same_store(
     let primary = channel.primary_key();
     let mut zero_copy = 0;
     let mut skipped = 0;
-    for (ns, key) in discover_candidate_channels(store, &founded, &primary).await? {
+    let sources = shared.sources.get();
+    let followed: HashSet<String> = sources
+        .map(|sources| sources.list(None))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|source| source.key)
+        .collect();
+    for Candidate { ns, key, own } in discover_candidate_channels(store, &founded, &primary).await?
+    {
         if closing(shared) {
             break;
         }
-        let Ok(ops) = read_channel_announces(&store.namespace(&ns), key).await else {
+        let hex = hex_encode(&key);
+        let follows = followed.contains(&hex);
+        // The follow already shows the titles of this channel.
+        if !own && follows {
+            continue;
+        }
+        // A second Autobee of an open channel waits for its writer lock until the source closes.
+        let open = match sources.filter(|_| follows) {
+            Some(sources) => sources.wake(&hex, true).await,
+            None => None,
+        };
+        let read = match open {
+            Some(bee) => open_channel_announces(&bee).await,
+            None => read_channel_announces(&store.namespace(&ns), key).await,
+        };
+        let Ok(ops) = read else {
             failed_channels.insert(key);
             unread.push(hex_encode(&key));
             continue;
         };
+        // `channelComplete` starts at `own`: only a channel this device made may lose its ghost
+        // source. An entry this run did not copy — wrapped for another key, or one this store
+        // cannot adopt — clears it, so `cleanupGhostSources` keeps the channel's follow.
+        let mut complete = own;
         for op in ops {
             if closing(shared) {
+                complete = false;
                 break;
             }
             let fingerprint = entry_fingerprint(&op);
-            if existing.contains(&fingerprint) || op.get("wrappedKey").is_some_and(js_truthy) {
+            if existing.contains(&fingerprint) {
+                skipped += 1;
+                continue;
+            }
+            if op.get("wrappedKey").is_some_and(js_truthy) {
+                complete = false;
                 skipped += 1;
                 continue;
             }
@@ -377,6 +714,7 @@ async fn migrate_same_store(
                 .and_then(parse_hex32)
                 .filter(|_| adopted)
             else {
+                complete = false;
                 skipped += 1;
                 continue;
             };
@@ -395,7 +733,7 @@ async fn migrate_same_store(
             existing.insert(fingerprint);
             zero_copy += 1;
         }
-        if !closing(shared) {
+        if complete && !closing(shared) {
             migrated.push(key);
         }
     }
@@ -451,7 +789,7 @@ fn path_exists(path: &Path) -> Result<bool, std::io::Error> {
 /// The `legacyDirs` that `migrateLegacyDir` would copy from: a folder with a store of its own (or
 /// one whose metadata failed with a non-`NotFound` I/O error so the caller surfaces it and blocks
 /// premature cleanup), not this node's folder, and with no `.migrated-to-<primary[0..16]>` marker
-/// unless `force`.
+/// of a finished copy unless `force`.
 fn legacy_dirs_needing_copy(
     storage: &Path,
     primary: &str,
@@ -466,17 +804,13 @@ fn legacy_dirs_needing_copy(
         if !seen.insert(dir.clone()) {
             continue;
         }
-        // A marker for *this* destination only excuses a dir from rescan when it is a valid,
-        // fully-typed version-2 marker that records `unmigrated: 0`. Unversioned, ill-typed,
-        // wrong-destination, or unproven markers fall through to `migrate_legacy_dir` for a fresh
-        // scan.
         let marker_check = if force {
             Ok(false)
         } else {
             let path = dir.join(&marker);
             match path_exists(&path) {
                 Ok(false) => Ok(false),
-                Ok(true) => Ok(read_migration_marker(&path, primary).is_some()),
+                Ok(true) => Ok(Marker::read(&dir, primary).finished),
                 Err(error) => Err(error),
             }
         };
@@ -918,42 +1252,37 @@ async fn is_active_account_dir(shared: &Shared, dir: &Path) -> bool {
     !legacy.founded.is_empty() && legacy.founded == active_founded
 }
 
-/// True when `dir` holds no Discover follows, or all of them were durably imported.
-fn discover_follows_moved(dir: &Path, import: Option<&FollowsImporter>) -> bool {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            eprintln!("legacy discover follows check failed: {err}");
-            return false;
-        }
-    };
-    let mut found = false;
-    for entry in entries {
-        let name = match entry {
-            Ok(entry) => entry.file_name(),
-            Err(err) => {
-                eprintln!("legacy discover follows check failed: {err}");
-                return false;
-            }
-        };
-        let name = name.to_string_lossy();
-        let Some(rest) = name.strip_prefix("discover.") else {
-            continue;
-        };
-        let Some(tail) = rest
-            .strip_prefix("json")
-            .or_else(|| rest.strip_prefix("enc"))
-        else {
-            continue;
-        };
-        if tail.is_empty() {
-            found = true;
-        } else if tail.starts_with('.') {
-            // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
-            return false;
-        }
+/// Imports the Discover follows of an old folder of this account, once: a later import would bring
+/// back a creator that the user unfollowed (`importFollowsOnce`). Marked only after `import(dir)`
+/// returned true (every follow is saved).
+async fn import_follows_once(shared: &Shared, dir: &Path, primary: &str, import: &FollowsImporter) {
+    if crate::storage_format::assert_storage_format(dir).is_err()
+        || !is_active_account_dir(shared, dir).await
+    {
+        return;
     }
-    !found || import.is_some_and(|import| import(dir))
+    let mut marker = Marker::read(dir, primary);
+    if marker.follows {
+        return;
+    }
+    let storage = shared.storage.path();
+    // `readReclaimHistory`: a folder whose follows were imported while the marker write failed is
+    // not imported again, so a creator the user unfollowed does not come back.
+    if read_reclaim_history(storage, primary)
+        .1
+        .contains(&dir.display().to_string())
+    {
+        return;
+    }
+    if !import(dir) {
+        return;
+    }
+    marker.follows = true;
+    if let Err(error) =
+        save_marker_or_history(&marker, storage, &marker.titles, &[dir.to_path_buf()])
+    {
+        eprintln!("legacy discover follows import failed: {error}");
+    }
 }
 
 fn has_whole_blob(core: &Session, blob: &Blob) -> bool {
@@ -1038,21 +1367,230 @@ impl PutSource for LegacyCoreSource {
 
 enum CopyOutcome {
     Copied,
-    /// The announce's blob core does not hold every block locally, so nothing was copied; the
-    /// dir must not be certified complete (or reclaimed) on the strength of this entry.
-    Incomplete,
+    /// Nothing was copied, and a later try cannot do better: why, as the marker names it.
+    Missing(&'static str),
 }
 
 #[derive(Default)]
 struct LegacyDirReport {
     copied: u64,
     skipped: u64,
-    locked: u64,
     complete: bool,
-    marked: bool,
     failures: Vec<String>,
     failed_channels: HashSet<[u8; 32]>,
-    store_unreadable: bool,
+}
+
+/// A title of an old folder that this device can copy.
+struct PlannedCopy {
+    fingerprint: String,
+    op: Value,
+    channel: [u8; 32],
+    size: u64,
+}
+
+/// The titles of an old folder, sorted by what a copy can do with them.
+#[derive(Default)]
+struct OldTitles {
+    plan: Vec<PlannedCopy>,
+    /// Retryable titles (`incomplete` or `checksum`) that could not be copied on this pass.
+    missing: Vec<(String, Value)>,
+    /// Titles from a released v2 folder whose history could not be proven (`unknown`).
+    unknown: Vec<(String, Value)>,
+    /// Channels with a title that stays only in the old folder.
+    unclean: HashSet<[u8; 32]>,
+    /// Complete active-channel oplog announce fingerprints when upgrading a released v2 marker.
+    known_history: Option<HashSet<String>>,
+    /// True when upgrading a released v2 marker whose local active-channel log is incomplete.
+    v2_unknown: bool,
+    locked: u64,
+    skipped: u64,
+    /// The marker does not yet list every title that the library holds.
+    unsaved: bool,
+}
+
+fn missing_title(op: &Value, reason: &str) -> Value {
+    serde_json::json!({ "id": op.get("id"), "title": op.get("title"), "reason": reason })
+}
+
+async fn read_writer_announces(
+    core: &Session,
+    target: u64,
+    scanned: &mut u64,
+    out: &mut HashSet<String>,
+) -> bool {
+    if core.length() < target || scanned.saturating_add(target) > MAX_V2_LOG_BLOCKS {
+        return false;
+    }
+    if !(0..target).all(|index| core.has(index)) {
+        return false;
+    }
+    for index in 0..target {
+        let Ok(Some(buf)) = core
+            .get(
+                index,
+                HypercoreGetOptions {
+                    wait: false,
+                    ..Default::default()
+                },
+            )
+            .await
+        else {
+            return false;
+        };
+        let Ok(oplog) = autobee::encoding::decode_oplog(buf) else {
+            return false;
+        };
+        if let Some(val) = oplog.value()
+            && let Some(op) = decode_op(val.as_ref())
+            && op.get("type").and_then(Value::as_str) == Some("announce")
+        {
+            out.insert(entry_fingerprint(&op));
+        }
+        *scanned += 1;
+    }
+    true
+}
+
+async fn bee_core_is_local(store: &Corestore, key: [u8; 32], length: u64) -> bool {
+    if length == 0 {
+        return true;
+    }
+    let mut opts = StoreGetOptions::key(key);
+    opts.inactive = true;
+    let Ok(core) = store.get(opts).await else {
+        return false;
+    };
+    let len = core.length().max(length);
+    let ok = core.writable() && (0..len).all(|i| core.has(i));
+    core.close();
+    ok
+}
+
+/// Reads every `announce` ever appended to the active channel's local writer logs, bounded and
+/// strictly local. Returns `None` if the channel was fast-forwarded, any writer core is missing
+/// blocks locally, any block fails to decode, or total blocks exceed `MAX_V2_LOG_BLOCKS`.
+async fn read_primary_announce_history(channel: &Channel) -> Option<HashSet<String>> {
+    let auto = channel.autobee();
+    if auto.fast_forward_to().is_some() {
+        return None;
+    }
+    let view_bee = auto.view.view();
+    if !bee_core_is_local(&auto.store, view_bee.key(), view_bee.length()).await {
+        return None;
+    }
+    let mut writers: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    let local_key = *auto.local.key();
+    writers.insert(local_key, auto.local.length());
+    let (sys_key, sys_len) = {
+        let system = auto.system.lock().await;
+        let Ok(list) = system.list().await else {
+            return None;
+        };
+        for info in list {
+            let entry = writers.entry(info.key).or_insert(0);
+            *entry = (*entry).max(info.length);
+        }
+        (system.bee.key(), system.bee.length())
+    };
+    if !bee_core_is_local(&auto.store, sys_key, sys_len).await {
+        return None;
+    }
+    let mut fingerprints = HashSet::new();
+    let mut scanned = 0u64;
+    for (key, length) in writers {
+        if key == local_key {
+            let target = auto.local.length().max(length);
+            let local_session = auto.local.session(false);
+            let ok = read_writer_announces(&local_session, target, &mut scanned, &mut fingerprints)
+                .await;
+            local_session.close();
+            if !ok {
+                return None;
+            }
+            continue;
+        }
+        let mut opts = StoreGetOptions::key(key);
+        opts.inactive = true;
+        let Ok(core) = auto.store.get(opts).await else {
+            return None;
+        };
+        let target = core.length().max(length);
+        let ok = read_writer_announces(&core, target, &mut scanned, &mut fingerprints).await;
+        core.close();
+        if !ok {
+            return None;
+        }
+    }
+    Some(fingerprints)
+}
+
+/// `holdsWhole`: whether the old store holds every byte of a title.
+async fn holds_whole(old_store: &Corestore, op: &Value) -> Result<bool, String> {
+    let Some(entry) = announce_from_op(op) else {
+        return Ok(false);
+    };
+    let Some(key) = parse_hex32(&entry.blobs) else {
+        return Ok(false);
+    };
+    let mut opts = StoreGetOptions::key(key);
+    opts.inactive = true;
+    let core = old_store
+        .get(opts)
+        .await
+        .map_err(|error| error.to_string())?;
+    let whole = has_whole_blob(&core, &entry.blob);
+    core.close();
+    Ok(whole)
+}
+
+/// `sortTitles`: already known here, private, not whole, unknown (v2 incomplete log), or to copy.
+async fn sort_titles(
+    old_store: &Corestore,
+    channel: [u8; 32],
+    ops: Vec<Value>,
+    existing: &HashSet<String>,
+    marker: &mut Marker,
+    found: &mut OldTitles,
+) -> Result<(), String> {
+    for op in ops {
+        let fingerprint = entry_fingerprint(&op);
+        if existing.contains(&fingerprint)
+            || marker.titles.contains(&fingerprint)
+            || found
+                .known_history
+                .as_ref()
+                .is_some_and(|history| history.contains(&fingerprint))
+        {
+            found.unsaved |= marker.titles.insert(fingerprint);
+            found.skipped += 1;
+        } else if op.get("wrappedKey").is_some_and(js_truthy) {
+            // Private entries are not copied: their key belongs to the old store's vault.
+            found.locked += 1;
+            found.skipped += 1;
+            found.unclean.insert(channel);
+        } else if found.v2_unknown {
+            found.unsaved |= marker.titles.insert(fingerprint.clone());
+            found
+                .unknown
+                .push((fingerprint, missing_title(&op, "unknown")));
+            found.skipped += 1;
+            found.unclean.insert(channel);
+        } else if holds_whole(old_store, &op).await? {
+            found.plan.push(PlannedCopy {
+                size: op.get("size").and_then(Value::as_f64).unwrap_or(0.0) as u64,
+                fingerprint,
+                op,
+                channel,
+            });
+        } else {
+            found
+                .missing
+                .push((fingerprint, missing_title(&op, "incomplete")));
+            found.skipped += 1;
+            found.unclean.insert(channel);
+        }
+    }
+    Ok(())
 }
 
 async fn copy_entry_from_legacy_store(
@@ -1065,10 +1603,10 @@ async fn copy_entry_from_legacy_store(
         return Err("Node is not open".to_owned());
     };
     let Some(entry) = announce_from_op(op) else {
-        return Ok(CopyOutcome::Incomplete);
+        return Ok(CopyOutcome::Missing("incomplete"));
     };
     let Some(blob_key) = parse_hex32(&entry.blobs) else {
-        return Ok(CopyOutcome::Incomplete);
+        return Ok(CopyOutcome::Missing("incomplete"));
     };
     let mut opts = StoreGetOptions::key(blob_key);
     opts.inactive = true;
@@ -1080,7 +1618,7 @@ async fn copy_entry_from_legacy_store(
     );
     if !has_whole_blob(&core, &entry.blob) {
         core.close();
-        return Ok(CopyOutcome::Incomplete);
+        return Ok(CopyOutcome::Missing("incomplete"));
     }
     let mut extra = Map::new();
     if let Some(music) = op.get("music").filter(|music| js_truthy(music)) {
@@ -1115,10 +1653,7 @@ async fn copy_entry_from_legacy_store(
                 let _ = shared.storage.store().purge(&disc).await;
             }
         }
-        return Err(format!(
-            "SHA-256 mismatch copying {}: expected {}, got {}",
-            entry.id, entry.sha256, new_op.sha256
-        ));
+        return Ok(CopyOutcome::Missing("checksum"));
     }
     let new_value = serde_json::to_value(&new_op).map_err(|error| error.to_string())?;
     let before = channel.local_length();
@@ -1135,51 +1670,177 @@ async fn copy_entry_from_legacy_store(
     Ok(CopyOutcome::Copied)
 }
 
-async fn copy_channel_ops(
+struct PendingFinish {
+    channels: Vec<[u8; 32]>,
+    copied: u64,
+    locked: u64,
+    retryable: Vec<Value>,
+    unknown: Vec<Value>,
+}
+
+fn save_finished_marker(
+    shared: &Shared,
+    legacy_dir: &Path,
+    marker: &mut Marker,
+    finish: PendingFinish,
+    report: &mut LegacyDirReport,
+) -> Result<Vec<[u8; 32]>, String> {
+    let unmigrated = finish.retryable.len() as u64;
+    let stamp = if unmigrated == 0 {
+        read_store_stamp(legacy_dir)
+    } else {
+        None
+    };
+    let mut missing = finish.retryable;
+    let unknown_count = finish.unknown.len();
+    let unknown_ids: Vec<String> = finish
+        .unknown
+        .iter()
+        .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    missing.extend(finish.unknown);
+    marker.result = Some(CopyResult {
+        copied: finish.copied,
+        locked: finish.locked,
+        unmigrated,
+        missing,
+    });
+    marker.store = stamp.as_ref().map(|s| s.hash.clone());
+    marker.finished = unmigrated == 0 && stamp.is_some();
+    save_marker_or_history(marker, shared.storage.path(), &marker.titles, &[])?;
+    report.complete = marker.finished;
+    if unmigrated > 0 {
+        eprintln!(
+            "an old folder holds {unmigrated} titles that cannot be copied yet; its marker names them and a later start will retry"
+        );
+    }
+    if unknown_count > 0 {
+        eprintln!(
+            "an old folder holds {unknown_count} titles whose history could not be proven from the local channel log; not listed: {}",
+            unknown_ids.join(", ")
+        );
+    }
+    Ok(finish.channels)
+}
+
+/// Copies the titles of an open old store that the library never had, all or none by free space.
+async fn copy_old_titles(
     shared: &Shared,
     channel: &Channel,
     old_store: &Corestore,
-    ops: &[Value],
+    founded: &[String],
+    marker: &mut Marker,
     existing: &mut HashSet<String>,
-) -> (u64, u64, u64, u64, Vec<String>) {
-    let mut copied = 0u64;
-    let mut skipped = 0u64;
-    let mut locked = 0u64;
-    let mut incomplete = 0u64;
-    let mut failures = Vec::new();
-    for op in ops {
-        if closing(shared) {
-            break;
-        }
-        let fingerprint = entry_fingerprint(op);
-        if op.get("wrappedKey").is_some_and(js_truthy) {
-            locked += 1;
-            skipped += 1;
-            continue;
-        }
-        if existing.contains(&fingerprint) {
-            skipped += 1;
-            continue;
-        }
-        match copy_entry_from_legacy_store(shared, channel, old_store, op).await {
-            Ok(CopyOutcome::Copied) => {
-                existing.insert(fingerprint);
-                copied += 1;
-            }
-            Ok(CopyOutcome::Incomplete) => {
-                skipped += 1;
-                incomplete += 1;
-            }
-            Err(reason) => failures.push(reason),
+    report: &mut LegacyDirReport,
+) -> Result<Option<PendingFinish>, String> {
+    let candidates = discover_candidate_channels(old_store, founded, &marker.to)
+        .await
+        .map_err(|error| format!("discovering channels failed: {error}"))?;
+    let mut found = OldTitles::default();
+    if marker.legacy_v2 {
+        match read_primary_announce_history(channel).await {
+            Some(fps) => found.known_history = Some(fps),
+            None => found.v2_unknown = true,
         }
     }
-    (copied, skipped, locked, incomplete, failures)
+    let mut channels = Vec::new();
+    for Candidate { ns, key, own } in candidates {
+        if closing(shared) {
+            return Ok(None);
+        }
+        let Ok(ops) = read_channel_announces(&old_store.namespace(&ns), key).await else {
+            report.failed_channels.insert(key);
+            report.failures.push(format!(
+                "legacy channel {} could not be read",
+                hex_encode(&key)
+            ));
+            continue;
+        };
+        if own {
+            channels.push(key);
+        }
+        sort_titles(old_store, key, ops, existing, marker, &mut found).await?;
+    }
+    report.skipped = found.skipped;
+
+    // Mid-copy checkpoints clear any prior finished result so an interrupted rescan retries.
+    marker.result = None;
+    marker.store = None;
+    marker.finished = false;
+    if found.unsaved {
+        save_marker_or_history(marker, shared.storage.path(), &marker.titles, &[])?;
+    }
+    let mut left = found
+        .plan
+        .iter()
+        .fold(0u64, |sum, title| sum.saturating_add(title.size));
+    for title in &found.plan {
+        if closing(shared) {
+            return Ok(None);
+        }
+        let free = free_disk_bytes_or_unbounded(shared.storage.path());
+        if free < left.saturating_add(COPY_FREE_MARGIN) {
+            return Err(format!(
+                "not enough free space to copy an old folder: {left} bytes to copy, {free} free"
+            ));
+        }
+        left = left.saturating_sub(title.size);
+        // The old folder can list one title in two channels.
+        if marker.titles.contains(&title.fingerprint) {
+            continue;
+        }
+        match copy_entry_from_legacy_store(shared, channel, old_store, &title.op).await {
+            Ok(CopyOutcome::Copied) => {
+                existing.insert(title.fingerprint.clone());
+                report.copied += 1;
+                // Only now: the library holds the title for good.
+                marker.titles.insert(title.fingerprint.clone());
+                save_marker_or_history(marker, shared.storage.path(), &marker.titles, &[])?;
+            }
+            Ok(CopyOutcome::Missing(reason)) => {
+                let named = missing_title(&title.op, reason);
+                found.missing.push((title.fingerprint.clone(), named));
+                report.skipped += 1;
+                found.unclean.insert(title.channel);
+            }
+            Err(reason) => {
+                report.skipped += 1;
+                report.failures.push(reason);
+            }
+        }
+    }
+    if closing(shared) || !report.failures.is_empty() {
+        return Ok(None);
+    }
+
+    let mut named = HashSet::new();
+    let retryable: Vec<Value> = found
+        .missing
+        .into_iter()
+        .filter(|(title, _)| !marker.titles.contains(title) && named.insert(title.clone()))
+        .map(|(_, title)| title)
+        .collect();
+    let mut named_unknown = HashSet::new();
+    let unknown: Vec<Value> = found
+        .unknown
+        .into_iter()
+        .filter(|(title, _)| named_unknown.insert(title.clone()))
+        .map(|(_, title)| title)
+        .collect();
+    channels.retain(|key| !found.unclean.contains(key));
+    report.failed_channels.extend(found.unclean);
+    Ok(Some(PendingFinish {
+        channels,
+        copied: report.copied,
+        locked: found.locked,
+        retryable,
+        unknown,
+    }))
 }
 
-/// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
-/// into the running store and channel, then writes `.migrated-to-<primary[0..16]>` on clean run.
-/// A folder whose own format this engine cannot read (a newer engine's, or an unreadable marker)
-/// is kept as found, like another account's folder: never scanned, marked or deleted.
+/// `migrateLegacyDir`: copies the user's own titles out of an old store folder. A folder whose own
+/// format this engine cannot read (a newer engine's, or an unreadable marker) is left as found,
+/// like another account's folder: never scanned or marked.
 async fn migrate_legacy_dir(
     shared: &Shared,
     channel: &Channel,
@@ -1200,26 +1861,31 @@ async fn migrate_legacy_dir(
         );
         return Ok(LegacyDirReport::default());
     }
-    let primary = channel.primary_key();
-    let marker = legacy_dir.join(format!(
-        ".migrated-to-{}",
-        primary.get(..16).unwrap_or(&primary)
-    ));
-    if !force
-        && path_exists(&marker)
-            .map_err(|error| format!("inspecting migration marker {}: {error}", marker.display()))?
-        && let Some((locked, holds_active)) = read_migration_marker(&marker, &primary)
-    {
+    let mut marker = Marker::read(legacy_dir, &channel.primary_key());
+    if force {
+        marker.result = None;
+        marker.store = None;
+        marker.finished = false;
+        marker.legacy_v2 = false;
+        marker.titles.clear();
+    }
+    if marker.finished {
         return Ok(LegacyDirReport {
-            locked,
-            complete: !holds_active,
-            marked: true,
+            complete: true,
             ..LegacyDirReport::default()
         });
     }
-    // Unversioned, ill-typed or unproven marker: fall through and rescan before any reclaim.
     if !has_store {
         return Ok(LegacyDirReport::default());
+    }
+    // `readReclaimHistory`: a marker write that failed before this start left the same history
+    // beside the active store. Take it in, so a title the user deleted is not copied back.
+    marker
+        .titles
+        .extend(read_reclaim_history(shared.storage.path(), &marker.to).0);
+    // Opening a store writes in it, so a full disk stops here.
+    if free_disk_bytes_or_unbounded(shared.storage.path()) < COPY_FREE_MARGIN {
+        return Err("not enough free space to open an old folder".to_owned());
     }
     let legacy = read_legacy_identity(legacy_dir);
     legacy.check()?;
@@ -1236,167 +1902,44 @@ async fn migrate_legacy_dir(
     )
     .map_err(|error| error.to_string())?;
 
-    let mut probe_error: Option<String> = None;
-    let holds_active = match parse_hex32(&primary) {
-        Some(key) => {
-            let disc = hypercore::crypto::discovery_key(&key);
-            match old_store.store().get_infos(
-                &[disc],
-                hypercore::storage::InfoOptions {
-                    auth: false,
-                    head: true,
-                    hints: false,
-                },
-            ) {
-                Ok(infos) => infos
-                    .into_iter()
-                    .next()
-                    .flatten()
-                    .and_then(|info| info.head)
-                    .is_some_and(|head| head.length > 0),
-                // Fail closed: a probe we could not read must not certify the dir reclaimable.
-                Err(error) => {
-                    probe_error = Some(format!(
-                        "inspecting active-channel metadata in {} failed: {error}",
-                        legacy_dir.display()
-                    ));
-                    true
-                }
-            }
-        }
-        None => false,
-    };
-
-    let mut copied = 0u64;
-    let mut skipped = 0u64;
-    let mut locked = 0u64;
-    let mut incomplete = 0u64;
-    let mut failures = Vec::new();
-    if let Some(error) = probe_error {
-        failures.push(error);
-    }
-    let mut failed_channels = HashSet::new();
-    let mut store_unreadable = false;
-    match discover_candidate_channels(&old_store, &founded, &primary).await {
-        Ok(candidates) => {
-            for (ns, key) in candidates {
-                if closing(shared) {
-                    break;
-                }
-                let Ok(ops) = read_channel_announces(&old_store.namespace(&ns), key).await else {
-                    failed_channels.insert(key);
-                    failures.push(format!(
-                        "legacy channel {} in {} could not be read",
-                        hex_encode(&key),
-                        legacy_dir.display()
-                    ));
-                    continue;
-                };
-                let (c, s, l, inc, channel_failures) =
-                    copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
-                copied += c;
-                skipped += s;
-                locked += l;
-                incomplete += inc;
-                if channel_failures.is_empty() && inc == 0 && l == 0 {
-                    if !closing(shared) {
-                        migrated.push(key);
-                    }
-                } else {
-                    failed_channels.insert(key);
-                    failures.extend(channel_failures);
-                }
-            }
-        }
-        Err(error) => {
-            store_unreadable = true;
-            failures.push(format!(
-                "discovering channels in {} failed: {error}",
-                legacy_dir.display()
-            ));
-        }
-    }
+    let mut report = LegacyDirReport::default();
+    let moved = copy_old_titles(
+        shared,
+        channel,
+        &old_store,
+        &founded,
+        &mut marker,
+        existing,
+        &mut report,
+    )
+    .await;
+    // Stamp the old store only after closing it so our own open does not invalidate the stamp.
     old_store.close().await;
-
-    let mut complete = false;
-    let mut marked = false;
-    // Certify a dir only when every entry was copied or a benign skip: locked (private) entries,
-    // incomplete local blobs and errors all leave the dir unmarked so the next run rescans it.
-    if !closing(shared) && failures.is_empty() && incomplete == 0 && locked == 0 {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let payload = serde_json::json!({
-            "version": 2,
-            "to": primary,
-            "at": now_ms,
-            "copied": copied,
-            "locked": locked,
-            "holdsActive": holds_active,
-            "unmigrated": incomplete,
-        });
-        let mut bytes = payload.to_string();
-        bytes.push('\n');
-        match write_json_state(&marker, bytes.as_bytes()) {
-            Ok(()) => {
-                marked = true;
-                complete = !holds_active;
+    match moved {
+        Ok(Some(finish)) => {
+            match save_finished_marker(shared, legacy_dir, &mut marker, finish, &mut report) {
+                Ok(channels) => migrated.extend(channels),
+                Err(error) => report
+                    .failures
+                    .push(format!("{}: {error}", legacy_dir.display())),
             }
-            Err(error) => failures.push(format!(
-                "writing migration marker {} failed: {}",
-                marker.display(),
-                error.message()
-            )),
         }
+        Ok(None) => {}
+        Err(error) => report
+            .failures
+            .push(format!("{}: {error}", legacy_dir.display())),
     }
-    Ok(LegacyDirReport {
-        copied,
-        skipped,
-        locked,
-        complete,
-        marked,
-        failures,
-        failed_channels,
-        store_unreadable,
-    })
+    Ok(report)
 }
 
-/// Reads a `version=2` migration marker written for `primary`. `None` means the marker is
-/// unversioned (pre-fix), unreadable, unparseable, missing or ill-typed in a safety field, written
-/// for a different destination, or carries no `unmigrated: 0`: the caller must rescan the legacy
-/// dir instead of trusting it. Builds before `unmigrated` was recorded wrote version-2 markers
-/// after skipping blobs that were not held whole, so only a marker that proves every entry was
-/// copied may excuse a rescan or authorize a reclaim.
-fn read_migration_marker(marker: &Path, primary: &str) -> Option<(u64, bool)> {
-    let raw = std::fs::read_to_string(marker).ok()?;
-    let parsed = serde_json::from_str::<Value>(&raw).ok()?;
-    if parsed.get("version").and_then(Value::as_u64) != Some(2) {
-        return None;
-    }
-    if parsed.get("to").and_then(Value::as_str) != Some(primary) {
-        return None;
-    }
-    let locked = parsed.get("locked")?.as_u64().filter(|n| *n < 1 << 53)?;
-    let holds_active = parsed.get("holdsActive").and_then(Value::as_bool)?;
-    if parsed.get("unmigrated").and_then(Value::as_u64) != Some(0) {
-        return None;
-    }
-    Some((locked, holds_active))
-}
-
-/// Copies owned media out of pre-unification legacy store folders, then deletes each folder whose
-/// copy completed with zero private/locked entries left behind and no overlap with the active or
-/// protected folders (`reclaimLegacyStorage`). A folder of another or unproven account is never
-/// deleted and its follows are never imported; a folder holding Discover follows goes only after
-/// `import_follows` saved every one of them in the active store.
+/// `reclaimLegacyStorage`: older installs left whole store folders behind. Copies the user's titles
+/// and follows out of each. No folder is ever deleted: it can hold user data that no engine copies.
 pub async fn reclaim_legacy_storage(
     shared: Arc<Shared>,
     legacy_dirs: Vec<String>,
-    protect_dirs: Vec<String>,
     import_follows: Option<FollowsImporter>,
 ) -> Result<ReclaimLegacyStorageResult, String> {
-    let res = migrate_local_library(
+    let copy = migrate_local_library(
         Arc::clone(&shared),
         MigrateOptions {
             legacy_dirs: legacy_dirs.clone(),
@@ -1404,75 +1947,33 @@ pub async fn reclaim_legacy_storage(
             force: false,
         },
     )
-    .await?;
-    let mut guarded: Vec<PathBuf> = Vec::new();
-    guarded.push(resolve(shared.storage.path()));
-    for dir in protect_dirs {
-        if !dir.is_empty() {
-            guarded.push(resolve(Path::new(&dir)));
-        }
-    }
-    let overlaps = |dir: &Path| {
-        guarded
-            .iter()
-            .any(|g| g == dir || g.starts_with(dir) || dir.starts_with(g))
-    };
+    .await;
     let primary = shared
         .channel
         .get()
-        .map(|c| c.primary_key())
+        .map(|channel| channel.primary_key())
         .unwrap_or_default();
-    let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
-
-    // Only the caller's directories can be removed, and only with a current, safe marker for this
-    // destination: version 2, `to == primary`, `locked == 0`, `holdsActive == false`, and
-    // `unmigrated == 0`. A concurrent migration can return a shared result for a different set of
-    // directories, so a scan result alone never authorizes removal, and an incomplete scan blocks
-    // it.
-    let mut seen = HashSet::new();
-    let mut removed = 0u64;
+    let mut seen = HashSet::from([resolve(shared.storage.path())]);
     let mut kept = 0u64;
-    let mut freed_bytes = 0u64;
-    for raw in legacy_dirs.into_iter().filter(|s| !s.is_empty()) {
-        let dir = resolve(Path::new(&raw));
-        let is_root = dir.parent().is_none() || dir.parent() == Some(dir.as_path());
-        if !seen.insert(dir.clone()) || overlaps(&dir) || is_root {
+    let mut kept_bytes = 0u64;
+    for raw in legacy_dirs.iter().filter(|raw| !raw.is_empty()) {
+        let dir = resolve(Path::new(raw));
+        if !seen.insert(dir.clone()) {
             continue;
         }
-        let scan = res
-            .dirs
-            .iter()
-            .find(|entry| resolve(Path::new(&entry.dir)) == dir);
-        // A shared scan may not cover this folder, so its own format is checked here as well.
-        if closing(&shared)
-            || crate::storage_format::assert_storage_format(&dir).is_err()
-            || scan.is_some_and(|entry| !entry.complete || entry.locked > 0)
-            || read_migration_marker(&dir.join(&marker_name), &primary) != Some((0, false))
-            || !is_active_account_dir(&shared, &dir).await
-            || !discover_follows_moved(&dir, import_follows.as_ref())
+        if let Some(import) = &import_follows
+            && !closing(&shared)
         {
-            kept += 1;
-            continue;
+            import_follows_once(&shared, &dir, &primary, import).await;
         }
-        let bytes = super::safe_dir_scan::safe_dir_stats(&dir, 12).bytes;
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                removed += 1;
-                freed_bytes = freed_bytes.saturating_add(bytes);
-            }
-            Err(_) => {
-                kept += 1;
-            }
-        }
-    }
-    if res.migrated > 0 || removed > 0 {
-        shared.changed();
+        kept += 1;
+        kept_bytes += super::safe_dir_scan::safe_dir_stats(&dir, 12).bytes;
     }
     Ok(ReclaimLegacyStorageResult {
-        migrated: res.migrated,
-        removed,
-        freed_bytes,
+        migrated: copy?.migrated,
         kept,
+        kept_bytes,
+        ..ReclaimLegacyStorageResult::default()
     })
 }
 
@@ -1629,11 +2130,16 @@ mod tests {
         }
         std::fs::create_dir_all(&empty).expect("empty dir");
         let primary = "ab".repeat(32);
-        // A valid version-2 marker for *this* destination excuses the dir from a fresh scan.
+        // Only a finished marker for this destination with a matching stamp skips the scan.
         std::fs::write(
             marked.join(format!(".migrated-to-{}", "ab".repeat(8))),
             serde_json::json!({
-                "version": 2, "to": primary, "locked": 0, "holdsActive": false, "unmigrated": 0
+                "version": 3,
+                "to": primary,
+                "store": read_store_stamp(&marked).expect("store stamp").hash,
+                "locked": 0,
+                "holdsActive": false,
+                "unmigrated": 0
             })
             .to_string(),
         )
@@ -1659,7 +2165,8 @@ mod tests {
         std::fs::write(
             wrong.join(format!(".migrated-to-{}", "ab".repeat(8))),
             serde_json::json!({
-                "version": 2, "to": "cd".repeat(32), "locked": 0, "holdsActive": false,
+                "version": 3, "to": "cd".repeat(32), "locked": 0, "holdsActive": false,
+                "store": read_store_stamp(&wrong).expect("store stamp").hash,
                 "unmigrated": 0
             })
             .to_string(),
@@ -1735,23 +2242,47 @@ mod tests {
     }
 
     #[test]
-    fn migration_marker_requires_version_2_and_destination() {
+    fn migration_marker_requires_matching_v3_stamp_and_destination() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let marker = dir.path().join(".migrated-to-abcd");
         let primary = "ab".repeat(32);
+        let marker = dir.path().join(format!(".migrated-to-{}", "ab".repeat(8)));
+        let finished = || Marker::read(dir.path(), &primary).result;
 
         // An unversioned pre-fix marker must not be trusted: it triggers a fresh scan.
         std::fs::write(&marker, "{}").expect("write unversioned marker");
-        assert!(read_migration_marker(&marker, &primary).is_none());
+        assert!(finished().is_none());
 
-        // A version=2 marker for this destination that proves every entry was copied is trusted.
+        // A version=2 marker without `at` or store cannot prove the store is unchanged.
         std::fs::write(
             &marker,
             serde_json::json!({"version":2,"to":primary,"locked":1,"holdsActive":false,"unmigrated":0})
                 .to_string(),
         )
-        .expect("write versioned marker");
-        assert_eq!(read_migration_marker(&marker, &primary), Some((1, false)));
+        .expect("write versioned marker without at");
+        assert!(finished().is_none());
+        assert!(Marker::read(dir.path(), &primary).legacy_v2);
+
+        // Even when every mtime predates `at`, v2 needs one scan using the local log.
+        std::fs::create_dir_all(dir.path().join("corestore")).expect("corestore dir");
+        std::fs::write(
+            &marker,
+            serde_json::json!({"version":2,"to":primary,"at":u64::from(u32::MAX) * 1000,"locked":1,"holdsActive":false,"unmigrated":0})
+                .to_string(),
+        )
+        .expect("write unchanged v2 marker");
+        let released = Marker::read(dir.path(), &primary);
+        assert!(released.legacy_v2 && !released.finished && released.result.is_none());
+
+        // A version=3 marker with matching store stamp is trusted.
+        let store_hash = read_store_stamp(dir.path()).expect("stamp").hash;
+        std::fs::write(
+            &marker,
+            serde_json::json!({"version":3,"to":primary,"at":1,"locked":2,"unmigrated":0,"store":store_hash})
+                .to_string(),
+        )
+        .expect("write v3 marker");
+        assert!(Marker::read(dir.path(), &primary).finished);
+        assert_eq!(finished().map(|result| result.locked), Some(2));
 
         // A marker for a different destination is never trusted.
         std::fs::write(
@@ -1760,38 +2291,44 @@ mod tests {
                 .to_string(),
         )
         .expect("write wrong-destination marker");
-        assert!(read_migration_marker(&marker, &primary).is_none());
+        assert!(finished().is_none());
 
         // A version-2 marker with no destination is never trusted.
         std::fs::write(
             &marker,
-            serde_json::json!({"version":2,"locked":0,"holdsActive":false}).to_string(),
+            serde_json::json!({"version":2,"locked":0,"holdsActive":false,"unmigrated":0})
+                .to_string(),
         )
         .expect("write missing-to marker");
-        assert!(read_migration_marker(&marker, &primary).is_none());
+        assert!(finished().is_none());
 
-        // Absent or ill-typed safety fields are never trusted: no silent 0/false default. A marker
-        // with no `unmigrated: 0` (as older builds wrote after skipping a blob that was not held
-        // whole) or one that names uncopied entries is not trusted either.
+        // A marker with no `unmigrated: 0` (as older builds wrote after skipping a blob that was
+        // not held whole) or one that names uncopied entries is not trusted either.
         for incomplete in [
-            serde_json::json!({"version":2,"to":primary,"holdsActive":false,"unmigrated":0}),
-            serde_json::json!({"version":2,"to":primary,"locked":0,"unmigrated":0}),
-            serde_json::json!({"version":2,"to":primary,"locked":"0","holdsActive":false,"unmigrated":0}),
-            serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":"false","unmigrated":0}),
             serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":false}),
             serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":false,"unmigrated":1}),
             serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":false,"unmigrated":"0"}),
         ] {
             std::fs::write(&marker, incomplete.to_string()).expect("write incomplete marker");
-            assert!(
-                read_migration_marker(&marker, &primary).is_none(),
-                "{incomplete}"
-            );
+            assert!(finished().is_none(), "{incomplete}");
+        }
+
+        // A version-3 count is trusted only while `Number.isSafeInteger` holds on it, as the app's
+        // `readMarker` requires: one past `MAX_SAFE_INTEGER` proves nothing and means a new scan.
+        for (count, trusted) in [
+            (serde_json::json!(9_007_199_254_740_991_u64), true),
+            (serde_json::json!(9_007_199_254_740_992_u64), false),
+        ] {
+            let bounded = serde_json::json!({
+                "version": 3, "to": primary, "locked": 0, "unmigrated": count, "missing": []
+            });
+            std::fs::write(&marker, bounded.to_string()).expect("write bounded marker");
+            assert_eq!(finished().is_some(), trusted, "{bounded}");
         }
 
         // A corrupt marker is never trusted.
         std::fs::write(&marker, " { not json ").expect("write corrupt marker");
-        assert!(read_migration_marker(&marker, &primary).is_none());
+        assert!(finished().is_none());
     }
 
     fn read_founded_from_dir(dir: &Path) -> Result<String, String> {

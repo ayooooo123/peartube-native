@@ -4372,16 +4372,10 @@ impl Node for CoreNode {
     async fn reclaim_legacy_storage(
         &self,
         legacy_dirs: Vec<String>,
-        protect_dirs: Vec<String>,
         import_follows: Option<super::migrate::FollowsImporter>,
     ) -> Result<ReclaimLegacyStorageResult, String> {
-        super::migrate::reclaim_legacy_storage(
-            Arc::clone(&self.inner),
-            legacy_dirs,
-            protect_dirs,
-            import_follows,
-        )
-        .await
+        super::migrate::reclaim_legacy_storage(Arc::clone(&self.inner), legacy_dirs, import_follows)
+            .await
     }
 
     async fn has_blob_blocks(&self, blobs_hex: &str, block_offset: u64, block_length: u64) -> bool {

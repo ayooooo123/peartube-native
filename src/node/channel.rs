@@ -565,6 +565,14 @@ pub async fn read_channel_announces(
     read
 }
 
+/// `viewAnnounces(bee)`: the announces of a channel that is already open.
+pub async fn open_channel_announces(bee: &Autobee) -> Result<Vec<Value>, ChannelError> {
+    bee.update()
+        .await
+        .map_err(|error| ChannelError(error.to_string()))?;
+    view_announces(bee.view.view()).await
+}
+
 async fn view_announces(view: &Bee) -> Result<Vec<Value>, ChannelError> {
     let mut stream = view.range(RangeOptions::default());
     let mut ops = Vec::new();
@@ -719,6 +727,10 @@ impl Channel {
 
     pub fn key(&self) -> [u8; 32] {
         self.auto.key
+    }
+
+    pub(crate) fn autobee(&self) -> &Arc<Autobee> {
+        &self.auto
     }
 
     /// `channel.writable`: the local writer is granted and not removed (JS `base.writable`), not

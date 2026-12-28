@@ -414,6 +414,7 @@ fn provider_recovery_checks_the_cast_folder_before_loading_or_writing() {
 }
 
 /// One `legacy` row: a node of `account` on node/ reclaims trackers/old. Returns what went wrong.
+/// No row loses a byte; only a scanned folder gains a marker (and the files of its store).
 fn reclaim(legacy: &Value, row: &Value) -> Option<String> {
     let name = row["name"].as_str().expect("name");
     let root = tempfile::tempdir().expect("tempdir");
@@ -439,23 +440,29 @@ fn reclaim(legacy: &Value, row: &Value) -> Option<String> {
         }
         let before = snapshot(&dir);
         let reclaimed = node
-            .reclaim_legacy_storage(vec![dir.display().to_string()], vec![], None)
+            .reclaim_legacy_storage(vec![dir.display().to_string()], None)
             .await;
         node.close().await.expect("close");
         reclaimed.expect("reclaim_legacy_storage");
         before
     });
+    let after = snapshot(&dir);
+    // The marker of a scan changes the time of its folder.
+    let mut files = before.iter().filter(|(file, _)| !file.ends_with('/'));
+    if files.any(|(file, body)| after.get(file) != Some(body)) {
+        return Some(format!("{name}: a file changed"));
+    }
+    let scanned = after.keys().any(|file| file.contains(".migrated-to-"))
+        && !before.keys().any(|file| file.contains(".migrated-to-"));
     match row["expect"].as_str() {
-        Some("removed") if dir.exists() => Some(format!("{name}: the reclaim kept it")),
-        Some("kept") if snapshot(&dir) != before => Some(format!(
-            "{name}: a folder this engine cannot read keeps every byte and gains no file"
-        )),
-        _ => None,
+        Some("scanned") => (!scanned).then(|| format!("{name}: not scanned")),
+        Some("untouched") => (after != before).then(|| format!("{name}: gained a file")),
+        other => Some(format!("{name}: unknown expectation {other:?}")),
     }
 }
 
 #[test]
-fn a_legacy_folder_is_reclaimed_only_when_this_engine_reads_its_own_format() {
+fn a_legacy_folder_is_scanned_only_when_this_engine_reads_its_own_format() {
     let table: Value = serde_json::from_str(FIXTURES).expect("storage-format-reference.json");
     let legacy = &table["legacy"];
     let rows = legacy["rows"].as_array().expect("legacy rows");

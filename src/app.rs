@@ -136,12 +136,11 @@ fn legacy_path_may_exist(path: &std::path::Path) -> bool {
 }
 
 /// Whether automatic post-start migration still owes one of `auto_dirs` a run: its legacy store
-/// may exist and it holds no `.migrated-to-` marker for `primary`. A folder the last run found or
-/// left marked (`marked`) is done even when its marker is gone by now: a migrated folder that is
-/// being deleted can lose its marker before its store, and a rerun would reopen that store in the
-/// middle of the delete and leave files behind.
+/// may exist and it holds no finished `.migrated-to-` marker whose store stamp matches for
+/// `primary`. A folder the last run found or left marked (`marked`) is done even when its marker
+/// is gone by now: a migrated folder that is being deleted can lose its marker before its store,
+/// and a rerun would reopen that store in the middle of the delete and leave files behind.
 fn auto_migrate_pending(primary: &str, auto_dirs: &[String], marked: &[String]) -> bool {
-    let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(primary));
     !primary.is_empty()
         && auto_dirs.iter().any(|dir| {
             let path = std::path::Path::new(dir);
@@ -149,7 +148,7 @@ fn auto_migrate_pending(primary: &str, auto_dirs: &[String], marked: &[String]) 
                 .iter()
                 .any(|done| crate::node::migrate::same_dir(std::path::Path::new(done), path))
                 && legacy_path_may_exist(&path.join("corestore"))
-                && std::fs::metadata(path.join(&marker)).is_err()
+                && !crate::node::migrate::is_marker_finished(path, primary)
         })
 }
 
@@ -400,8 +399,8 @@ pub struct PinRequest {
     pub on: Option<Value>,
 }
 
-/// `reclaimLegacyStorage`: migrates owned media out of pre-unification store folders and deletes
-/// finished folders.
+/// `reclaimLegacyStorage`: copies owned media out of pre-unification store folders. The folders
+/// stay.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReclaimLegacyStorageRequest {
@@ -1939,7 +1938,7 @@ where
                         }
                         res.dirs
                             .into_iter()
-                            .filter(|dir| dir.marked)
+                            .filter(|dir| dir.complete)
                             .map(|dir| dir.dir)
                             .collect()
                     }
@@ -2693,26 +2692,24 @@ where
         async move { Ok(Box::pin(node?.storage_breakdown(opts)).await) }
     }
 
-    /// `reclaimLegacyStorage`: copies owned media from legacy folders and deletes finished folders.
+    /// `reclaimLegacyStorage`: copies owned media from legacy folders. The folders stay.
     pub fn reclaim_legacy_storage(
         &self,
         request: ReclaimLegacyStorageRequest,
     ) -> impl Future<Output = Result<ReclaimLegacyStorageResult, String>> + Send + 'static {
         let node = self.current();
-        let protect_dirs = self.cast_storage.clone().into_iter().collect::<Vec<_>>();
         let api = lock(&self.shared.api).clone();
         let outbox = self.outbox();
         async move {
             let res = Box::pin(node?.reclaim_legacy_storage(
                 request.legacy_dirs,
-                protect_dirs,
                 Some(Arc::new(move |dir| {
                     api.as_ref()
                         .is_some_and(|api| api.import_legacy_follows(dir))
                 })),
             ))
             .await?;
-            if res.migrated > 0 || res.removed > 0 {
+            if res.migrated > 0 {
                 outbox.update();
             }
             Ok(res)
@@ -4874,14 +4871,41 @@ mod suspend_tests {
             !auto_migrate_pending(&primary, &auto_dirs, &auto_dirs),
             "the folder the last run marked is done although its marker is gone"
         );
+        let marker_path = legacy.join(format!(".migrated-to-{}", &primary[..16]));
+        std::fs::write(&marker_path, b"{}").expect("write damaged marker");
+        assert!(
+            auto_migrate_pending(&primary, &auto_dirs, &[]),
+            "an unfinished or damaged marker still owes a run"
+        );
+        let stamp = crate::node::migrate::read_store_stamp(&legacy).expect("stamp");
         std::fs::write(
-            legacy.join(format!(".migrated-to-{}", &primary[..16])),
-            b"{}",
+            &marker_path,
+            serde_json::json!({
+                "version": 3,
+                "to": primary,
+                "at": 1,
+                "copied": 0,
+                "locked": 0,
+                "unmigrated": 0,
+                "missing": [],
+                "store": stamp.hash,
+                "titles": [],
+            })
+            .to_string(),
         )
-        .expect("write marker");
+        .expect("write finished marker");
         assert!(
             !auto_migrate_pending(&primary, &auto_dirs, &[]),
-            "a marked folder is done"
+            "a finished folder with matching store stamp is done"
+        );
+        std::fs::write(
+            legacy.join("corestore").join("CURRENT"),
+            b"MANIFEST-000001\n",
+        )
+        .expect("change store");
+        assert!(
+            auto_migrate_pending(&primary, &auto_dirs, &[]),
+            "a store change after a finished marker triggers a rescan"
         );
     }
 
