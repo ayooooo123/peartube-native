@@ -54,10 +54,19 @@ impl Rpc {
     }
 
     async fn staged_files(&mut self) -> u64 {
-        let res = self
-            .call("stagedCopies", json!({}))
-            .await
-            .expect("stagedCopies");
+        // Search can see both titles before the startup scan releases the staging folder.
+        let res = tokio::time::timeout(WAIT, async {
+            loop {
+                match self.call("stagedCopies", json!({})).await {
+                    Err(error) if error == "An import is running; try again when it finishes." => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    result => break result.expect("stagedCopies"),
+                }
+            }
+        })
+        .await
+        .expect("import did not release the staging folder");
         res["files"].as_u64().expect("files")
     }
 }

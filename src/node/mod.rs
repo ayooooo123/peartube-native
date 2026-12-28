@@ -264,6 +264,13 @@ pub trait Node: Send + Sync + 'static {
     fn held_bytes(&self, _entry: &Announce) -> impl Future<Output = u64> + Send {
         async { 0 }
     }
+    fn keep_copy(
+        &self,
+        _blobs: &str,
+        _blob: &Blob,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err("Saving an existing copy is not supported".into()) }
+    }
     fn hold_copy(&self, _blobs: &str) -> impl Future<Output = Result<(), String>> + Send {
         async { Err("Saving an existing copy is not supported".into()) }
     }

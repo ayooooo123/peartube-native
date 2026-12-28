@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use hypercore::GetOptions;
+use peartube_native::node::Node;
 use peartube_native::node::PutSource;
 use peartube_native::node::api::{Announce, PutMeta};
 use peartube_native::node::blobs::{
     BlobHost, BlobStreams, Blobs, BlobsError, ChannelView, Compact, ContentSwarm, RechunkOptions,
     SendFuture,
 };
+use peartube_native::node::core::{NodeSource, create_node};
 use peartube_native::node::hash_state::{Sha256State, base64_decode, base64_encode};
 use peartube_native::traffic::{Connection, Options as TrafficOptions, TrafficGate};
 use serde_json::{Map, Value, json};
@@ -107,6 +109,7 @@ struct ChannelState {
     primary: [u8; 32],
     ops: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     has_entries: AtomicBool,
+    pause_scan: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -172,7 +175,12 @@ impl ChannelView for TestChannel {
     }
     fn entries(&self) -> SendFuture<'_, Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error>> {
         let entries = lock(&self.0.ops).clone();
-        Box::pin(async move { Ok(entries) })
+        Box::pin(async move {
+            if self.0.pause_scan.swap(false, Ordering::AcqRel) {
+                tokio::task::yield_now().await;
+            }
+            Ok(entries)
+        })
     }
     fn append<'a>(&'a self, op: &Value) -> SendFuture<'a, Result<(), Self::Error>> {
         self.push(op);
@@ -196,6 +204,8 @@ struct HostState {
     announcements: Mutex<HashMap<String, Announce>>,
     db_bytes: AtomicU64,
     compactions: Mutex<Vec<Compact>>,
+    flush_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pause_lookup: AtomicBool,
     storage: Mutex<Option<Corestore>>,
     free_bytes: Mutex<Option<u64>>,
 }
@@ -253,7 +263,14 @@ impl BlobHost for TestHost {
     }
     fn find_announce(&self, key: &str) -> SendFuture<'_, Option<Announce>> {
         let found = lock(&self.0.announcements).get(key).cloned();
-        Box::pin(async move { found })
+        Box::pin(async move {
+            // One lookup can be held between cloning the entry and returning it, so a test can
+            // finish a removal before the caller sees the clone.
+            if self.0.pause_lookup.swap(false, Ordering::AcqRel) {
+                tokio::task::yield_now().await;
+            }
+            found
+        })
     }
     fn ephemeral_announces(&self) -> SendFuture<'_, Vec<Announce>> {
         Box::pin(async { Vec::new() })
@@ -269,7 +286,12 @@ impl BlobHost for TestHost {
     }
     fn flush(&self) -> SendFuture<'_, ()> {
         let storage = lock(&self.0.storage).clone();
+        let started = lock(&self.0.flush_started).take();
         Box::pin(async move {
+            if let Some(started) = started {
+                started.send(()).expect("flush observer");
+                tokio::task::yield_now().await;
+            }
             if let Some(store) = storage {
                 tokio::task::spawn_blocking(move || store.store().flush())
                     .await
@@ -1877,6 +1899,67 @@ async fn guarded_eviction_refuses_unknown_history() {
 }
 
 #[tokio::test]
+async fn gc_refuses_a_purge_while_the_saved_list_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Corestore::open(dir.path()).unwrap();
+    // An unreadable jobs list leaves the saved keys unknown until a scan rebuilds them, and this
+    // scan cannot complete, so the removal must refuse rather than purge a copy that may be saved.
+    // This pins the corrupt-list path only: a recoverable writer announce is not seeded here.
+    std::fs::write(dir.path().join("jobs.json.corrupt-1"), "[").unwrap();
+    let host = TestHost::new(0, false);
+    let blobs = Blobs::open(
+        dir.path().to_owned(),
+        store.clone(),
+        TestChannel::new([1; 32], [2; 32]),
+        TestSwarm::default(),
+        host.clone(),
+        false,
+    )
+    .await
+    .unwrap();
+    let entry = blobs
+        .put(
+            put_meta("youtube:unknown", "Unknown", "video:unknown"),
+            BufferSource::new(data(4096)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    assert!(blobs.is_owned_blob(&key), "the node owns the copy it put");
+    assert_eq!(raw_blocks(&store, &key).await.len(), 1);
+    lock(&host.0.announcements).insert(entry.id.clone(), entry.clone());
+    // The scan cannot complete, so the removal refuses rather than purge a copy that may be
+    // saved: the ledger entry and the local block stay.
+    blobs.gc_unreferenced_slot_blob(&entry).await.expect("gc");
+    assert!(
+        blobs.is_owned_blob(&key),
+        "an unknown saved list keeps the core"
+    );
+    assert_eq!(raw_blocks(&store, &key).await.len(), 1, "the block stays");
+    store.close().await;
+}
+
+#[tokio::test]
+async fn gc_purges_an_unheld_copy_once_the_saved_list_is_known() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let entry = h
+        .blobs
+        .put(
+            put_meta("youtube:unheld", "Unheld", "video:unheld"),
+            BufferSource::new(data(4096)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    assert_eq!(raw_blocks(&h.store, &key).await.len(), 1);
+    lock(&h.host.0.announcements).insert(entry.id.clone(), entry.clone());
+    // A known list with no save for this core: the unheld copy is purged as before.
+    h.blobs.gc_unreferenced_slot_blob(&entry).await.expect("gc");
+    assert!(!h.blobs.is_owned_blob(&key), "the unheld core is purged");
+    h.store.close().await;
+}
+
+#[tokio::test]
 async fn cold_clear_removes_only_the_selected_title() {
     let primary = [0x93; 32];
     let dir = tempfile::tempdir().unwrap();
@@ -1957,6 +2040,457 @@ async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
     assert_eq!(h.blobs.owned(&owned_key).map(|m| m.length), Some(1));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_releases_the_hold_before_the_gc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A list that reads back names one stale key, so a release can be persisted.
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!(["ef".repeat(32)]).to_string(),
+    )
+    .expect("kept copies");
+    let node = create_node(json!({
+        "storage": dir.path(),
+        "bootstrap": ["127.0.0.1:9"],
+        "lanDiscovery": false,
+    }))
+    .await
+    .expect("node");
+    let published = node
+        .publish(
+            put_meta("youtube:removed", "Removed", "video:removed"),
+            NodeSource::bytes(data(2 * BLOCK)),
+        )
+        .await
+        .expect("publish");
+    let blobs = &published.announce.blobs;
+    let key = unhex32(blobs);
+    assert_eq!(raw_blocks(node.store(), &key).await.len(), 2);
+
+    node.keep_copy(blobs, &published.announce.blob)
+        .await
+        .expect("keep copy");
+    let kept_file = dir.path().join("kept-copies.json");
+    let kept = || std::fs::read_to_string(&kept_file).expect("kept copies");
+    assert!(kept().contains(blobs), "the saved title is held");
+
+    node.remove(&published.key).await.expect("remove");
+    assert!(!kept().contains(blobs), "remove releases the hold");
+    assert_eq!(
+        raw_blocks(node.store(), &key).await,
+        Vec::<String>::new(),
+        "remove reclaims the unreferenced blocks"
+    );
+    node.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn gc_spares_a_pin_saved_during_the_reference_scan() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let entry = h
+        .blobs
+        .put(
+            put_meta("youtube:pinned", "Pinned", "video:pinned"),
+            BufferSource::new(data(2 * BLOCK)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    let saved = raw_blocks(&h.store, &key).await;
+    assert_eq!(saved.len(), 2);
+    lock(&h.host.0.announcements).insert(entry.id.clone(), entry.clone());
+
+    // Pause the empty channel scan after GC's initial hold check, then save through the library.
+    h.channel.0.pause_scan.store(true, Ordering::Release);
+    let gc = h.blobs.gc_unreferenced_slot_blob(&entry);
+    tokio::pin!(gc);
+    assert!(futures_util::poll!(&mut gc).is_pending());
+    assert!(!h.channel.0.pause_scan.load(Ordering::Acquire));
+    tokio::time::timeout(Duration::from_secs(5), h.blobs.pin(&entry.id, true))
+        .await
+        .expect("pin during scan")
+        .expect("pin");
+    assert!(h.blobs.is_pinned_blob(&key));
+
+    gc.await.expect("gc");
+    assert_eq!(raw_blocks(&h.store, &key).await, saved);
+}
+
+#[tokio::test]
+async fn saves_queued_behind_a_purge_do_not_report_missing_bytes_as_saved() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let entry = h
+        .blobs
+        .put(
+            put_meta("youtube:late", "Late", "video:late"),
+            BufferSource::new(data(4096)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    assert_eq!(raw_blocks(&h.store, &key).await.len(), 1);
+    lock(&h.host.0.announcements).insert(entry.id.clone(), entry.clone());
+
+    // Flush runs after deletion, with the gate still held. Poll both saves before GC resumes.
+    let (started, flushing) = tokio::sync::oneshot::channel();
+    *lock(&h.host.0.flush_started) = Some(started);
+    let saves = async {
+        flushing.await.expect("purge reached flush");
+        tokio::join!(
+            h.blobs.pin(&entry.id, true),
+            h.blobs.keep_copy(&entry.blobs, &entry.blob)
+        )
+    };
+    let ((pin, keep), gc) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased; saves, h.blobs.gc_unreferenced_slot_blob(&entry))
+    })
+    .await
+    .expect("saves and purge finish");
+    gc.expect("gc");
+    assert!(raw_blocks(&h.store, &key).await.is_empty());
+    assert!(pin.is_err() && keep.is_err());
+    assert!(!h.blobs.is_held(&key));
+}
+
+#[tokio::test]
+async fn queued_slot_pins_only_fail_for_blocks_the_purge_cleared() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let key = h.blobs.slot_keys()[0];
+    let slot = h.store.get(StoreGetOptions::key(key)).await.expect("slot");
+    let legacy = hyperblobs::Blobs::new(slot.core().clone(), 4096);
+    let span = legacy.put(&data(4 * 4096)).await.expect("legacy put");
+    assert_eq!((span.block_offset, span.block_length), (0, 4));
+    let entry = |id: &str, start: u64, length: u64| -> Announce {
+        serde_json::from_value(json!({
+            "type": "announce", "id": id, "title": id, "size": length * 4096,
+            "sha256": hex(&[0; 32]), "blobs": hex(&key),
+            "blob": { "blockOffset": start, "blockLength": length,
+                      "byteOffset": start * 4096, "byteLength": length * 4096 }
+        }))
+        .expect("entry")
+    };
+    let removed = entry("removed", 1, 2);
+    let left = entry("left", 0, 1);
+    let right = entry("right", 3, 1);
+    let overlap = entry("overlap", 0, 2);
+    let keep = right.blob.clone();
+    let partial = overlap.blob.clone();
+    for item in [left, right, overlap] {
+        lock(&h.host.0.announcements).insert(item.id.clone(), item);
+    }
+
+    let (started, flushing) = tokio::sync::oneshot::channel();
+    *lock(&h.host.0.flush_started) = Some(started);
+    let saves = async {
+        flushing.await.expect("slot clear reached flush");
+        tokio::join!(
+            h.blobs.pin("left", true),
+            h.blobs.pin("right", true),
+            h.blobs.pin("overlap", true),
+            h.blobs.keep_copy(&removed.blobs, &keep),
+            h.blobs.keep_copy(&removed.blobs, &partial)
+        )
+    };
+    let (saved, gc) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased; saves, h.blobs.gc_unreferenced_slot_blob(&removed))
+    })
+    .await
+    .expect("pins and slot clear finish");
+    let (left, right, overlap, kept, partial) = saved;
+    gc.expect("gc");
+    assert!(slot.has(0) && !slot.has(1) && !slot.has(2) && slot.has(3));
+    assert!(overlap.is_err() && !h.blobs.is_pinned_key("overlap"));
+    assert!(
+        left.is_ok() && h.blobs.is_pinned_key("left"),
+        "left neighbor"
+    );
+    assert!(
+        right.is_ok() && h.blobs.is_pinned_key("right"),
+        "right neighbor"
+    );
+    assert!(partial.is_err());
+    assert!(kept.is_ok() && h.blobs.is_kept(&key));
+    slot.close();
+}
+
+#[tokio::test]
+async fn gc_keeps_a_blob_the_user_saved() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let published = h
+        .blobs
+        .publish(
+            put_meta("youtube:saved", "Saved", "video:saved"),
+            BufferSource::new(data(2 * BLOCK)),
+        )
+        .await
+        .expect("publish");
+    let announce = published.announce;
+    let key = unhex32(&announce.blobs);
+    assert!(h.blobs.is_owned_blob(&key));
+    let saved = raw_blocks(&h.store, &key).await;
+    assert_eq!(saved.len(), 2);
+
+    h.blobs
+        .keep_copy(&hex(&key), &announce.blob)
+        .await
+        .expect("keep copy");
+    assert!(h.blobs.is_held(&key));
+
+    // The stub channel only records ops, so apply the remove to its view by hand.
+    let entry_key = format!("announce/{}/{}", h.channel.writer_hex(), announce.id);
+    h.channel
+        .append(&json!({ "type": "remove", "key": entry_key }))
+        .await
+        .expect("append remove");
+    lock(&h.channel.0.ops).retain(|(view_key, _)| view_key != entry_key.as_bytes());
+    assert!(
+        !h.blobs
+            .has_live_blob_reference(&key, None)
+            .await
+            .expect("reference check"),
+        "the catalog no longer points at the blob"
+    );
+
+    h.blobs
+        .gc_unreferenced_slot_blob(&announce)
+        .await
+        .expect("gc");
+    assert_eq!(
+        raw_blocks(&h.store, &key).await,
+        saved,
+        "the saved blob keeps every local block"
+    );
+}
+
+
+/// A legacy slot of four 4 KiB blocks and an announce builder that points spans at it.
+async fn slot_with_legacy_blocks(h: &Harness) -> (hypercore::Session, [u8; 32]) {
+    let key = h.blobs.slot_keys()[0];
+    let slot = h.store.get(StoreGetOptions::key(key)).await.expect("slot");
+    let legacy = hyperblobs::Blobs::new(slot.core().clone(), 4096);
+    let span = legacy.put(&data(4 * 4096)).await.expect("legacy put");
+    assert_eq!((span.block_offset, span.block_length), (0, 4));
+    (slot, key)
+}
+
+fn slot_span_entry(key: [u8; 32], id: &str, start: u64, length: u64) -> Announce {
+    serde_json::from_value(json!({
+        "type": "announce", "id": id, "title": id, "size": length * 4096,
+        "sha256": hex(&[0; 32]), "blobs": hex(&key),
+        "blob": { "blockOffset": start, "blockLength": length,
+                  "byteOffset": start * 4096, "byteLength": length * 4096 }
+    }))
+    .expect("entry")
+}
+
+#[tokio::test]
+async fn gc_spares_a_pin_whose_lookup_resumed_after_a_slot_clear() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let (slot, key) = slot_with_legacy_blocks(&h).await;
+    let removed = slot_span_entry(key, "removed", 1, 2);
+    let overlap = slot_span_entry(key, "overlap", 0, 2);
+    lock(&h.host.0.announcements).insert(overlap.id.clone(), overlap.clone());
+
+    // The pin resolves its entry, then pauses. The entry leaves the library and the gc clears
+    // blocks [1, 3) before the pin commits: its stale span must not be saved.
+    h.host.0.pause_lookup.store(true, Ordering::Release);
+    let pin = h.blobs.pin(&overlap.id, true);
+    tokio::pin!(pin);
+    assert!(futures_util::poll!(&mut pin).is_pending());
+    assert!(!h.host.0.pause_lookup.load(Ordering::Acquire));
+    lock(&h.host.0.announcements).clear();
+    h.blobs
+        .gc_unreferenced_slot_blob(&removed)
+        .await
+        .expect("gc");
+    assert!(slot.has(0) && !slot.has(1) && !slot.has(2) && slot.has(3));
+
+    let pin = pin.await;
+    let keep = h.blobs.keep_copy(&overlap.blobs, &overlap.blob).await;
+    assert!(pin.is_err(), "a stale span is not held");
+    assert!(keep.is_err(), "the cleared block is gone");
+    assert!(
+        h.blobs.list_pins().await.is_empty(),
+        "no pin owns a span with missing blocks"
+    );
+    slot.close();
+}
+
+#[tokio::test]
+async fn gc_spares_a_pin_whose_lookup_resumed_after_a_purge() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let entry = h
+        .blobs
+        .put(
+            put_meta("youtube:late", "Late", "video:late"),
+            BufferSource::new(data(2 * BLOCK)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    assert_eq!(raw_blocks(&h.store, &key).await.len(), 2);
+    lock(&h.host.0.announcements).insert(entry.id.clone(), entry.clone());
+
+    h.host.0.pause_lookup.store(true, Ordering::Release);
+    let pin = h.blobs.pin(&entry.id, true);
+    tokio::pin!(pin);
+    assert!(futures_util::poll!(&mut pin).is_pending());
+    assert!(!h.host.0.pause_lookup.load(Ordering::Acquire));
+    lock(&h.host.0.announcements).clear();
+    h.blobs.gc_unreferenced_slot_blob(&entry).await.expect("gc");
+    assert!(raw_blocks(&h.store, &key).await.is_empty());
+
+    let pin = pin.await;
+    let keep = h.blobs.keep_copy(&entry.blobs, &entry.blob).await;
+    assert!(
+        pin.is_err() && keep.is_err(),
+        "the purged core is gone before the pin commits"
+    );
+    assert!(h.blobs.list_pins().await.is_empty());
+}
+
+#[tokio::test]
+async fn resume_pins_keeps_a_pin_the_user_removed_while_it_waited() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let (slot, key) = slot_with_legacy_blocks(&h).await;
+    let removed = slot_span_entry(key, "removed", 1, 2);
+    let old = h
+        .blobs
+        .put(
+            put_meta("youtube:first", "First", "video:first"),
+            BufferSource::new(data(4096)),
+        )
+        .await
+        .expect("put");
+    let title = old.id.clone();
+    lock(&h.host.0.announcements).insert(title.clone(), old);
+    h.blobs.pin(&title, true).await.expect("pin");
+
+    // The title is republished on the slot core, so the background resume retargets the pin.
+    // It queues behind the slot clear; the user unpins it while it waits.
+    lock(&h.host.0.announcements).insert(title.clone(), slot_span_entry(key, &title, 3, 1));
+    let (started, flushing) = tokio::sync::oneshot::channel();
+    *lock(&h.host.0.flush_started) = Some(started);
+    let cancel = async {
+        flushing.await.expect("slot clear reached flush");
+        let resume = h.blobs.resume_pins();
+        tokio::pin!(resume);
+        assert!(futures_util::poll!(&mut resume).is_pending());
+        assert!(h.blobs.is_pinned_key(&title));
+        h.blobs.pin(&title, false).await.expect("unpin");
+        assert!(!h.blobs.is_pinned_key(&title));
+        resume.await;
+    };
+    let (_, gc) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased; cancel, h.blobs.gc_unreferenced_slot_blob(&removed))
+    })
+    .await
+    .expect("unpin and slot clear finish");
+    gc.expect("gc");
+    assert!(slot.has(3));
+    assert!(
+        !h.blobs.is_pinned_key(&title),
+        "the resume must not restore a pin the user removed"
+    );
+    slot.close();
+}
+
+#[tokio::test]
+async fn a_declined_purge_keeps_ownership_and_bytes() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let entry = h
+        .blobs
+        .put(
+            put_meta("youtube:late", "Late", "video:late"),
+            BufferSource::new(data(4096)),
+        )
+        .await
+        .expect("put");
+    let key = unhex32(&entry.blobs);
+    assert_eq!(raw_blocks(&h.store, &key).await.len(), 1);
+    // A session the node still holds makes the store decline the purge: not a deletion.
+    let live = h
+        .store
+        .get(StoreGetOptions::key(key))
+        .await
+        .expect("live session");
+    assert!(live.has(0));
+    lock(&h.host.0.announcements).insert(entry.id.clone(), entry.clone());
+
+    h.blobs.gc_unreferenced_slot_blob(&entry).await.expect("gc");
+
+    assert!(
+        h.blobs.is_owned_blob(&key),
+        "a declined purge keeps the core"
+    );
+    assert_eq!(
+        raw_blocks(&h.store, &key).await.len(),
+        1,
+        "the local block stays"
+    );
+    assert!(live.has(0), "the live session still reads its block");
+    let pin = h.blobs.pin(&entry.id, true).await;
+    let keep = h.blobs.keep_copy(&entry.blobs, &entry.blob).await;
+    assert!(
+        pin.is_ok() && keep.is_ok(),
+        "a save for intact bytes still succeeds"
+    );
+    live.close();
+}
+
+#[tokio::test]
+async fn slot_clear_boundaries_decide_each_queued_save() {
+    let h = harness([0x11; 32], [0x22; 32], 1_000_000).await;
+    let (slot, key) = slot_with_legacy_blocks(&h).await;
+    let removed = slot_span_entry(key, "removed", 1, 2);
+    let left = slot_span_entry(key, "left", 0, 1);
+    let right = slot_span_entry(key, "right", 3, 1);
+    let overlap = slot_span_entry(key, "overlap", 0, 2);
+    let other = slot_span_entry(key, "other", 2, 2);
+    for item in [&left, &right, &overlap, &other, &removed] {
+        lock(&h.host.0.announcements).insert(item.id.clone(), item.clone());
+    }
+
+    let (started, flushing) = tokio::sync::oneshot::channel();
+    *lock(&h.host.0.flush_started) = Some(started);
+    let saves = async {
+        flushing.await.expect("slot clear reached flush");
+        tokio::join!(
+            h.blobs.keep_copy(&removed.blobs, &left.blob),
+            h.blobs.keep_copy(&removed.blobs, &right.blob),
+            h.blobs.keep_copy(&removed.blobs, &overlap.blob),
+            h.blobs.keep_copy(&removed.blobs, &other.blob),
+            h.blobs.keep_copy(&removed.blobs, &removed.blob),
+            h.blobs.pin("left", true),
+            h.blobs.pin("right", true),
+            h.blobs.pin("overlap", true),
+            h.blobs.pin("other", true),
+            h.blobs.pin("removed", true)
+        )
+    };
+    let ((a, b, c, d, e, f, g, i, j, k), gc) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(biased; saves, h.blobs.gc_unreferenced_slot_blob(&removed))
+        })
+        .await
+        .expect("saves and slot clear finish");
+    gc.expect("gc");
+    assert!(slot.has(0) && !slot.has(1) && !slot.has(2) && slot.has(3));
+    assert!(a.is_ok() && b.is_ok() && f.is_ok() && g.is_ok());
+    for rejected in [c, d, e] {
+        assert_eq!(
+            rejected.unwrap_err(),
+            "This copy was removed while it was being saved"
+        );
+    }
+    for rejected in [i, j, k] {
+        assert_eq!(
+            rejected.err().unwrap().message,
+            "This copy was removed while it was being saved"
+        );
+    }
+    slot.close();
+}
 // ---------------------------------------------------------------------------------------------
 // Legacy migration
 

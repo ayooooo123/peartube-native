@@ -3573,8 +3573,8 @@ impl Node for CoreNode {
             .await?;
         self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
-            let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
             self.blobs().release_copy(&previous.blobs).await;
+            let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
         }
         channel.changed();
         Ok(())
@@ -3691,6 +3691,10 @@ impl Node for CoreNode {
         }
         let open = blobs.open_core(&key);
         blobs.entry_cached_bytes(open.as_ref(), entry).await
+    }
+
+    async fn keep_copy(&self, blobs_hex: &str, blob: &Blob) -> Result<(), String> {
+        self.blobs().keep_copy(blobs_hex, blob).await
     }
 
     async fn hold_copy(&self, blobs_hex: &str) -> Result<(), String> {
