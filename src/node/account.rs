@@ -38,7 +38,7 @@ use crate::control_protocol::Body;
 use crate::mnemonic::Identity as VaultIdentity;
 use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64};
 use crate::traffic::Connection as _;
-use crate::vault::SealedPending;
+use crate::vault::{SealedPending, check_owner};
 use crate::wire::peartube::{
     AccountAuthAck, AccountAuthChallenge, AccountAuthConfirm, AccountAuthHello,
 };
@@ -1634,7 +1634,9 @@ impl AccountSync {
         value: Value,
         expected_gen: Option<u64>,
     ) -> Result<AccountPutResult, String> {
-        let written = self.write(logical_key, Some(&value), expected_gen).await?;
+        let written = self
+            .write(logical_key, Some(&value), expected_gen, "")
+            .await?;
         Ok(AccountPutResult {
             key: logical_key.to_owned(),
             slot_key: written.slot_key,
@@ -1645,7 +1647,16 @@ impl AccountSync {
 
     /// Encrypts and appends a deletion tombstone `set` op (`d: true`, `rev = cur + 1`).
     pub async fn del(&self, logical_key: &str) -> Result<AccountDeleteResult, String> {
-        let written = self.write(logical_key, None, None).await?;
+        self.del_for(logical_key, "").await
+    }
+
+    /// `del`, refused unless `owner` is empty or the current identity's seal public key.
+    pub async fn del_for(
+        &self,
+        logical_key: &str,
+        owner: &str,
+    ) -> Result<AccountDeleteResult, String> {
+        let written = self.write(logical_key, None, None, owner).await?;
         Ok(AccountDeleteResult {
             key: logical_key.to_owned(),
             slot_key: written.slot_key,
@@ -1664,6 +1675,7 @@ impl AccountSync {
         logical_key: &str,
         value: Option<&Value>,
         expected_gen: Option<u64>,
+        owner: &str,
     ) -> Result<Written, String> {
         if self.host.closing() {
             return Err("Node closing".to_owned());
@@ -1675,9 +1687,14 @@ impl AccountSync {
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Vault is locked".to_owned());
         };
-        let result = self
-            .write_as(&id_vault, logical_key, value, expected_gen)
-            .await;
+        // The check reads the identity that the write below is bound to.
+        let result = match check_owner(owner, &id_vault.seal_public_key_hex) {
+            Ok(()) => {
+                self.write_as(&id_vault, logical_key, value, expected_gen)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         id_vault.zeroize();
         result
     }
