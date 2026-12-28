@@ -303,6 +303,8 @@ pub struct VaultRemoveSlotRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultSealPendingRequest {
     pub record: Value,
+    /// The vault's seal public key when the app began the write; empty or absent: no check.
+    pub owner: Option<String>,
 }
 
 /// `accountPut`.
@@ -318,6 +320,8 @@ pub struct AccountPutRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct AccountDeleteRequest {
     pub key: String,
+    /// As in [`VaultSealPendingRequest`].
+    pub owner: Option<String>,
 }
 
 /// `pairApprove` and `pairDeny`; `reason` is the deny reason (`denied`).
@@ -2415,7 +2419,10 @@ where
         request: VaultSealPendingRequest,
     ) -> impl Future<Output = Result<VaultSealPendingResult, String>> + Send + 'static {
         let node = self.current();
-        async move { Box::pin(node?.seal_pending(request.record)).await }
+        async move {
+            let owner = request.owner.as_deref().unwrap_or_default();
+            Box::pin(node?.seal_pending_for(request.record, owner)).await
+        }
     }
 
     /// `accountSyncStatus`.
@@ -2456,7 +2463,8 @@ where
         let node = self.current();
         let outbox = self.outbox();
         async move {
-            let res = Box::pin(node?.account_delete(&request.key)).await?;
+            let owner = request.owner.as_deref().unwrap_or_default();
+            let res = Box::pin(node?.account_delete(&request.key, owner)).await?;
             outbox.send(AppEvent::Account);
             Ok(res)
         }
@@ -5162,6 +5170,54 @@ mod suspend_tests {
             !trimmed_store.exists(),
             "keepCurrentStorage must not create or reopen a trimmed sibling store directory"
         );
+        host.shutdown();
+    }
+
+    /// The apps' `owner` reaches the account check: a request that began on another account is
+    /// refused, and nothing is queued for this one.
+    #[test]
+    fn an_account_request_with_another_owner_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trackers = dir.path().display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(trackers.clone())).expect("spawn"));
+        let (deleted, sealed, pending) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers),
+                        default_folder: Some("library".to_owned()),
+                        settings: json!({
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    let owner = "ab".repeat(32);
+                    let key = format!("source:{}", "cd".repeat(32));
+                    let deleted = crate::lifecycle::call(
+                        app,
+                        "accountDelete",
+                        json!({ "key": key, "owner": owner }),
+                    )
+                    .await;
+                    let sealed = crate::lifecycle::call(
+                        app,
+                        "vaultSealPending",
+                        json!({ "record": { "type": "del", "key": key }, "owner": owner }),
+                    )
+                    .await;
+                    let status = crate::lifecycle::call(app, "vaultStatus", json!({})).await?;
+                    Ok((deleted, sealed, status["pendingCount"].as_u64()))
+                })
+            }),
+        ))
+        .expect("another owner scenario");
+        let changed = "Account changed since the write began";
+        assert_eq!(deleted.expect_err("accountDelete"), changed);
+        assert_eq!(sealed.expect_err("vaultSealPending"), changed);
+        assert_eq!(pending, Some(0), "nothing is queued");
         host.shutdown();
     }
 

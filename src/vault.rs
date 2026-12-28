@@ -401,6 +401,16 @@ pub struct VaultSealPendingResult {
     pub pending_count: usize,
 }
 
+/// `owner`: the seal public key the app held when the person asked (empty: not known). After an
+/// account switch the request belongs to the account before it, so the new one refuses it.
+pub(crate) fn check_owner(owner: &str, seal_public_key: &str) -> Result<(), String> {
+    if owner.is_empty() || owner == seal_public_key {
+        Ok(())
+    } else {
+        Err("Account changed since the write began".to_owned())
+    }
+}
+
 fn json_u64(value: Option<&Value>) -> Option<u64> {
     let v = value?;
     match v {

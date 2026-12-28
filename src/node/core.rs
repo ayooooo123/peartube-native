@@ -43,6 +43,7 @@ use crate::identity::{
     Channel as IdentityChannel, Identity as IdentityStore, IdentityContext, StartReplacement,
 };
 use crate::protocol::{hex_encode, is_hex64};
+use crate::vault::check_owner;
 use hyperblobs::BlobId;
 
 fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -4266,9 +4267,14 @@ impl Node for CoreNode {
             .map_err(|e| e.to_string())
     }
 
-    async fn seal_pending(&self, record: Value) -> Result<VaultSealPendingResult, String> {
+    async fn seal_pending_for(
+        &self,
+        record: Value,
+        owner: &str,
+    ) -> Result<VaultSealPendingResult, String> {
         let guard = self.inner.identity.lock().await;
         let identity = guard.as_ref().expect("identity constructed");
+        check_owner(owner, &identity.vault_status().seal_public_key)?;
         identity.seal_pending(&record).map_err(|e| e.to_string())
     }
 
@@ -4293,11 +4299,16 @@ impl Node for CoreNode {
         }
     }
 
-    async fn account_delete(&self, key: &str) -> Result<AccountDeleteResult, String> {
-        match self.inner.account.get() {
-            Some(account) => account.del(key).await,
-            None => Err("Account sync is not available".to_owned()),
+    async fn account_delete(&self, key: &str, owner: &str) -> Result<AccountDeleteResult, String> {
+        let Some(account) = self.inner.account.get() else {
+            return Err("Account sync is not available".to_owned());
+        };
+        let res = account.del_for(key, owner).await;
+        // A locked vault gives the write no identity, but its status still names the account.
+        if res.as_ref().is_err_and(|error| error == "Vault is locked") {
+            check_owner(owner, &self.vault_status().await.seal_public_key)?;
         }
+        res
     }
 
     async fn account_claim_device(&self, alias: &str) -> Result<AccountClaimResult, String> {
@@ -4988,6 +4999,54 @@ mod tests {
     /// looks like a link.
     fn iphone_create() -> Value {
         json!({ "mnemonic": CREATED_WORDS, "join": true, "found": true })
+    }
+
+    /// A deletion or a sealed record of another account is refused and leaves nothing behind; the
+    /// account's own, and one with no owner, go through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_for_another_account_is_refused() {
+        const CHANGED: &str = "Account changed since the write began";
+        const KEY: &str = "prefs:network";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(offline(dir.path(), iphone_create()))
+            .await
+            .expect("node");
+        node.setup_vault(json!({ "rawKeyHex": "5a".repeat(32) }))
+            .await
+            .expect("vault");
+        let own = node.vault_status().await.seal_public_key;
+        assert_eq!(own.len(), 64);
+        let stranger = crate::mnemonic::derive_identity_from_seed([9; 32]);
+        let other = stranger.seal_public_key_hex.as_str();
+
+        let prefs = json!({ "a": 1 });
+        for owner in [own.as_str(), ""] {
+            let put = node.account_put(KEY, prefs.clone()).await.expect("put");
+            let refused = node.account_delete(KEY, other).await;
+            assert_eq!(refused.expect_err("another account"), CHANGED);
+            let state = node.account_state().await.expect("state");
+            assert_eq!(state.network_prefs.as_ref(), Some(&prefs), "still there");
+            let deleted = node.account_delete(KEY, owner).await.expect("delete");
+            assert_eq!(deleted.rev, put.rev + 1, "the refused one took no revision");
+            let state = node.account_state().await.expect("state");
+            assert_eq!(state.network_prefs, None, "deleted");
+        }
+
+        // A locked vault still knows its account.
+        node.lock_vault().await;
+        let refused = node.account_delete(KEY, other).await;
+        assert_eq!(refused.expect_err("another account"), CHANGED);
+        let locked = node.account_delete(KEY, &own).await;
+        assert_eq!(locked.expect_err("locked"), "Vault is locked");
+        let record = json!({ "type": "del", "key": KEY });
+        let refused = node.seal_pending_for(record.clone(), other).await;
+        assert_eq!(refused.expect_err("another account"), CHANGED);
+        assert_eq!(node.vault_status().await.pending_count, 0, "nothing queued");
+        for (owner, count) in [(own.as_str(), 1), ("", 2)] {
+            let sealed = node.seal_pending_for(record.clone(), owner).await;
+            assert_eq!(sealed.expect("sealed").pending_count, count);
+        }
+        node.close().await.expect("close");
     }
 
     async fn assert_founded(node: &CoreNode, channel_key: &str, op_id: &str) {

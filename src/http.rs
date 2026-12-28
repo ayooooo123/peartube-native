@@ -1642,7 +1642,7 @@ impl<N: Node> Api<N> {
                         text(&body, "key")
                     }
                 };
-                let res = value(node.account_delete(&key).await.map_err(node_error)?)?;
+                let res = value(node.account_delete(&key, "").await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
             }
@@ -2580,7 +2580,7 @@ impl<N: Node> Api<N> {
         if !status.open || !status.writable || status.blind_mirror {
             return;
         }
-        let _ = node.account_delete(&format!("source:{key}")).await;
+        let _ = node.account_delete(&format!("source:{key}"), "").await;
     }
 
     async fn meta_sources_changed(&self, meta: &crate::node::meta::MetaStore) {

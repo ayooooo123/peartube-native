@@ -340,7 +340,15 @@ pub trait Node: Send + Sync + 'static {
     }
     fn seal_pending(
         &self,
+        record: Value,
+    ) -> impl Future<Output = Result<VaultSealPendingResult, String>> + Send {
+        self.seal_pending_for(record, "")
+    }
+    /// `seal_pending`, refused unless `owner` is empty or the vault's seal public key.
+    fn seal_pending_for(
+        &self,
         _record: Value,
+        _owner: &str,
     ) -> impl Future<Output = Result<VaultSealPendingResult, String>> + Send {
         async { Err("Vault is not available".to_owned()) }
     }
@@ -357,9 +365,11 @@ pub trait Node: Send + Sync + 'static {
     ) -> impl Future<Output = Result<AccountPutResult, String>> + Send {
         async { Err("Account sync is not available".to_owned()) }
     }
+    /// `owner`: as for `seal_pending_for`.
     fn account_delete(
         &self,
         _key: &str,
+        _owner: &str,
     ) -> impl Future<Output = Result<AccountDeleteResult, String>> + Send {
         async { Err("Account sync is not available".to_owned()) }
     }
