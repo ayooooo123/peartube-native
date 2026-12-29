@@ -485,6 +485,17 @@ pub trait ContentSwarm: Send + Sync {
     fn wake_lan_demand(&self) {}
 }
 
+/// One player's film: its part of the core, and the first byte the player still needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Film {
+    pub handle: u64,
+    pub key: [u8; 32],
+    pub blob: BlobId,
+    pub position: Option<u64>,
+    /// False for a handle that never read.
+    pub reading: bool,
+}
+
 /// The live HTTP range server's view of streams, for the cache ceiling.
 pub trait BlobStreams: Send + Sync {
     fn streaming_keys(&self) -> HashSet<[u8; 32]>;
@@ -497,6 +508,10 @@ pub trait BlobStreams: Send + Sync {
         self.abort_streams(None, None);
     }
     fn resume_streams(&self) {}
+    /// Every film open in the app, one per player.
+    fn films(&self) -> Vec<Film> {
+        Vec::new()
+    }
     /// Films whose player closed since the last call.
     fn take_closed(&self) -> HashSet<[u8; 32]> {
         HashSet::new()
@@ -769,6 +784,8 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     player_active: AtomicBool,
     streams: Mutex<Option<Arc<dyn BlobStreams>>>,
     media_streams: Mutex<Option<Arc<dyn BlobStreams>>>,
+    /// Cores that a reader outside those two reads: a cast's own HTTP route.
+    open_reads: Mutex<HashMap<[u8; 32], Weak<()>>>,
     /// Counts registrations, so the pass of an earlier one ends.
     media_epoch: AtomicU64,
     gc_queue: tokio::sync::Mutex<()>,
@@ -868,6 +885,7 @@ where
             player_active: AtomicBool::new(false),
             streams: Mutex::new(None),
             media_streams: Mutex::new(None),
+            open_reads: Mutex::new(HashMap::new()),
             media_epoch: AtomicU64::new(0),
             gc_queue: tokio::sync::Mutex::new(()),
             ceiling_pass: tokio::sync::Mutex::new(()),
@@ -3233,7 +3251,15 @@ where
         let Some(session) = self.open_core(key).filter(|s| !s.is_closed()) else {
             return 0;
         };
-        if self.is_owned_blob(key) || self.is_held(key) || session.writable() {
+        // Asked again before each clear: a save or a second player may start in between.
+        let keeps_all = || {
+            self.is_owned_blob(key)
+                || self.is_held(key)
+                || lock(&self.inner.pending_keep).contains(key)
+                || self.is_shared(key)
+                || session.writable()
+        };
+        if keeps_all() {
             return 0;
         }
         let bs = 4096.max(
@@ -3285,6 +3311,7 @@ where
         let mut behind_range: Option<(u64, u64)> = None;
         while start < clear_to
             && !self.inner.host.closing()
+            && !keeps_all()
             && opts.max_bytes.is_none_or(|max| cleared * bs < max)
         {
             let end = clear_to.min(start + max_blocks);
@@ -3450,6 +3477,7 @@ where
         }
         if check_active
             && (self.combined_stream_state().1.contains(key)
+                || self.is_tracked(key)
                 || self.is_warming(key)
                 || self.open_core(key).is_some_and(|s| Self::has_reader(&s)))
         {
@@ -3794,14 +3822,19 @@ where
                 break;
             }
             let before = *total;
+            // A core may hold several films: only the one that plays is trimmed.
+            let film = self.films().into_iter().find(|film| film.key == key);
             self.evict_behind(
                 &key,
-                BlobId {
-                    block_offset: 0,
-                    block_length: core.length(),
-                    byte_offset: 0,
-                    byte_length: core.byte_length(),
-                },
+                film.map_or_else(
+                    || BlobId {
+                        block_offset: 0,
+                        block_length: core.length(),
+                        byte_offset: 0,
+                        byte_length: core.byte_length(),
+                    },
+                    |film| film.blob,
+                ),
                 EvictOptions {
                     playhead_byte: progress.get(&key).copied().unwrap_or(0),
                     keep_behind_bytes: keep_behind,
@@ -4915,6 +4948,36 @@ where
         }
     }
 
+    /// `trackRead(hex)`: the core counts as read until the result is dropped.
+    pub fn track_read(&self, key: [u8; 32]) -> Arc<()> {
+        let mut reads = lock(&self.inner.open_reads);
+        reads.retain(|_, read| read.strong_count() > 0);
+        let read = reads.get(&key).and_then(Weak::upgrade).unwrap_or_default();
+        reads.insert(key, Arc::downgrade(&read));
+        read
+    }
+
+    fn is_tracked(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.open_reads)
+            .get(key)
+            .is_some_and(|read| read.strong_count() > 0)
+    }
+
+    fn films(&self) -> Vec<Film> {
+        let streams = lock(&self.inner.media_streams).clone();
+        streams.map_or_else(Vec::new, |streams| streams.films())
+    }
+
+    /// Two players of one core, in the app, over the blob server or as a cast, can be far apart:
+    /// nothing is trimmed then. All HTTP requests of one route are one player.
+    fn is_shared(&self, key: &[u8; 32]) -> bool {
+        let films = self.films();
+        let films = films.iter().filter(|f| f.key == *key && f.reading).count();
+        let server = lock(&self.inner.streams).clone();
+        let served = server.is_some_and(|server| server.streaming_keys().contains(key));
+        films + usize::from(served) + usize::from(self.is_tracked(key)) > 1
+    }
+
     /// The cache rules for films that play inside the app, once a second and also while they are
     /// paused: an open film is trimmed as a cast is, and a film whose player closed is plain cache.
     async fn tend_media_streams(
@@ -4922,9 +4985,10 @@ where
         streams: Arc<dyn BlobStreams>,
         epoch: u64,
     ) {
-        // Per open film: when it was first seen, and last trimmed.
-        let mut open: HashMap<[u8; 32], (u64, u64)> = HashMap::new();
-        let mut closed: HashSet<[u8; 32]> = HashSet::new();
+        // Per open player: when it was first seen, and its film last trimmed.
+        let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
+        // When each film's player closed.
+        let mut closed: HashMap<[u8; 32], u64> = HashMap::new();
         let mut just_closed = false;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -4938,42 +5002,45 @@ where
             if streams.suspended() {
                 continue;
             }
+            // One tick after the close, so the reads of that player have ended.
+            let reclaim = std::mem::take(&mut just_closed);
+            let now = blobs.inner.host.now_ms();
+            for key in streams.take_closed() {
+                closed.insert(key, now);
+                just_closed = true;
+            }
             let playing = streams.streaming_keys();
-            closed.retain(|key| !playing.contains(key));
-            // One tick later, so the reads of the closed player have ended.
-            if std::mem::take(&mut just_closed) {
+            closed.retain(|key, at| {
+                !playing.contains(key) && now.saturating_sub(*at) < RECENT_WINDOW_MS
+            });
+            if reclaim {
+                let closed = closed.keys().copied().collect();
                 blobs.run_ceiling(None, &closed).await;
             }
-            open.retain(|key, _| playing.contains(key));
-            for key in streams.take_closed() {
-                if !playing.contains(&key) {
-                    closed.insert(key);
-                    just_closed = true;
-                }
-            }
-            let progress = streams.stream_progress();
-            for key in playing {
+            let films = streams.films();
+            open.retain(|handle, _| films.iter().any(|film| film.handle == *handle));
+            for Film {
+                handle,
+                key,
+                blob,
+                position,
+                ..
+            } in films
+            {
                 let now = blobs.inner.host.now_ms();
-                let (opened_at, trimmed_at) = open.entry(key).or_insert((now, now));
+                let (opened_at, trimmed_at) = open.entry(handle).or_insert((now, now));
                 let since = |at: u64| Duration::from_millis(now.saturating_sub(at));
                 let free = blobs.inner.host.free_bytes().unwrap_or(u64::MAX);
                 let settling = since(*opened_at) < Duration::from_millis(SETTLING_MS);
                 if (settling && free >= STREAM_FLOOR_BYTES) || !trim_due(free, since(*trimmed_at)) {
                     continue;
                 }
-                let (Some(&at), Some(core)) = (progress.get(&key), blobs.open_core(&key)) else {
-                    continue;
-                };
-                let Some(plan) = evict_plan(free, DEFAULT_STREAM_BYTES_PER_SEC as f64, at) else {
+                let Some(plan) = position
+                    .and_then(|at| evict_plan(free, DEFAULT_STREAM_BYTES_PER_SEC as f64, at))
+                else {
                     continue;
                 };
                 *trimmed_at = now;
-                let blob = BlobId {
-                    block_offset: 0,
-                    block_length: core.length(),
-                    byte_offset: 0,
-                    byte_length: core.byte_length(),
-                };
                 let opts = EvictOptions {
                     playhead_byte: plan.playhead_byte,
                     keep_behind_bytes: plan.keep_behind_bytes,
