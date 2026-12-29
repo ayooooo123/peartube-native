@@ -1916,6 +1916,8 @@ async fn the_cache_limit_forgets_the_place_of_a_player_that_closed() {
     let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
     // Read from the disk: a film that is open here is not cleared.
     let (store, disc) = (tv.store.clone(), tv.blobs.blob_disc(&other));
+    let on_disk = read_core_stats_from_store(store.store(), &disc).map(|core| core.blocks);
+    assert_eq!(on_disk, Some(24), "the other film is on the disk");
     *player.change.lock().unwrap() = Some(Box::new(move |films| {
         if read_core_stats_from_store(store.store(), &disc).is_none_or(|core| core.blocks == 0) {
             films.clear();
