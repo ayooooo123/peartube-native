@@ -42,6 +42,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use crate::cast::media::{SETTLING_MS, evict_plan, trim_due};
+use crate::cast::{DEFAULT_STREAM_BYTES_PER_SEC, STREAM_FLOOR_BYTES};
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
 use crate::node::api::{
@@ -495,6 +497,14 @@ pub trait BlobStreams: Send + Sync {
         self.abort_streams(None, None);
     }
     fn resume_streams(&self) {}
+    /// Films whose player closed since the last call.
+    fn take_closed(&self) -> HashSet<[u8; 32]> {
+        HashSet::new()
+    }
+    /// A suspend closed the streams, not their players.
+    fn suspended(&self) -> bool {
+        false
+    }
 }
 
 struct ServerStreams(Arc<BlobServer>);
@@ -759,6 +769,8 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     player_active: AtomicBool,
     streams: Mutex<Option<Arc<dyn BlobStreams>>>,
     media_streams: Mutex<Option<Arc<dyn BlobStreams>>>,
+    /// Counts registrations, so the pass of an earlier one ends.
+    media_epoch: AtomicU64,
     gc_queue: tokio::sync::Mutex<()>,
     ceiling_pass: tokio::sync::Mutex<()>,
     lru_hydration: tokio::sync::Mutex<()>,
@@ -856,6 +868,7 @@ where
             player_active: AtomicBool::new(false),
             streams: Mutex::new(None),
             media_streams: Mutex::new(None),
+            media_epoch: AtomicU64::new(0),
             gc_queue: tokio::sync::Mutex::new(()),
             ceiling_pass: tokio::sync::Mutex::new(()),
             lru_hydration: tokio::sync::Mutex::new(()),
@@ -3537,8 +3550,17 @@ where
         total.saturating_add(self.held_total_bytes())
     }
 
-    /// Runs one ceiling pass; serialised, so two passes never fight over the same victims.
     pub async fn enforce_cache_ceiling(&self, keep_hex: Option<[u8; 32]>) -> CacheCeiling {
+        self.run_ceiling(keep_hex, &HashSet::new()).await
+    }
+
+    /// Runs one ceiling pass; serialised, so two passes never fight over the same victims. A film
+    /// in `closed` was read recently, but its player is gone.
+    async fn run_ceiling(
+        &self,
+        keep_hex: Option<[u8; 32]>,
+        closed: &HashSet<[u8; 32]>,
+    ) -> CacheCeiling {
         let _pass = self.inner.ceiling_pass.lock().await;
         let _ = self.hydrate_cached_lru().await;
         let _ = self.adopt_orphan_cores(false).await;
@@ -3552,23 +3574,21 @@ where
             };
         }
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
+        let free = self.inner.host.free_bytes().unwrap_or(u64::MAX);
+        if budget == 0 && free >= CACHE_DISK_RESERVE {
+            return CacheCeiling {
+                evicted: 0,
+                cached_bytes: total,
+            };
+        }
+        // Inside the reserve this is less than the cache holds, also when the cache is under budget.
+        let disk_limit = total
+            .saturating_add(free)
+            .saturating_sub(CACHE_DISK_RESERVE);
         let limit = if budget > 0 {
-            match self.cache_floor_bytes() {
-                Some(spare) => budget.min(total.saturating_add(spare)),
-                None => budget,
-            }
+            budget.min(disk_limit)
         } else {
-            match self.inner.host.free_bytes() {
-                Some(free) if free < CACHE_DISK_RESERVE => {
-                    total.saturating_sub(CACHE_DISK_RESERVE - free)
-                }
-                _ => {
-                    return CacheCeiling {
-                        evicted: 0,
-                        cached_bytes: total,
-                    };
-                }
-            }
+            disk_limit
         };
         let target = limit / 10 * 9;
         let (progress, streaming) = self.combined_stream_state();
@@ -3607,7 +3627,7 @@ where
             disk_excess = disk_after.saturating_sub(target);
         }
         let need_to_free = total.saturating_sub(target).max(disk_excess);
-        let playing = self.resolve_playing_key(keep_hex);
+        let playing = self.resolve_playing_key(keep_hex, closed);
         let pass_touch_seq = lock(&self.inner.ledger).next_use_seq;
         let victims = self.collect_ceiling_victims(playing, &streaming);
         let mut evicted = 0u64;
@@ -3667,7 +3687,11 @@ where
         }
     }
 
-    fn resolve_playing_key(&self, keep_hex: Option<[u8; 32]>) -> Option<[u8; 32]> {
+    fn resolve_playing_key(
+        &self,
+        keep_hex: Option<[u8; 32]>,
+        closed: &HashSet<[u8; 32]>,
+    ) -> Option<[u8; 32]> {
         if keep_hex.is_some() {
             return keep_hex;
         }
@@ -3679,7 +3703,7 @@ where
             ledger
                 .last_used
                 .iter()
-                .filter(|(key, _)| cores.map.contains_key(*key))
+                .filter(|(key, _)| cores.map.contains_key(*key) && !closed.contains(*key))
                 .max_by_key(|(_, (at, seq))| (*at, u64::MAX - *seq))
                 .map(|(key, (at, _))| (*key, *at))
         };
@@ -4880,7 +4904,85 @@ where
     /// Registers direct HRPC media sessions so the cache ceiling protects open sessions and
     /// `clear_cache` / `stop_server` aborts them alongside HTTP streams.
     pub fn register_media_streams(&self, streams: Option<Arc<dyn BlobStreams>>) {
-        *lock(&self.inner.media_streams) = streams;
+        *lock(&self.inner.media_streams) = streams.clone();
+        let epoch = self.inner.media_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(streams) = streams {
+            tokio::spawn(Self::tend_media_streams(
+                Arc::downgrade(&self.inner),
+                streams,
+                epoch,
+            ));
+        }
+    }
+
+    /// The cache rules for films that play inside the app, once a second and also while they are
+    /// paused: an open film is trimmed as a cast is, and a film whose player closed is plain cache.
+    async fn tend_media_streams(
+        inner: Weak<Inner<C, S, H>>,
+        streams: Arc<dyn BlobStreams>,
+        epoch: u64,
+    ) {
+        // Per open film: when it was first seen, and last trimmed.
+        let mut open: HashMap<[u8; 32], (u64, u64)> = HashMap::new();
+        let mut closed: HashSet<[u8; 32]> = HashSet::new();
+        let mut just_closed = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(inner) = inner.upgrade() else { return };
+            let blobs = Self::from_inner(inner);
+            if blobs.inner.host.closing()
+                || blobs.inner.media_epoch.load(Ordering::Relaxed) != epoch
+            {
+                return;
+            }
+            if streams.suspended() {
+                continue;
+            }
+            let playing = streams.streaming_keys();
+            closed.retain(|key| !playing.contains(key));
+            // One tick later, so the reads of the closed player have ended.
+            if std::mem::take(&mut just_closed) {
+                blobs.run_ceiling(None, &closed).await;
+            }
+            open.retain(|key, _| playing.contains(key));
+            for key in streams.take_closed() {
+                if !playing.contains(&key) {
+                    closed.insert(key);
+                    just_closed = true;
+                }
+            }
+            let progress = streams.stream_progress();
+            for key in playing {
+                let now = blobs.inner.host.now_ms();
+                let (opened_at, trimmed_at) = open.entry(key).or_insert((now, now));
+                let since = |at: u64| Duration::from_millis(now.saturating_sub(at));
+                let free = blobs.inner.host.free_bytes().unwrap_or(u64::MAX);
+                let settling = since(*opened_at) < Duration::from_millis(SETTLING_MS);
+                if (settling && free >= STREAM_FLOOR_BYTES) || !trim_due(free, since(*trimmed_at)) {
+                    continue;
+                }
+                let (Some(&at), Some(core)) = (progress.get(&key), blobs.open_core(&key)) else {
+                    continue;
+                };
+                let Some(plan) = evict_plan(free, DEFAULT_STREAM_BYTES_PER_SEC as f64, at) else {
+                    continue;
+                };
+                *trimmed_at = now;
+                let blob = BlobId {
+                    block_offset: 0,
+                    block_length: core.length(),
+                    byte_offset: 0,
+                    byte_length: core.byte_length(),
+                };
+                let opts = EvictOptions {
+                    playhead_byte: plan.playhead_byte,
+                    keep_behind_bytes: plan.keep_behind_bytes,
+                    keep_ahead_bytes: plan.keep_ahead_bytes,
+                    max_bytes: Some(plan.max_bytes),
+                };
+                blobs.evict_behind(&key, blob, opts).await;
+            }
+        }
     }
 
     /// Resolves a P2P blob key for direct HRPC `MediaSession` playback (encryption key lookup,

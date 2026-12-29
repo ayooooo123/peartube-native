@@ -762,7 +762,7 @@ impl Inner {
         if settling && free >= super::STREAM_FLOOR_BYTES {
             return;
         }
-        if !super::media::trim_due(free, *lock(&self.last_evict_at)) {
+        if !super::media::trim_due(free, lock(&self.last_evict_at).elapsed()) {
             return;
         }
         if self.evicting.swap(true, Ordering::AcqRel) {

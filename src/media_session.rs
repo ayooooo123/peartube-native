@@ -341,6 +341,8 @@ pub struct MediaSessionManager {
     next_handle: AtomicU64,
     sessions: Mutex<HashMap<u64, Arc<OpenSession>>>,
     progress: Mutex<HashMap<[u8; 32], u64>>,
+    /// Films whose player closed since the last `take_closed`.
+    closed: Mutex<HashSet<[u8; 32]>>,
     /// `createStallGuard({ stallMs })`, shared by every read so a peer's reset budget holds.
     stall: Arc<StallGuard>,
     /// `suspended`: reads fail with `MEDIA_SUSPENDED` while it is true.
@@ -360,6 +362,7 @@ impl MediaSessionManager {
             next_handle: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
+            closed: Mutex::new(HashSet::new()),
             stall: StallGuard::new(stall::STALL_MS),
             suspended: tokio::sync::watch::Sender::new(false),
         }
@@ -387,6 +390,7 @@ impl MediaSessionManager {
             old.register_media_streams(None);
         }
         self.abort_all(None, None);
+        lock(&self.closed).clear();
         if let Some(next) = node {
             next.register_media_streams(Some(Arc::clone(self) as Arc<dyn BlobStreams>));
         }
@@ -680,6 +684,9 @@ impl MediaSessionManager {
         if let Some(key) = clear_key {
             lock(&self.progress).remove(&key);
         }
+        if !rec.probe {
+            lock(&self.closed).insert(rec.key);
+        }
         rec.cancel_all();
         if now_idle && let Some(node) = lock(&self.node).clone() {
             node.on_stream_idle();
@@ -720,6 +727,9 @@ impl MediaSessionManager {
             }
         }
         for rec in targets {
+            if !rec.probe {
+                lock(&self.closed).insert(rec.key);
+            }
             rec.cancel_all();
         }
         if now_idle && let Some(node) = lock(&self.node).clone() {
@@ -747,6 +757,10 @@ impl BlobStreams for MediaSessionManager {
         lock(&self.progress).clone()
     }
 
+    fn take_closed(&self) -> HashSet<[u8; 32]> {
+        std::mem::take(&mut *lock(&self.closed))
+    }
+
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         self.abort_all(only, except);
     }
@@ -761,6 +775,10 @@ impl BlobStreams for MediaSessionManager {
 
     fn resume_streams(&self) {
         self.resume();
+    }
+
+    fn suspended(&self) -> bool {
+        self.is_suspended()
     }
 }
 
