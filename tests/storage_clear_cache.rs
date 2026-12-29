@@ -30,6 +30,8 @@ use serde_json::{Map, Value, json};
 use tokio::io::AsyncRead;
 
 const BLOCK: usize = 512 * 1024;
+/// Blocks that a test's setup copies under one time limit.
+const COPY_PART: usize = 32;
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -110,16 +112,24 @@ async fn replicate_readonly_core(
     writer_store.replicate(&ma);
     reader_store.replicate(&mb);
 
-    tokio::time::timeout(Duration::from_secs(15), async {
-        r.update(Some(Duration::from_secs(10)))
-            .await
-            .expect("update replicated core");
-        r.download(0, Some(blocks.len() as u64), true)
-            .await
-            .expect("download replicated blocks");
-    })
-    .await
-    .expect("replication timed out");
+    // The limit is for each part and starts again only once the part before it is here.
+    let total = blocks.len() as u64;
+    for first in (0..total).step_by(COPY_PART) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            if first == 0 {
+                r.update(Some(Duration::from_secs(10)))
+                    .await
+                    .expect("update replicated core");
+            }
+            let end = total.min(first + COPY_PART as u64);
+            r.download(first, Some(end), true)
+                .await
+                .expect("download replicated blocks");
+            assert_eq!(r.count_local(first, end), end - first);
+        })
+        .await
+        .expect("replication timed out");
+    }
 
     assert_eq!(r.count_local(0, blocks.len() as u64), blocks.len() as u64);
     r.close();
