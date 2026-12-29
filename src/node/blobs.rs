@@ -5717,11 +5717,15 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
-    use crate::node::Node;
-    use tokio::time::{advance, pause, resume, timeout};
-
+async fn connected_pin_reader(
+    blocks: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::node::core::CoreNode>,
+    Corestore,
+    Session,
+    Arc<Session>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let node = crate::node::core::create_node(json!({
         "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true, "streamServer": false
@@ -5730,7 +5734,7 @@ async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
     .unwrap();
     let source = Corestore::open(&dir.path().join("source")).unwrap();
     let writer = source.get(StoreGetOptions::name("film")).await.unwrap();
-    writer.append(&vec![vec![8; 4096]; 6]).await.unwrap();
+    writer.append(&vec![vec![8; 4096]; blocks]).await.unwrap();
     let blobs = node.blobs();
     let reader = blobs.blob_core(writer.key()).await.unwrap();
     let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
@@ -5743,14 +5747,42 @@ async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
     let b = protomux::Mux::new(br, bw, info(false));
     writer.core().replicate(&a);
     reader.core().replicate(&b);
-    let limit = Duration::from_secs(5);
-    timeout(limit, reader.get(0, Default::default()))
+    tokio::time::timeout(Duration::from_secs(5), reader.get(0, Default::default()))
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert!(reader.core().peer_count() > 0);
+    node.set_test_free_bytes(4 << 30);
+    (dir, node, source, writer, reader)
+}
 
+#[cfg(test)]
+async fn wait_for_pin(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pin state changed");
+}
+
+#[cfg(test)]
+async fn advance_pin_clock(elapsed: Duration) {
+    // Let spawned timers register before the jump; keep real time for I/O and its timeouts.
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(elapsed).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
+    let (_dir, node, source, writer, reader) = connected_pin_reader(6).await;
+    let blobs = node.blobs();
     let start = |key: &str, index| {
         let record: PinRecord = serde_json::from_value(json!({
             "key": key, "blobs": hex(writer.key()),
@@ -5767,25 +5799,11 @@ async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
             .copied()
             .unwrap_or_default()
     };
-    let idle = || async {
-        timeout(limit, async {
-            while !lock(&blobs.inner.pins).jobs.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("completed downloads return their slots");
-    };
+    let idle = || wait_for_pin(|| lock(&blobs.inner.pins).jobs.is_empty());
     node.set_test_free_bytes(1 << 30);
     start("delayed", 1);
     // Bound the observation even on the broken engine, which immediately starts the job again.
-    timeout(limit, async {
-        while starts("delayed") < 2 && !lock(&blobs.inner.pins).jobs.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_pin(|| starts("delayed") >= 2 || lock(&blobs.inner.pins).jobs.is_empty()).await;
     assert_eq!(starts("delayed"), 1);
     assert!(!reader.has(1));
 
@@ -5800,16 +5818,8 @@ async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
     assert!(reader.has(4) && reader.has(3));
     assert!(!reader.has(1) && !reader.has(2));
 
-    pause();
-    advance(PIN_RETRY_DELAY).await;
-    resume();
-    timeout(limit, async {
-        while starts("delayed") < 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    advance_pin_clock(PIN_RETRY_DELAY).await;
+    wait_for_pin(|| starts("delayed") >= 2).await;
     idle().await;
     assert!(reader.has(1));
     assert!(!reader.has(2));
@@ -5822,15 +5832,92 @@ async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
     idle().await;
     blobs.stop_all_pin_downloads();
     node.set_test_free_bytes(4 << 30);
-    pause();
-    advance(PIN_RETRY_DELAY).await;
-    resume();
-    tokio::task::yield_now().await;
+    advance_pin_clock(PIN_RETRY_DELAY).await;
+    wait_for_pin(|| !lock(&blobs.inner.pins).retry_scheduled).await;
     idle().await;
     assert_eq!(starts("cancelled"), 1);
     assert!(!reader.has(5));
     node.close().await.unwrap();
     source.close().await;
+}
+
+#[cfg(test)]
+async fn pin_stall_case(progress: bool) {
+    let (_dir, node, source, writer, reader) = connected_pin_reader(1).await;
+    let blobs = node.blobs();
+    let record = serde_json::from_value(json!({
+        "key": "film", "blobs": hex(writer.key()),
+        "blob": {"blockOffset": 1, "blockLength": 2, "byteLength": 8192}
+    }))
+    .unwrap();
+    blobs.commit_pin("film", Some(record)).unwrap();
+    blobs.queue_pin_download("film");
+    let starts = || {
+        lock(&blobs.inner.pins)
+            .starts
+            .get("film")
+            .copied()
+            .unwrap_or_default()
+    };
+    let waiting = || {
+        lock(&blobs.inner.pins)
+            .waiting
+            .iter()
+            .any(|key| key == "film")
+    };
+    wait_for_pin(|| starts() == 1).await;
+    if progress {
+        // The writer extends a live range after 70 s, then finishes it at 140 s.
+        advance_pin_clock(Duration::from_secs(70)).await;
+        let mut events = reader.events();
+        writer.append(&[vec![9; 4096]]).await.unwrap();
+        // has(1) is visible before the pin receives its wakeup. Wait for the broadcast.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let CoreEvent::Download { index: 1, .. } = events.recv().await.unwrap() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("first block downloaded");
+        advance_pin_clock(Duration::from_secs(70)).await;
+        writer.append(&[vec![10; 4096]]).await.unwrap();
+        wait_for_pin(|| lock(&blobs.inner.pins).jobs.is_empty()).await;
+        assert!(reader.has(2) && !waiting());
+        assert_eq!(starts(), 1);
+    } else {
+        advance_pin_clock(Duration::from_secs(110)).await;
+        assert!(lock(&blobs.inner.pins).jobs.contains_key("film"));
+        advance_pin_clock(Duration::from_secs(10)).await;
+        wait_for_pin(waiting).await;
+        assert!(lock(&blobs.inner.pins).jobs.is_empty());
+        advance_pin_clock(PIN_RETRY_DELAY - Duration::from_secs(10)).await;
+        assert!(waiting());
+        assert_eq!(starts(), 1);
+        advance_pin_clock(Duration::from_secs(10)).await;
+        wait_for_pin(|| starts() == 2).await;
+        assert!(!waiting());
+        blobs.stop_all_pin_downloads();
+    }
+    node.close().await.unwrap();
+    source.close().await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pin_progress_keeps_a_long_download_running() {
+    tokio::time::timeout(Duration::from_secs(180), pin_stall_case(true))
+        .await
+        .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_pin_waits_for_the_retry_timer() {
+    tokio::time::timeout(Duration::from_secs(220), pin_stall_case(false))
+        .await
+        .unwrap();
 }
 
 #[cfg(test)]
