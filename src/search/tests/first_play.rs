@@ -176,6 +176,8 @@ impl ExternalNode for Device {
 /// The torrent engine: every release plays, or none does.
 struct Torrents {
     plays: bool,
+    /// How long a release takes to resolve or to fail, in ms.
+    takes: AtomicU64,
 }
 
 impl NativeTorrentResolver for Torrents {
@@ -185,6 +187,7 @@ impl NativeTorrentResolver for Torrents {
         _opts: TorrentResolveOptions,
     ) -> BoxFuture<'a, Result<ResolvedTorrent, ExternalError>> {
         Box::pin(async {
+            sleep(ms(self.takes.load(Ordering::Acquire))).await;
             if !self.plays {
                 return Err(ExternalError::new(502, "no peers"));
             }
@@ -249,6 +252,7 @@ type Asked = Arc<Mutex<Vec<String>>>;
 
 struct Stage {
     host: Arc<FakeHost>,
+    torrents: Arc<Torrents>,
     gs: GlobalSearch,
     device: Arc<Device>,
     external: Arc<ExternalHost>,
@@ -267,15 +271,20 @@ async fn stage_with(release: Option<MagnetHit>, plays: bool) -> Stage {
         magnets: AtomicU64::new(0),
         opening: AtomicU64::new(0),
     });
+    let torrents = Arc::new(Torrents {
+        plays,
+        takes: AtomicU64::new(0),
+    });
     let dir = tempfile::tempdir().expect("tempdir");
     let node: Arc<dyn ExternalNode> = device.clone();
     let external = ExternalHost::open(ExternalOptions {
         node: Arc::new(move || Some(node.clone())),
-        native_torrent_resolver: Some(Arc::new(Torrents { plays })),
+        native_torrent_resolver: Some(torrents.clone()),
         ..ExternalOptions::with_defaults(dir.path().join("external"))
     });
     Stage {
         host,
+        torrents,
         gs,
         device,
         external,
@@ -648,6 +657,24 @@ async fn the_one_more_lookup_comes_4_s_after_the_press() {
     let (out, took) = playing.end().await;
     assert_eq!(out, NOT_FOUND);
     between(took, 6980, 7200);
+    assert_eq!(stage.lookups(), 2, "one more, not two");
+}
+
+/// The app looks again only after the releases failed: 2 s, 2 s and 1.5 s after the press.
+#[tokio::test(start_paused = true)]
+async fn the_one_more_lookup_comes_after_a_release_that_fails_slowly() {
+    let stage = stage_with(Some(release()), false).await;
+    run_clock(&stage.gs);
+    stage.device.magnets.store(2000, Ordering::Release);
+    stage.torrents.takes.store(1500, Ordering::Release);
+    let playing = stage.press();
+    sleep(ms(5400)).await;
+    assert_eq!(stage.lookups(), 1, "too early");
+    sleep(ms(200)).await;
+    assert_eq!(stage.lookups(), 2, "too late");
+    let (out, took) = playing.end().await;
+    assert!(out.starts_with("502 "), "{out}");
+    between(took, 8480, 8700);
     assert_eq!(stage.lookups(), 2, "one more, not two");
 }
 
