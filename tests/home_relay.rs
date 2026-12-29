@@ -378,8 +378,8 @@ async fn the_peer_key_in_the_status_connects_the_relay_before_the_first_search()
     relay.close().await.expect("close the relay");
 }
 
-/// App `test/first-play.test.js`, on a real swarm: the relay announces itself after the lookup that
-/// Play started, and before its one more lookup at 2 s.
+/// App `test/first-play.test.js`, on a real swarm: the relay announces itself only after the search
+/// that Play started has ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_that_comes_online_during_the_first_press_plays() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -394,7 +394,7 @@ async fn a_relay_that_comes_online_during_the_first_press_plays() {
             .resolve_play(json!({ "id": ID, "title": TITLE }))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     relay.serve_search(Some(Arc::new(|_| true)));
     let played = tokio::time::timeout(Duration::from_secs(30), playing)
         .await

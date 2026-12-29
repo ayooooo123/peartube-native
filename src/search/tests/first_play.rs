@@ -3,6 +3,7 @@
 //! and `run_clock` moves the ages a search checks with it, so no limit depends on the machine.
 
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
 
 use super::foreground::{age, ms};
 use super::*;
@@ -55,6 +56,10 @@ struct Device {
     opened: Mutex<Vec<String>>,
     release: Option<MagnetHit>,
     private: AtomicBool,
+    /// How long the magnet index takes to answer, in ms.
+    magnets: AtomicU64,
+    /// How long a link takes to open, in ms.
+    opening: AtomicU64,
 }
 
 impl ExternalNode for Device {
@@ -102,6 +107,7 @@ impl ExternalNode for Device {
     ) -> BoxFuture<'a, Result<OpenUri, String>> {
         Box::pin(async move {
             lock(&self.opened).push(uri.to_owned());
+            sleep(ms(self.opening.load(Ordering::Acquire))).await;
             let Ok(ParsedUri::Watch { entry, .. }) = parse_uri(uri) else {
                 return Err("not a watch link".to_owned());
             };
@@ -160,7 +166,10 @@ impl ExternalNode for Device {
         &'a self,
         _query: MagnetQuery,
     ) -> BoxFuture<'a, Result<Vec<MagnetHit>, String>> {
-        Box::pin(async { Ok(self.release.clone().into_iter().collect()) })
+        Box::pin(async {
+            sleep(ms(self.magnets.load(Ordering::Acquire))).await;
+            Ok(self.release.clone().into_iter().collect())
+        })
     }
 }
 
@@ -255,6 +264,8 @@ async fn stage_with(release: Option<MagnetHit>, plays: bool) -> Stage {
         opened: Mutex::new(Vec::new()),
         release,
         private: AtomicBool::new(false),
+        magnets: AtomicU64::new(0),
+        opening: AtomicU64::new(0),
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let node: Arc<dyn ExternalNode> = device.clone();
@@ -558,7 +569,7 @@ async fn a_release_that_fails_with_no_late_relay_still_says_why() {
     assert!(out.contains("no peers"), "{out}");
 }
 
-/// A search asks four relays, and more only after it looked again.
+/// A search asks four relays, and more only while a Play waits.
 async fn a_fifth_relay_plays(at: u64) {
     let mut stage = stage().await;
     let playing = stage.press();
@@ -598,6 +609,76 @@ async fn a_slow_answer_of_a_fifth_connected_relay_is_not_taken_for_a_no() {
     let (out, took) = stage.press().end().await;
     assert_eq!(out, SALT.title);
     between(took, 2600, 2900);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_film_that_opens_slowly_does_not_keep_the_extra_relays() {
+    let mut stage = stage().await;
+    stage.device.opening.store(1000, Ordering::Release);
+    let playing = stage.press();
+    stage.connect_four();
+    sleep(ms(2400)).await;
+    stage.connect(How {
+        films: &[SALT],
+        ..How::default()
+    });
+    sleep(ms(500)).await;
+    assert_eq!(stage.opened(), 1, "the film is opening");
+    let log = stage.connect(How::default());
+    assert_eq!(playing.end().await.0, SALT.title);
+    assert!(asked(&log).is_empty(), "the wait is over");
+}
+
+/// A magnet index that finds nothing takes 2 s. The app asks it after the relays, so its one more
+/// lookup comes 4 s after the press, and the wait ends 3 s later.
+async fn stage_with_slow_magnets() -> Stage {
+    let stage = stage().await;
+    stage.device.magnets.store(2000, Ordering::Release);
+    stage
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_one_more_lookup_comes_4_s_after_the_press() {
+    let stage = stage_with_slow_magnets().await;
+    let playing = stage.press();
+    sleep(ms(3900)).await;
+    assert_eq!(stage.lookups(), 1, "too early");
+    sleep(ms(200)).await;
+    assert_eq!(stage.lookups(), 2, "too late");
+    let (out, took) = playing.end().await;
+    assert_eq!(out, NOT_FOUND);
+    between(took, 6980, 7200);
+    assert_eq!(stage.lookups(), 2, "one more, not two");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_the_one_more_lookup_finds_has_time_to_answer() {
+    let mut stage = stage_with_slow_magnets().await;
+    let playing = stage.press();
+    sleep(ms(4300)).await;
+    stage.connect(How {
+        films: &[SALT],
+        delay: 2400,
+        ..How::default()
+    });
+    let (out, took) = playing.end().await;
+    assert_eq!(out, SALT.title);
+    between(took, 6700, 6900);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_connects_before_the_one_more_lookup_plays_at_once() {
+    let mut stage = stage_with_slow_magnets().await;
+    let playing = stage.press();
+    stage.connect_four();
+    sleep(ms(2500)).await;
+    stage.connect(How {
+        films: &[SALT],
+        ..How::default()
+    });
+    let (out, took) = playing.end().await;
+    assert_eq!(out, SALT.title);
+    between(took, 2500, 2800);
 }
 
 /// The search itself takes 2 s, as before, then Play waits 3 s.
@@ -786,6 +867,12 @@ async fn a_close_ends_the_wait() {
     the_wait_ends(|stage, _| stage.gs.close()).await;
 }
 
+/// The node closes its search only after its store and its vault.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_starts_to_close_ends_the_wait() {
+    the_wait_ends(|stage, _| stage.host.closing.store(true, Ordering::Release)).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_suspend_ends_the_wait() {
     the_wait_ends(|stage, _| stage.gs.suspend()).await;
@@ -913,9 +1000,10 @@ async fn play_over_http(stage: &Stage) -> (crate::http::ApiServer, tokio::net::T
 /// On the real clock, because the requests go over real sockets.
 #[tokio::test]
 async fn play_over_http_stops_waiting_when_its_client_leaves() {
+    // After the 2 s of the search, and before the 3 s limit of a question: 500 ms from both.
     let slow = || How {
         films: &[SALT],
-        delay: 2800,
+        delay: 2500,
         ..How::default()
     };
     let (mut kept, mut left) = (stage_with(None, true).await, stage_with(None, true).await);

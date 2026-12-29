@@ -1776,6 +1776,7 @@ mod tests {
         /// A lookup that records a topic on a connection while the cleanup checks that
         /// connection's key: the key, the connection and the topic.
         match_during_source_check: Mutex<Option<(String, ConnectionHandle, [u8; 32])>>,
+        closing: AtomicBool,
     }
 
     impl FakeHost {
@@ -1792,13 +1793,14 @@ mod tests {
                 lan_topics: Mutex::new(HashMap::new()),
                 updates: std::sync::atomic::AtomicUsize::new(0),
                 match_during_source_check: Mutex::new(None),
+                closing: AtomicBool::new(false),
             })
         }
     }
 
     impl SearchHost for FakeHost {
         fn closing(&self) -> bool {
-            false
+            self.closing.load(Ordering::Acquire)
         }
         fn private_routing(&self) -> bool {
             false
