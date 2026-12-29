@@ -1678,7 +1678,7 @@ async fn a_film_played_in_the_app_gives_the_disk_reserve_back() {
     store.close().await;
 }
 
-/// The film a closed player leaves is plain cache after 20 s, not ten minutes later or after a
+/// The film a closed player leaves is plain cache after 40 s, not ten minutes later or after a
 /// restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_player_gives_its_film_back_to_the_cache_limit() {
@@ -1725,7 +1725,7 @@ async fn a_closed_player_gives_its_film_back_to_the_cache_limit() {
 
     let playing = db_bytes(dir.path());
     assert!(media.close(opened.handle));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while db_bytes(dir.path()) + 8 * MIB > playing && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1796,13 +1796,12 @@ impl Tv {
         read_core_stats_from_store(self.store.store(), &disc).map_or(0, |core| core.blocks)
     }
 
-    /// Closes the one player of `film` on a disk over its limit, and lets the close be seen.
-    async fn play_and_close(&self, film: [u8; 32], blocks: u64) -> Arc<Player> {
+    /// Closes the one player of `film` on a disk over its limit. No timer has seen the close yet.
+    fn play_and_close(&self, film: [u8; 32], blocks: u64) -> Arc<Player> {
         let player = Player::of([plays(1, film, blocks, blocks)]);
         self.blobs.register_media_streams(Some(player.clone()));
         self.leave_free(1900 * MIB);
         player.close(film);
-        self.pass_ms(0).await;
         player
     }
 
@@ -1820,12 +1819,12 @@ impl Tv {
         tokio::time::sleep(Duration::from_millis(2500)).await;
     }
 
-    /// Lets the 20 s after a close pass, then waits until the files are `bytes` smaller than
+    /// Lets the 40 s after a close pass, then waits until the files are `bytes` smaller than
     /// `before`, for 15 s. Only the disk is watched: counting blocks opens the film, and a film
     /// that is open is not cleared.
     async fn shrinks(&self, before: u64, bytes: u64) {
         self.pass_ms(0).await;
-        self.pass_ms(20_000).await;
+        self.pass_ms(40_000).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while db_bytes(self.dir.path()) + bytes > before && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1993,19 +1992,19 @@ async fn the_cache_limit_forgets_the_place_of_a_player_that_closed() {
     tv.close().await;
 }
 
-/// A closed film is kept for 20 s, and for 40 s if anything touched it since: a second Play finds
-/// it, and the next film can still take its place.
+/// A closed film is kept for 40 s: a second Play finds it, and the next film can still take its
+/// place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_film_is_kept_for_a_second_play() {
     const BLOCKS: u64 = 48;
 
-    // Play again: its link is opened within the 20 s, and the film after them.
+    // Play again: its link is opened at once, and its player opens the film later.
     let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
-    let _player = tv.play_and_close(film, BLOCKS).await;
-    tv.pass_ms(1_000).await;
+    let _player = tv.play_and_close(film, BLOCKS);
     let link = unfinished_save(&film, BLOCKS);
     tv.blobs.warm(&link).await.expect("open the link");
-    tv.pass_ms(20_000).await;
+    tv.pass_ms(0).await;
+    tv.pass_ms(25_000).await;
     assert_eq!(tv.on_disk(film), BLOCKS, "the film that Play chose");
     let opened = tv
         .blobs
@@ -2015,31 +2014,25 @@ async fn a_closed_film_is_kept_for_a_second_play() {
     drop(opened);
     tv.close().await;
 
-    // Nothing touches the film.
+    // The film goes after 40 s, touched or not.
     let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
-    let _player = tv.play_and_close(film, BLOCKS).await;
-    tv.pass_ms(19_000).await;
-    assert_eq!(tv.on_disk(film), BLOCKS, "before the 20 s");
-    tv.pass_ms(1_000).await;
-    assert!(tv.is_cleared(film).await, "after the 20 s");
-    tv.close().await;
-
-    // The film is touched again and again.
-    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
-    let _player = tv.play_and_close(film, BLOCKS).await;
+    let _player = tv.play_and_close(film, BLOCKS);
+    tv.pass_ms(0).await;
+    tv.pass_ms(38_000).await;
+    assert_eq!(tv.on_disk(film), BLOCKS, "nothing touched it for 38 s");
     for _ in 0..3 {
-        tv.pass_ms(13_000).await;
         tv.blobs.blob_core(&film).await.expect("touch the film");
+        tv.pass_ms(500).await;
     }
     assert_eq!(tv.on_disk(film), BLOCKS, "before the 40 s");
-    tv.pass_ms(1_000).await;
+    tv.pass_ms(500).await;
     assert!(tv.is_cleared(film).await, "after the 40 s");
     tv.close().await;
 
     // The next film starts at once.
     let (tv, [film, next]) = Tv::open([("film", BLOCKS), ("next", BLOCKS)]).await;
-    let player = tv.play_and_close(film, BLOCKS).await;
-    tv.pass_ms(1_000).await;
+    let player = tv.play_and_close(film, BLOCKS);
+    tv.pass_ms(0).await;
     tv.blobs.blob_core(&next).await.expect("open the next film");
     let plays_next = plays(2, next, BLOCKS, BLOCKS);
     player.films.lock().unwrap().push(plays_next);
@@ -2241,7 +2234,7 @@ async fn a_suspend_is_not_a_close() {
     node.store().resume().await.expect("reopen the store");
     node.resume_blob_server().await;
     // Longer than a closed film is kept.
-    tokio::time::sleep(Duration::from_secs(25)).await;
+    tokio::time::sleep(Duration::from_secs(45)).await;
     assert_eq!(
         local_blocks(node.store(), film, 24).await,
         24,
