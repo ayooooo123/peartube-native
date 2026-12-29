@@ -2006,14 +2006,20 @@ impl ExternalHost {
             let cfg = self.store.get();
             let private_routing = (self.node)().is_some_and(|n| n.private_routing());
             let can_use_p2p = !private_routing && cfg.share_magnet_index && (self.node)().is_some();
-            let (global, p2p_hits) = tokio::join!(
-                self.try_play_peartube_global(&req, &parsed),
-                self.query_p2p_magnets(&parsed, &req_meta, can_use_p2p)
-            );
-            if let Some((hit, search)) = global {
+            let from = tokio::time::Instant::now();
+            let (global, (p2p_hits, magnets)) =
+                tokio::join!(self.try_play_peartube_global(&req, &parsed), async {
+                    let hits = self
+                        .query_p2p_magnets(&parsed, &req_meta, can_use_p2p)
+                        .await;
+                    (hits, from.elapsed())
+                });
+            if let Some((hit, mut search)) = global {
                 if let Some(hit) = hit {
                     return Ok(hit);
                 }
+                // The app asks the magnet index after the relays, and looks again after both.
+                search.look_at += magnets;
                 peers = Some(search);
             }
             Some(p2p_hits)

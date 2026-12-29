@@ -303,29 +303,31 @@ impl PlaySearch {
         let state = lock(&self.inner.state);
         let run = lock(&self.run);
         let newest = state.current.as_ref();
-        let goes_on = run.lookup == state.lookup
+        let goes_on = !self.inner.host.closing()
+            && run.lookup == state.lookup
             && newest.is_some_and(|newest| Arc::ptr_eq(newest, &self.run));
         goes_on.then(|| self.inner.rows(&run, self.limit))
     }
 
-    /// Asks the connected relays that the run has not asked, looks once more for others, and lets
-    /// the run ask more of them until this drops.
+    /// Asks the connected relays that the run has not asked, and lets the run ask more of them
+    /// until this drops.
     pub(crate) fn ask_more(&mut self) {
-        let look = {
-            let mut run = lock(&self.run);
-            if !self.waits {
-                run.late += 1;
-            }
-            !std::mem::replace(&mut run.looked_again, true)
-        };
-        self.waits = true;
-        if look {
-            self.inner.look_again();
+        if std::mem::replace(&mut self.waits, true) {
+            return;
         }
+        lock(&self.run).late += 1;
         let topic_conns = self
             .inner
             .eligible_topic_conns(&mut lock(&self.inner.state), Instant::now());
         self.inner.ask_current_peers(&self.run, &topic_conns);
+    }
+
+    /// Looks for new relays, once for each run.
+    pub(crate) fn look_again(&self) {
+        let looked = std::mem::replace(&mut lock(&self.run).looked_again, true);
+        if !looked {
+            self.inner.look_again();
+        }
     }
 }
 

@@ -20,6 +20,8 @@ pub(super) struct PeerPlay {
     node: Arc<dyn ExternalNode>,
     id: String,
     search: Option<PlaySearch>,
+    /// When `late` looks for new relays: once the search ended, or later if the caller moves it.
+    pub(super) look_at: Instant,
 }
 
 impl PeerPlay {
@@ -41,28 +43,30 @@ impl PeerPlay {
             node,
             id: id.to_owned(),
             search,
+            look_at: Instant::now(),
         };
         (peers.play(&rows).await, peers)
     }
 
     /// Goes on with the search of `first`: it still takes late answers and asks each relay that
-    /// connects. This only reads it, after one more lookup. A newer search, a suspend and a close
-    /// replace that search, which ends the wait; so does a caller that has `gone`.
+    /// connects. This only reads it, and looks once more at `look_at`, `LATE` before it gives up.
+    /// A newer search, a suspend and a close end the wait; so does a caller that has `gone`.
     pub(super) async fn late(
         mut self,
         gone: &(dyn Fn() -> bool + Send + Sync),
     ) -> Option<PlayResponse> {
         let mut search = self.search.take()?;
-        let until = Instant::now() + LATE;
-        let mut waits = false;
+        let look_at = self.look_at.max(Instant::now());
+        let until = look_at + LATE;
         loop {
             let rows = search.rows().filter(|_| !gone())?;
             if self.exact(&rows).is_some() || Instant::now() >= until {
+                drop(search);
                 return self.play(&rows).await;
             }
-            if !waits {
-                waits = true;
-                search.ask_more();
+            search.ask_more();
+            if Instant::now() >= look_at {
+                search.look_again();
             }
             sleep(POLL).await;
         }
