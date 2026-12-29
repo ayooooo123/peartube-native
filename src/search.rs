@@ -362,6 +362,9 @@ struct Inner {
     state_tx: watch::Sender<u64>,
     state_rx: watch::Receiver<u64>,
     weak: Weak<Inner>,
+    /// Counts the lookups of the search topic.
+    #[cfg(test)]
+    lookups: std::sync::atomic::AtomicUsize,
 }
 
 /// `createGlobalSearch(...)`.
@@ -449,6 +452,10 @@ async fn topic_worker(weak: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<TopicOp
                     cur_client = false;
                 }
                 let (next_server, next_client) = desired_topic_flags(&inner);
+                #[cfg(test)]
+                inner
+                    .lookups
+                    .fetch_add(next_client.into(), Ordering::AcqRel);
                 if next_server || next_client {
                     let mut opts = peeroxide::JoinOpts::default();
                     opts.server = next_server;
@@ -461,6 +468,10 @@ async fn topic_worker(weak: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<TopicOp
                 let mut opts = peeroxide::JoinOpts::default();
                 opts.server = want_server;
                 opts.client = want_client;
+                #[cfg(test)]
+                inner
+                    .lookups
+                    .fetch_add(want_client.into(), Ordering::AcqRel);
                 let _ = swarm.join(*SEARCH_TOPIC, opts).await;
                 cur_server = want_server;
                 cur_client = want_client;
@@ -500,6 +511,8 @@ impl GlobalSearch {
             state_tx,
             state_rx,
             weak: weak.clone(),
+            #[cfg(test)]
+            lookups: std::sync::atomic::AtomicUsize::new(0),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(topic_worker(Arc::downgrade(&inner), topic_rx));
@@ -1502,6 +1515,7 @@ fn claim_ask(
 
 #[cfg(test)]
 mod tests {
+    mod first_play;
     mod foreground;
 
     use super::*;
