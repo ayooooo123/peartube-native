@@ -1287,6 +1287,8 @@ async fn cold_boot_ceiling_evicts_idle_recent_cores_and_reclaims_disk_space() {
 
 const MIB: u64 = 1024 * 1024;
 
+type ChangeFilms = dyn Fn(&mut Vec<Film>) + Send;
+
 /// Players inside the app. With `close_next`, all of them close right after the next look at them.
 #[derive(Default)]
 struct Player {
@@ -1294,8 +1296,8 @@ struct Player {
     closed: Mutex<HashSet<[u8; 32]>>,
     close_next: AtomicBool,
     suspended: AtomicBool,
-    /// Every player goes back to this byte once blocks of this core are gone.
-    goes_back: Mutex<Option<(Arc<hypercore::Session>, u64)>>,
+    /// Changes what each look at the films finds.
+    change: Mutex<Option<Box<ChangeFilms>>>,
 }
 
 impl Player {
@@ -1332,12 +1334,8 @@ impl BlobStreams for Player {
     }
     fn films(&self) -> Vec<Film> {
         let mut films = self.films.lock().unwrap().clone();
-        if let Some((core, byte)) = &*self.goes_back.lock().unwrap()
-            && core.count_local(0, core.length()) < core.length()
-        {
-            films
-                .iter_mut()
-                .for_each(|film| film.position = Some(*byte));
+        if let Some(change) = &*self.change.lock().unwrap() {
+            change(&mut films);
         }
         films
     }
@@ -1782,6 +1780,16 @@ impl Tv {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
+    async fn trim_behind_the_end(&self, film: [u8; 32], blocks: u64) {
+        let opts = EvictOptions {
+            playhead_byte: blocks * BLOCK as u64,
+            keep_behind_bytes: 8 * MIB,
+            keep_ahead_bytes: None,
+            max_bytes: None,
+        };
+        self.blobs.evict_behind(&film, part(0, blocks), opts).await;
+    }
+
     async fn close(self) {
         self.blobs.register_media_streams(None);
         self.store.close().await;
@@ -1866,20 +1874,67 @@ async fn a_seek_back_during_a_trim_keeps_what_the_player_went_back_to() {
     let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
     let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
     let core = tv.blobs.blob_core(&film).await.expect("film core");
-    *player.goes_back.lock().unwrap() = Some((core, 100 * BLOCK as u64));
+    *player.change.lock().unwrap() = Some(Box::new(move |films| {
+        if core.count_local(0, BLOCKS) < BLOCKS {
+            films[0].position = Some(100 * BLOCK as u64);
+        }
+    }));
     tv.blobs.register_media_streams(Some(player));
-    let behind_the_old_place = EvictOptions {
-        playhead_byte: BLOCKS * BLOCK as u64,
-        keep_behind_bytes: 8 * MIB,
-        keep_ahead_bytes: None,
-        max_bytes: None,
-    };
-    tv.blobs
-        .evict_behind(&film, part(0, BLOCKS), behind_the_old_place)
-        .await;
+    tv.trim_behind_the_end(film, BLOCKS).await;
     let gone = BLOCKS - local_blocks(&tv.store, film, BLOCKS).await;
     assert!(gone > 0, "the trim began");
     assert_eq!(gone, 64, "the blocks around the new place stay");
+    tv.close().await;
+}
+
+/// The player closes while the blocks behind it are being cleared: its place says nothing about
+/// what a cast that goes on still needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trim_stops_when_its_player_closes() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    let core = tv.blobs.blob_core(&film).await.expect("film core");
+    *player.change.lock().unwrap() = Some(Box::new(move |films| {
+        if core.count_local(0, BLOCKS) < BLOCKS {
+            films.clear();
+        }
+    }));
+    tv.blobs.register_media_streams(Some(player));
+    tv.trim_behind_the_end(film, BLOCKS).await;
+    let gone = BLOCKS - local_blocks(&tv.store, film, BLOCKS).await;
+    assert_eq!(gone, 64, "only the first clear");
+    tv.close().await;
+}
+
+/// The player closes while the cache limit clears another film. The cast that goes on is far
+/// behind the place where the player was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cache_limit_forgets_the_place_of_a_player_that_closed() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film, other]) = Tv::open([("film", BLOCKS), ("other", 24)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    let core = tv.store.get(StoreGetOptions::key(other)).await;
+    let core = core.expect("other film");
+    *player.change.lock().unwrap() = Some(Box::new(move |films| {
+        if core.count_local(0, 24) == 0 {
+            films.clear();
+        }
+    }));
+    tv.blobs.register_media_streams(Some(player));
+    let _cast_read = tv.blobs.track_read(film);
+    tv.leave_free(900 * MIB);
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(
+        local_blocks(&tv.store, other, 24).await,
+        0,
+        "the other film goes"
+    );
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        BLOCKS,
+        "the blocks that the cast reads next"
+    );
     tv.close().await;
 }
 
