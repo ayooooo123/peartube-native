@@ -4845,17 +4845,20 @@ where
         } else {
             length.min(30 * BLOB_BLOCK_SIZE)
         };
-        if self.cache_room_bytes().await < need {
-            self.schedule_ceiling(None);
-            return Ok(());
-        }
         let Some(key) = parse_hex32(&entry.blobs) else {
             return Ok(());
         };
+        let owned = self.is_owned_blob(&key);
+        if self.cache_room_bytes().await < need {
+            if !owned {
+                self.touch_cached(Some(key));
+            }
+            self.schedule_ceiling(Some(key));
+            return Ok(());
+        }
         if entry.blob.block_length == 0 && entry.blob.byte_length == 0 {
             return Ok(());
         }
-        let owned = self.is_owned_blob(&key);
         let holds_all = self.holds_all(&key);
         self.inner.swarm.want(key, owned, holds_all);
         let core = self.blob_core(&key).await?;
@@ -5008,7 +5011,8 @@ where
     }
 
     /// The cache rules for films that play inside the app, once a second and also while they are
-    /// paused: an open film is trimmed as a cast is, and a film whose player closed is plain cache.
+    /// paused: an open film is trimmed as a cast is, and a film whose player closed is soon plain
+    /// cache. It waits 20 s, and 20 s more if anything touched it since, so a second Play finds it.
     async fn tend_media_streams(
         inner: Weak<Inner<C, S, H>>,
         streams: Arc<dyn BlobStreams>,
@@ -5018,7 +5022,8 @@ where
         let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
         // Per film whose player closed: when its last reader left, `None` while there is one.
         let mut closed: HashMap<[u8; 32], Option<u64>> = HashMap::new();
-        let mut just_closed = false;
+        // The closed films that are plain cache now.
+        let mut plain: HashSet<[u8; 32]> = HashSet::new();
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let Some(inner) = inner.upgrade() else { return };
@@ -5033,24 +5038,29 @@ where
                 open.clear();
                 continue;
             }
-            // One tick after the close, so the reads of that player have ended.
-            let reclaim = std::mem::take(&mut just_closed);
+            let before = std::mem::take(&mut plain);
             let now = blobs.inner.host.now_ms();
             closed.extend(streams.take_closed().into_iter().map(|key| (key, None)));
             let read = blobs.combined_stream_state().1;
             closed.retain(|key, at| {
                 if read.contains(key) || blobs.is_tracked(key) {
                     *at = None;
-                } else if at.is_none() {
-                    *at = Some(now);
-                    just_closed = true;
+                    return true;
                 }
-                at.is_none_or(|at| now.saturating_sub(at) < RECENT_WINDOW_MS)
+                let at = *at.get_or_insert(now);
+                let age = now.saturating_sub(at);
+                if age >= RECENT_WINDOW_MS && before.contains(key) {
+                    return false;
+                }
+                let used = lock(&blobs.inner.ledger).last_used.get(key).copied();
+                let touched = used.is_some_and(|(used, _)| used > at);
+                if age >= SETTLING_MS * if touched { 2 } else { 1 } {
+                    plain.insert(*key);
+                }
+                true
             });
-            if reclaim {
-                let left = closed.iter().filter(|(_, at)| at.is_some());
-                let left = left.map(|(key, _)| *key).collect();
-                blobs.run_ceiling(None, &left).await;
+            if !plain.is_subset(&before) {
+                blobs.run_ceiling(None, &plain).await;
             }
             let films = streams.films();
             open.retain(|handle, _| films.iter().any(|film| film.handle == *handle));
