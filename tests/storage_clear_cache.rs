@@ -2362,6 +2362,119 @@ async fn a_player_is_where_its_earliest_open_read_is() {
     node.close().await.expect("close node");
 }
 
+async fn downloads_store(
+    dir: &Path,
+    store: &Corestore,
+    key: &[u8; 32],
+) -> Blobs<DummyChannel, DummySwarm, DiskHost> {
+    let host = DiskHost::with_saved_list(dir.to_owned(), store.clone(), 5_000_000);
+    host.0
+        .announces
+        .lock()
+        .unwrap()
+        .insert("film".into(), unfinished_save(key, 1));
+    Blobs::open(
+        dir.to_owned(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host,
+        true,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn downloads_unreadable_refuses_eviction_then_recovers_pin_only_film() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let store = open_disk_store(dir.path());
+    let film = replicate_readonly_core(&writer, &store, "download", &film_blocks(1)).await;
+    let stream = replicate_readonly_core(&writer, &store, "stream", &film_blocks(1)).await;
+    writer.close().await;
+    std::fs::write(
+        dir.path().join("cache-lru.json"),
+        json!({hex_encode(&film):1,hex_encode(&stream):2}).to_string(),
+    )
+    .unwrap();
+    let path = dir.path().join("pins.json");
+    std::fs::create_dir(&path).unwrap();
+    let blobs = downloads_store(dir.path(), &store, &film).await;
+    assert!(!blobs.is_kept(&film));
+    blobs.set_cache_max_bytes(1.0);
+    blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(local_blocks(&store, film, 1).await, 1);
+    assert_eq!(local_blocks(&store, stream, 1).await, 1);
+    assert!(blobs.clear_cache(Some("film"), None).await.is_err());
+    assert!(blobs.clear_cache(None, None).await.is_err());
+    assert_eq!(blobs.clear_blob_hex(&film).await, 0);
+    assert!(blobs.pin("film", false).await.is_err());
+    assert!(blobs.pin("film", true).await.is_err());
+    assert!(path.is_dir());
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(
+        path,
+        json!([{"key":"film","blobs":hex_encode(&film),"blob":{"blockOffset":0,"blockLength":1}}])
+            .to_string(),
+    )
+    .unwrap();
+    blobs.enforce_cache_ceiling(None).await;
+    assert!(blobs.is_pinned_blob(&film));
+    assert!(!blobs.is_kept(&film));
+    assert_eq!(local_blocks(&store, film, 1).await, 1);
+    assert_eq!(local_blocks(&store, stream, 1).await, 0);
+    blobs.stop_all_pin_downloads();
+    store.close().await;
+}
+
+#[tokio::test]
+async fn downloads_bad_json_cannot_be_replaced_by_a_new_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_disk_store(dir.path());
+    let path = dir.path().join("pins.json");
+    let original = br#"[{"key":"old","blobs":"unfinished"#;
+    std::fs::write(&path, original).unwrap();
+    let blobs = downloads_store(dir.path(), &store, &[3; 32]).await;
+    assert!(blobs.pin("film", true).await.is_err());
+    assert!(blobs.clear_cache(None, None).await.is_err());
+    assert!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                (name == "pins.json" || name.starts_with("pins.json.corrupt-"))
+                    && std::fs::read(entry.path()).unwrap() == original
+            })
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn downloads_bad_row_survives_later_pin_and_still_prevents_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_disk_store(dir.path());
+    let path = dir.path().join("pins.json");
+    let good =
+        json!({"key":"one","blobs":"aa".repeat(32),"blob":{"blockOffset":0,"blockLength":1}});
+    let damaged = json!({"key":"two","blobs":"partial","blob":null,"unknown":[1,2]});
+    std::fs::write(&path, json!([good, damaged]).to_string()).unwrap();
+    let blobs = downloads_store(dir.path(), &store, &[3; 32]).await;
+    assert!(blobs.is_pinned_key("one"));
+    assert!(blobs.pin("film", true).await.unwrap().pinned);
+    let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(rows.contains(&damaged));
+    assert!(rows.iter().any(|row| row["key"] == "one"));
+    assert!(rows.iter().any(|row| row["key"] == "film"));
+    assert!(blobs.clear_cache(None, None).await.is_err());
+    blobs.stop_all_pin_downloads();
+    store.close().await;
+}
+
 #[tokio::test]
 async fn pinned_downloads_survive_ceiling_and_clear_cache_until_unpinned() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2425,6 +2538,7 @@ async fn pinned_downloads_survive_ceiling_and_clear_cache_until_unpinned() {
     assert!(pin_res.pinned);
     assert!(blobs.is_pinned_key(entry_key));
     assert!(blobs.is_held(&pinned_key));
+    assert!(!blobs.is_kept(&pinned_key));
     assert_eq!(blobs.held_total_bytes(), size);
     assert_eq!(blobs.cached_total_bytes().await, size);
     let pins = blobs.list_pins().await;
