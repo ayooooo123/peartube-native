@@ -394,6 +394,8 @@ struct PinState {
     queue: Vec<String>,
     jobs: HashMap<String, tokio::task::JoinHandle<()>>,
     retry_scheduled: bool,
+    #[cfg(test)]
+    starts: HashMap<String, usize>,
 }
 
 impl PinState {
@@ -1346,6 +1348,11 @@ where
     }
 
     async fn run_pin_download(&self, record: &PinRecord, blob_key: [u8; 32]) -> bool {
+        #[cfg(test)]
+        {
+            let mut pins = lock(&self.inner.pins);
+            *pins.starts.entry(record.key.clone()).or_default() += 1;
+        }
         let start = record.blob.block_offset;
         let len = record.blob.block_length;
         if len == 0 {
@@ -5706,6 +5713,123 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
         }),
         synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
+    use crate::node::Node;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = crate::node::core::create_node(json!({
+        "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true, "streamServer": false
+    }))
+    .await
+    .unwrap();
+    let source = Corestore::open(&dir.path().join("source")).unwrap();
+    let writer = source.get(StoreGetOptions::name("film")).await.unwrap();
+    writer.append(&vec![vec![8; 4096]; 6]).await.unwrap();
+    let blobs = node.blobs();
+    let reader = blobs.blob_core(writer.key()).await.unwrap();
+    let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+    let info = |is_initiator| protomux::StreamInfo {
+        is_initiator,
+        handshake_hash: Some([7; 64]),
+        remote_public_key: None,
+    };
+    let a = protomux::Mux::new(ar, aw, info(true));
+    let b = protomux::Mux::new(br, bw, info(false));
+    writer.core().replicate(&a);
+    reader.core().replicate(&b);
+    let limit = Duration::from_secs(5);
+    timeout(limit, reader.get(0, Default::default()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(reader.core().peer_count() > 0);
+
+    let start = |key: &str, index| {
+        let record: PinRecord = serde_json::from_value(json!({
+            "key": key, "blobs": hex(writer.key()),
+            "blob": {"blockOffset": index, "blockLength": 1, "byteLength": 4096}
+        }))
+        .unwrap();
+        blobs.commit_pin(key, Some(record)).unwrap();
+        blobs.queue_pin_download(key);
+    };
+    let starts = |key: &str| {
+        lock(&blobs.inner.pins)
+            .starts
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    };
+    let idle = || async {
+        timeout(limit, async {
+            while !lock(&blobs.inner.pins).jobs.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed downloads return their slots");
+    };
+    node.set_test_free_bytes(1 << 30);
+    start("delayed", 1);
+    // Bound the observation even on the broken engine, which immediately starts the job again.
+    timeout(limit, async {
+        while starts("delayed") < 2 && !lock(&blobs.inner.pins).jobs.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(starts("delayed"), 1);
+    assert!(!reader.has(1));
+
+    start("removed", 2);
+    start("explicit", 3);
+    idle().await;
+    blobs.pin("removed", false).await.unwrap();
+    node.set_test_free_bytes(4 << 30);
+    start("new", 4);
+    blobs.queue_pin_download("explicit");
+    idle().await;
+    assert!(reader.has(4) && reader.has(3));
+    assert!(!reader.has(1) && !reader.has(2));
+
+    pause();
+    advance(PIN_RETRY_DELAY).await;
+    resume();
+    timeout(limit, async {
+        while starts("delayed") < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    idle().await;
+    assert!(reader.has(1));
+    assert!(!reader.has(2));
+    assert_eq!(starts("removed"), 1);
+    assert_eq!(starts("explicit"), 2);
+    assert_eq!(starts("new"), 1);
+
+    node.set_test_free_bytes(1 << 30);
+    start("cancelled", 5);
+    idle().await;
+    blobs.stop_all_pin_downloads();
+    node.set_test_free_bytes(4 << 30);
+    pause();
+    advance(PIN_RETRY_DELAY).await;
+    resume();
+    tokio::task::yield_now().await;
+    idle().await;
+    assert_eq!(starts("cancelled"), 1);
+    assert!(!reader.has(5));
+    node.close().await.unwrap();
+    source.close().await;
 }
 
 #[cfg(test)]
