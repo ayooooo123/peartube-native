@@ -736,10 +736,8 @@ impl MediaSessionManager {
             let now_idle = !targets.is_empty() && map.is_empty();
             (targets, now_idle)
         };
-        // A suspend ends the reads, not the player: it opens the film again after the resume.
-        let suspended = self.is_suspended();
         for rec in targets {
-            if !rec.probe && !suspended {
+            if !rec.probe {
                 lock(&self.closed).insert(rec.key);
             }
             rec.cancel_all();

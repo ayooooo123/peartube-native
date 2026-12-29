@@ -516,7 +516,7 @@ pub trait BlobStreams: Send + Sync {
     fn take_closed(&self) -> HashSet<[u8; 32]> {
         HashSet::new()
     }
-    /// A suspend closed the streams, not their players.
+    /// Whether the streams wait for [`Self::resume_streams`].
     fn suspended(&self) -> bool {
         false
     }
@@ -4999,7 +4999,9 @@ where
             {
                 return;
             }
+            // The store is parked, and each player settles again after the resume.
             if streams.suspended() {
+                open.clear();
                 continue;
             }
             // One tick after the close, so the reads of that player have ended.
