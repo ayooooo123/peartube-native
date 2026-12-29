@@ -2052,6 +2052,7 @@ impl ExternalHost {
         };
 
         let mut attempts = Vec::new();
+        let resolving = tokio::time::Instant::now();
         for item in playable.take(MAX_RESOLVE_PLAY_ATTEMPTS) {
             let cand = ranked_to_candidate(item.clone());
             match self
@@ -2097,6 +2098,10 @@ impl ExternalHost {
             }
         }
 
+        // The app looks again only after these releases failed.
+        if let Some(peers) = &mut peers {
+            peers.look_at = peers.look_at.max(resolving) + resolving.elapsed();
+        }
         if let Some(peers) = peers
             && let Some(hit) = peers.late(gone).await
         {
