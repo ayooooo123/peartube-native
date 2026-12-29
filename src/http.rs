@@ -827,7 +827,7 @@ impl<N: Node> Api<N> {
 /// client that goes away, or a suspend that cuts its connection, ends the handler. From that point
 /// the handler runs to its end, as a running JS handler does, so an unfollow that removed its
 /// record still closes and purges the channel. `handle` starts every write once its body is read,
-/// except the few in [`starts_itself`].
+/// except the few in [`starts_itself`]. A started handler can ask [`Start::client_left`].
 #[derive(Default)]
 struct Start(std::sync::atomic::AtomicU8);
 
@@ -835,6 +835,7 @@ impl Start {
     const WAITING: u8 = 0;
     const STARTED: u8 = 1;
     const LEFT: u8 = 2;
+    const STARTED_THEN_LEFT: u8 = 3;
 
     /// Marks the start. `Err` when the client already left: the handler is being ended and must
     /// not begin.
@@ -845,21 +846,31 @@ impl Start {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) | Err(Self::STARTED) => Ok(()),
+            Ok(_) | Err(Self::STARTED | Self::STARTED_THEN_LEFT) => Ok(()),
             Err(_) => Err(HttpError::new(503, "The client went away")),
         }
     }
 
     /// The client went away: true when the handler had not started and may be ended.
     fn leave(&self) -> bool {
-        self.0
+        let unstarted = self
+            .0
             .compare_exchange(
                 Self::WAITING,
                 Self::LEFT,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        if !unstarted {
+            self.0.store(Self::STARTED_THEN_LEFT, Ordering::Release);
+        }
+        unstarted
+    }
+
+    /// The client of a started handler went away.
+    fn client_left(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::STARTED_THEN_LEFT
     }
 }
 
@@ -3271,7 +3282,10 @@ impl<N: Node> Api<N> {
                 Ok(Some(value(external.refresh_stream(&tok, force).await?)?))
             }
             "/v1/external/play" => {
-                let mut play = external.resolve_play(body).await?;
+                let start = req.start;
+                let mut play = external
+                    .resolve_play_until(body, &|| start.client_left())
+                    .await?;
                 if let crate::external::PlayResponse::PearTube {
                     ref mut entry,
                     ref mut stream_url,

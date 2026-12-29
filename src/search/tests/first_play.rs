@@ -86,6 +86,15 @@ impl ExternalNode for Device {
         })
     }
 
+    fn search_for_play<'a>(
+        &'a self,
+        query: &'a str,
+        id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<PlayRows, String>> {
+        Box::pin(self.gs.search_for_play(query, id, limit))
+    }
+
     fn open_uri<'a>(
         &'a self,
         uri: &'a str,
@@ -357,11 +366,12 @@ impl Stage {
     /// One press of Play: what it ends with, and after how long.
     fn press_for(&self, film: &Film) -> Press {
         let gone = Arc::new(AtomicBool::new(false));
-        let external = self.external.clone();
+        let (external, left) = (self.external.clone(), gone.clone());
         let request = json!({ "id": film.id, "title": base_title(film) });
         let task = tokio::spawn(async move {
             let from = tokio::time::Instant::now();
-            let out = match external.resolve_play(request).await {
+            let gone = move || left.load(Ordering::Acquire);
+            let out = match external.resolve_play_until(request, &gone).await {
                 Ok(PlayResponse::PearTube { entry, .. }) => entry.title,
                 Ok(PlayResponse::External { provider, .. }) => provider,
                 Err(error) => format!("{} {}", error.status, error.message),

@@ -10,6 +10,7 @@ pub mod debrid;
 pub mod home_relay;
 pub mod http_client;
 pub mod indexers;
+mod peer_play;
 pub mod proxy;
 pub mod release_parser;
 pub mod search_job;
@@ -46,6 +47,7 @@ use crate::node::meta_helpers::{
 };
 use crate::node::network::HomeRelayEndpoint;
 use crate::protocol::{hex_encode, is_id, js_trim};
+use crate::search::PlayRows;
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
 
@@ -56,6 +58,7 @@ use self::debrid::{DebridSelection, resolve_with_debrid};
 use self::home_relay::{HomeRelayConnection, HomeRelayLink, auth_headers, home_relay_acquire};
 use self::http_client::{HttpFetchOptions, http_json};
 use self::indexers::{IndexerError, test_indexer};
+use self::peer_play::PeerPlay;
 use self::proxy::{
     ResolvedStream, StreamProxyResponse, direct_play_url_for, parse_byte_range,
     release_proxied_stream_session, resolve_direct_candidate, resolve_save_upstream_url,
@@ -293,6 +296,18 @@ pub trait ExternalNode: Send + Sync {
         limit: usize,
         background: bool,
     ) -> BoxFuture<'a, Result<Vec<Value>, String>>;
+    /// `search_global` for one press of Play, with the search that Play can go on with.
+    fn search_for_play<'a>(
+        &'a self,
+        query: &'a str,
+        id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<PlayRows, String>> {
+        Box::pin(async move {
+            let rows = self.search_global(query, Some(id), limit, false).await?;
+            Ok((rows, None))
+        })
+    }
     fn open_uri<'a>(
         &'a self,
         uri: &'a str,
@@ -1895,7 +1910,7 @@ impl ExternalHost {
         &self,
         req: &Value,
         parsed: &CanonicalId,
-    ) -> Option<PlayResponse> {
+    ) -> Option<(Option<PlayResponse>, PeerPlay)> {
         let node = (self.node)()?;
         if parsed.id.is_empty() || node.private_routing() {
             return None;
@@ -1907,36 +1922,20 @@ impl ExternalHost {
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
-        let hits = node
-            .search_global(title_q, Some(&parsed.id), 24, req["_prewarm"] == true)
-            .await
-            .ok()?;
-        let magnet_url = hits.iter().find_map(|h| {
-            let id_match = h.get("id").and_then(Value::as_str) == Some(parsed.id.as_str());
-            let mag = h
-                .get("magnetUrl")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            if id_match { mag } else { None }
-        })?;
-        let OpenUri::Watch { entry } = node.open_uri(magnet_url, false).await.ok()? else {
-            return None;
-        };
-        let stream_url = entry.stream_url.clone();
-        Some(PlayResponse::PearTube {
-            mode: "peartube".to_owned(),
-            kind: "peartube".to_owned(),
-            source: "global".to_owned(),
-            entry,
-            stream_url,
-            can_save_to_peartube: false,
-            can_save: false,
-            candidates: Vec::new(),
-            prewarmed: None,
-        })
+        Some(PeerPlay::first(node, &parsed.id, title_q, req["_prewarm"] == true).await)
     }
 
     pub async fn resolve_play(&self, req: Value) -> Result<PlayResponse, ExternalError> {
+        self.resolve_play_until(req, &|| false).await
+    }
+
+    /// `resolvePlay(req, { cancelled })`: `gone` tells that the caller has left, which ends the
+    /// wait for late relays.
+    pub async fn resolve_play_until(
+        &self,
+        req: Value,
+        gone: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<PlayResponse, ExternalError> {
         if let Some(cid) = req
             .get("candidateId")
             .and_then(Value::as_str)
@@ -2002,16 +2001,20 @@ impl ExternalHost {
             return Ok(warmed);
         }
 
+        let mut peers = None;
         let prefetched_p2p = if !prefer_external {
             let cfg = self.store.get();
             let private_routing = (self.node)().is_some_and(|n| n.private_routing());
             let can_use_p2p = !private_routing && cfg.share_magnet_index && (self.node)().is_some();
-            let (global_hit, p2p_hits) = tokio::join!(
+            let (global, p2p_hits) = tokio::join!(
                 self.try_play_peartube_global(&req, &parsed),
                 self.query_p2p_magnets(&parsed, &req_meta, can_use_p2p)
             );
-            if let Some(hit) = global_hit {
-                return Ok(hit);
+            if let Some((hit, search)) = global {
+                if let Some(hit) = hit {
+                    return Ok(hit);
+                }
+                peers = Some(search);
             }
             Some(p2p_hits)
         } else {
@@ -2025,12 +2028,7 @@ impl ExternalHost {
         let (search_res, ranked_list) = self
             .search_streams_with_p2p(&req, false, !prefer_external, prefetched_p2p)
             .await;
-        let playable: Vec<&RankedCandidate> = ranked_list.iter().filter(|c| !c.rejected).collect();
-        if playable.is_empty() {
-            return Err(ExternalError::not_found(
-                "No streams found on PearTube or configured external indexers",
-            ));
-        }
+        let playable = ranked_list.iter().filter(|c| !c.rejected);
 
         let meta_title = if !req_meta.title.is_empty() {
             req_meta.title
@@ -2048,7 +2046,7 @@ impl ExternalHost {
         };
 
         let mut attempts = Vec::new();
-        for item in playable.into_iter().take(MAX_RESOLVE_PLAY_ATTEMPTS) {
+        for item in playable.take(MAX_RESOLVE_PLAY_ATTEMPTS) {
             let cand = ranked_to_candidate(item.clone());
             match self
                 .resolve_candidate_object(&cand, item.badges.clone(), &meta, None)
@@ -2093,6 +2091,16 @@ impl ExternalHost {
             }
         }
 
+        if let Some(peers) = peers
+            && let Some(hit) = peers.late(gone).await
+        {
+            return Ok(hit);
+        }
+        if attempts.is_empty() {
+            return Err(ExternalError::not_found(
+                "No streams found on PearTube or configured external indexers",
+            ));
+        }
         Err(ExternalError::bad_gateway(format!(
             "Could not resolve a playable stream: {}",
             attempts.join(" | ")

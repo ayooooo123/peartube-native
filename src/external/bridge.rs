@@ -17,6 +17,7 @@ use crate::node::account::AccountState;
 use crate::node::api::{Entry, OpenUri, SearchOptions};
 use crate::node::core::CoreNode;
 use crate::node::network::HomeRelayEndpoint;
+use crate::search::PlayRows;
 use crate::settings::CINEMETA_URL;
 
 use super::home_relay::HomeRelayConnection;
@@ -52,6 +53,18 @@ impl ExternalNode for CoreExternalNode {
                 .search_global_with_mode(query, id_val.as_ref(), limit, mode)
                 .await
                 .map_err(|e| e.to_string())
+        })
+    }
+
+    fn search_for_play<'a>(
+        &'a self,
+        query: &'a str,
+        id: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<PlayRows, String>> {
+        Box::pin(async move {
+            let search = self.0.global_search();
+            search.search_for_play(query, id, limit).await
         })
     }
 

@@ -199,6 +199,10 @@ struct Run {
     buckets: HashMap<String, usize>,
     topic_asked: usize,
     topic_budget: usize,
+    /// The Plays that wait on it: meanwhile it may ask `ASK_TOPIC` more relays.
+    late: usize,
+    /// A Play had its one more lookup.
+    looked_again: bool,
     non_topic_asked: usize,
     /// Asks that reached a peer and got a search reply, even zero rows.
     answered: usize,
@@ -233,6 +237,8 @@ impl Run {
             buckets: HashMap::new(),
             topic_asked: 0,
             topic_budget: ASK_TOPIC,
+            late: 0,
+            looked_again: false,
             non_topic_asked: 0,
             answered: 0,
             delivered,
@@ -276,6 +282,58 @@ impl Drop for RunShare<'_> {
         run.before = None;
         state.in_flight.retain(|held| !Arc::ptr_eq(held, &self.run));
         state.prewarm.take_if(|held| Arc::ptr_eq(held, &self.run));
+    }
+}
+
+/// The search of one press of Play, which goes on after its first answer (`external::peer_play`).
+pub struct PlaySearch {
+    inner: Arc<Inner>,
+    run: SharedRun,
+    limit: usize,
+    waits: bool,
+}
+
+/// The rows of a search for Play, and the search that Play can go on with.
+pub type PlayRows = (Vec<Value>, Option<PlaySearch>);
+
+impl PlaySearch {
+    /// The answers so far. `None` once this is not the user's newest search or its lookup ended,
+    /// also when a later search goes on with the same run.
+    pub(crate) fn rows(&self) -> Option<Vec<Value>> {
+        let state = lock(&self.inner.state);
+        let run = lock(&self.run);
+        let newest = state.current.as_ref();
+        let goes_on = run.lookup == state.lookup
+            && newest.is_some_and(|newest| Arc::ptr_eq(newest, &self.run));
+        goes_on.then(|| self.inner.rows(&run, self.limit))
+    }
+
+    /// Asks the connected relays that the run has not asked, looks once more for others, and lets
+    /// the run ask more of them until this drops.
+    pub(crate) fn ask_more(&mut self) {
+        let look = {
+            let mut run = lock(&self.run);
+            if !self.waits {
+                run.late += 1;
+            }
+            !std::mem::replace(&mut run.looked_again, true)
+        };
+        self.waits = true;
+        if look {
+            self.inner.look_again();
+        }
+        let topic_conns = self
+            .inner
+            .eligible_topic_conns(&mut lock(&self.inner.state), Instant::now());
+        self.inner.ask_current_peers(&self.run, &topic_conns);
+    }
+}
+
+impl Drop for PlaySearch {
+    fn drop(&mut self) {
+        if self.waits {
+            lock(&self.run).late -= 1;
+        }
     }
 }
 
@@ -685,6 +743,38 @@ impl GlobalSearch {
         limit: usize,
         mode: SearchMode,
     ) -> Result<Vec<Value>, String> {
+        let (rows, _) = self.search_run(query, id, limit, mode).await?;
+        Ok(rows)
+    }
+
+    /// `search_global` for one press of Play, with the search it ran.
+    pub async fn search_for_play(
+        &self,
+        query: &str,
+        id: &str,
+        limit: usize,
+    ) -> Result<PlayRows, String> {
+        let id = json!(id);
+        let (rows, run) = self
+            .search_run(query, Some(&id), limit, SearchMode::Foreground)
+            .await?;
+        let search = run.map(|run| PlaySearch {
+            inner: self.inner.clone(),
+            run,
+            limit,
+            waits: false,
+        });
+        Ok((rows, search))
+    }
+
+    /// The rows and the run they came from: none for cached rows or once the lookup ended.
+    async fn search_run(
+        &self,
+        query: &str,
+        id: Option<&Value>,
+        limit: usize,
+        mode: SearchMode,
+    ) -> Result<(Vec<Value>, Option<SharedRun>), String> {
         let inner = &self.inner;
         if lock(&inner.state).closed || inner.host.closing() {
             return Err("Node is closing".to_owned());
@@ -704,7 +794,7 @@ impl GlobalSearch {
             limit.min(MAX_HITS * ASK_TOPIC)
         };
         if mode == SearchMode::Cached {
-            return Ok(inner.cached_rows(&q, mid.as_deref(), limit));
+            return Ok((inner.cached_rows(&q, mid.as_deref(), limit), None));
         }
         let PreparedRun {
             run,
@@ -721,7 +811,7 @@ impl GlobalSearch {
             let _ = rx.await;
         }
         if !inner.check_search_active()? {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         inner.ask_current_peers(&run, &topic_conns);
         let wait_for_hits = join || refresh;
@@ -735,17 +825,20 @@ impl GlobalSearch {
             wait_for_asks_inner(&run, Some(inner), wait_for_hits).await;
         }
         if !inner.check_search_active()? {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         if !wait_for_hits && lock(&run).rows.is_empty() && !inner.fallback_refresh(&run).await? {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         lock(&inner.state)
             .prewarm
             .take_if(|held| Arc::ptr_eq(held, &run));
-        let mut run = lock(&run);
-        run.delivered = true;
-        Ok(inner.rows(&run, limit))
+        let rows = {
+            let mut run = lock(&run);
+            run.delivered = true;
+            inner.rows(&run, limit)
+        };
+        Ok((rows, Some(run)))
     }
 
     /// Ends the lookup and its connections when the node suspends.
@@ -1046,6 +1139,17 @@ impl Inner {
                 self.spawn_ask(run.clone(), conn, false);
             }
         }
+    }
+
+    /// One more lookup of the search topic, which leaves the next search its own. A `TopicOp`
+    /// would leave the topic first, and a relay that is still being dialed would lose it.
+    fn look_again(&self) {
+        #[cfg(test)]
+        self.lookups.fetch_add(1, Ordering::AcqRel);
+        let swarm = self.host.swarm();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(ASK_TIMEOUT, swarm.refresh(*SEARCH_TOPIC)).await;
+        });
     }
 
     async fn fallback_refresh(&self, run: &Arc<Mutex<Run>>) -> Result<bool, String> {
@@ -1482,7 +1586,7 @@ fn claim_ask(
         return None;
     }
     let bucket = if from_topic {
-        if r.topic_asked >= r.topic_budget {
+        if r.topic_asked >= r.topic_budget + if r.late > 0 { ASK_TOPIC } else { 0 } {
             return None;
         }
         let bucket = conn
