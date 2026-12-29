@@ -387,7 +387,7 @@ struct PinRecord {
 #[derive(Default)]
 struct PinState {
     read_error: Option<StateReadError>,
-    retry_read_at_ms: u64,
+    retry_read_at: Option<tokio::time::Instant>,
     damaged: Vec<Value>,
     by_key: HashMap<String, PinRecord>,
     by_blob: HashMap<[u8; 32], HashSet<String>>,
@@ -1139,12 +1139,13 @@ where
         let rows = match rows {
             Ok(rows) => rows,
             Err(err) => {
-                pins.retry_read_at_ms = self.inner.host.now_ms().saturating_add(60_000);
+                pins.retry_read_at = Some(tokio::time::Instant::now() + Duration::from_secs(60));
                 pins.read_error = Some(err);
                 return;
             }
         };
         pins.read_error = None;
+        pins.retry_read_at = None;
         for row in rows {
             if let Ok(record) = PinRecord::deserialize(&row)
                 && !record.key.is_empty()
@@ -1167,7 +1168,11 @@ where
         let retry = matches!(pins.read_error, Some(StateReadError::Unreadable { .. }));
         if retry {
             // Frequent automatic trims wait a minute. A user action can recover immediately.
-            if !manual && self.inner.host.now_ms() < pins.retry_read_at_ms {
+            if !manual
+                && pins
+                    .retry_read_at
+                    .is_some_and(|at| tokio::time::Instant::now() < at)
+            {
                 return Ok(false);
             }
             self.load_pins(&mut pins);
@@ -2595,7 +2600,7 @@ where
                         drop(current);
                         blobs.touch_cached(Some(key));
                         blobs.meter(key, byte_length, from);
-                        blobs.grew(byte_length);
+                        blobs.grew(&listener, byte_length);
                     }
                     CoreEvent::Append { .. } => {
                         let blocks = listener.count_local(0, listener.length());
@@ -2653,7 +2658,17 @@ where
         Some(counter)
     }
 
-    fn grew(&self, byte_length: u64) {
+    fn grew(&self, session: &Session, byte_length: u64) {
+        // The HTTP server owns its request bag and has no before-wait callback. Check each
+        // download, independently of the cap's growth step, and stop only that partial core.
+        if self.media_download_blocked() {
+            if let Some(streams) = lock(&self.inner.streams).clone()
+                && session.count_local(0, session.length()) < session.length()
+            {
+                streams.abort_streams(Some(*session.key()), None);
+            }
+            return;
+        }
         let (max, step, reached) = {
             let mut ceilings = lock(&self.inner.ceilings);
             ceilings.growth += if byte_length > 0 {
@@ -3423,6 +3438,19 @@ where
             .reclaimed_bytes
     }
 
+    pub(crate) fn downloads_incomplete(&self) -> bool {
+        !lock(&self.inner.pins).complete()
+    }
+
+    /// No eviction is possible until downloads are known. Healthy reads never stat the disk.
+    pub(crate) fn media_download_blocked(&self) -> bool {
+        if !self.downloads_incomplete() || !self.disk_below_reserve() {
+            return false;
+        }
+        self.stop_warming();
+        true
+    }
+
     fn disk_below_reserve(&self) -> bool {
         self.inner
             .host
@@ -3442,7 +3470,7 @@ where
         let limit = self.cache_max_bytes();
         // An incomplete list counts downloads as cache, but cleanup cannot free them.
         // Use the in-memory state on the playback path and always keep the disk reserve.
-        if floor == 0 || limit == 0 || !lock(&self.inner.pins).complete() {
+        if floor == 0 || limit == 0 || self.downloads_incomplete() {
             return floor;
         }
         floor.min(limit.saturating_sub(self.cached_total_bytes().await))
@@ -4975,6 +5003,8 @@ where
         let mut warm = lock(&self.inner.warm);
         if let Some((_, entry)) = warm.ranges.iter_mut().find(|(t, _)| t == &tag) {
             *entry = bags;
+        } else {
+            destroy_bags(&bags);
         }
     }
 
@@ -4982,10 +5012,14 @@ where
     pub fn set_player_active(&self, active: bool) {
         self.inner.player_active.store(active, Ordering::Release);
         if active {
-            let ranges = std::mem::take(&mut lock(&self.inner.warm).ranges);
-            for (_, bags) in ranges {
-                destroy_bags(&bags);
-            }
+            self.stop_warming();
+        }
+    }
+
+    fn stop_warming(&self) {
+        let ranges = std::mem::take(&mut lock(&self.inner.warm).ranges);
+        for (_, bags) in ranges {
+            destroy_bags(&bags);
         }
     }
 
@@ -5161,7 +5195,9 @@ where
     /// Resolves a media session for `key`, skipping alternate-copy peer waits and overlay
     /// refreshes whenever the requested `blob` range (or whole core) is already stored locally.
     pub async fn resolve_media_blob(&self, key: [u8; 32], blob: Option<BlobId>) -> Option<Session> {
-        self.resolve_http_blob(key, blob).await.map(|r| r.session)
+        self.resolve_http_blob(key, blob, false)
+            .await
+            .map(|r| r.session)
     }
 
     /// `streamProgress()`: per core, the furthest byte a live HTTP or media-session stream read.
@@ -5350,10 +5386,15 @@ where
     }
 
     async fn resolve_http(&self, key: [u8; 32]) -> Option<Resolved> {
-        self.resolve_http_blob(key, None).await
+        self.resolve_http_blob(key, None, true).await
     }
 
-    async fn resolve_http_blob(&self, key: [u8; 32], blob: Option<BlobId>) -> Option<Resolved> {
+    async fn resolve_http_blob(
+        &self,
+        key: [u8; 32],
+        blob: Option<BlobId>,
+        http: bool,
+    ) -> Option<Resolved> {
         let encrypted = lock(&self.inner.ledger).encrypted.contains_key(&key);
         let encryption_key = self.resolve_blob_encryption_key(&key);
         if encrypted && encryption_key.is_none() {
@@ -5384,7 +5425,20 @@ where
             if !blob_local && core.core().peer_count() == 0 {
                 self.inner.swarm.refresh_overlay(None);
             }
-            let mut serve_key = if !blob_local && encryption_key.is_none() {
+            // HTTP registers the requested key, not the failover key. The growth stop must
+            // be able to reach that exact stream. Only the in-app reader can guard a gap.
+            let guarded_http = http && self.downloads_incomplete();
+            if guarded_http
+                && self.media_download_blocked()
+                && (core.length() == 0 || core.count_local(0, core.length()) < core.length())
+            {
+                return None;
+            }
+            let mut serve_key = if !blob_local
+                && encryption_key.is_none()
+                && !guarded_http
+                && !self.media_download_blocked()
+            {
                 self.pick_copy(key).await.unwrap_or(key)
             } else {
                 key

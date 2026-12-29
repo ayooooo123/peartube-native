@@ -21,6 +21,7 @@ use hypercore::{Core, RequestBag};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
+use crate::media_session::{NO_MEDIA_SPACE, needs_block};
 use byte_stream::{ByteStream, StreamOptions};
 
 use super::CastError;
@@ -295,6 +296,12 @@ impl Media {
         self.steer_window_with_room(free, rate, playhead_byte, u64::MAX)
     }
 
+    fn download_blocked(&self) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|peer| peer.media_download_blocked())
+    }
+
     pub fn steer_window_with_room(
         &self,
         free: u64,
@@ -334,7 +341,7 @@ impl Media {
             .and_then(|peer| peer.memory_window_budget());
         // Never plan past the blob's end: a stream near it would hold permits for blocks it has no
         // range for, and the next stream would get none.
-        if room < bs {
+        if room < bs || self.download_blocked() {
             self.clear_window();
             return false;
         }
@@ -680,7 +687,14 @@ pub fn windowed_response(media: Arc<Media>, range: Option<&str>, head: bool) -> 
     }
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
-        let _ = pipe_p2p(&media, &tx, start, end).await;
+        if let Err((_, err)) = pipe_p2p(&media, &tx, start, end).await {
+            let _ = tx
+                .send(Err(std::io::Error::other(format!(
+                    "{}: {}",
+                    err.status, err.message
+                ))))
+                .await;
+        }
     });
     *res.body_mut() = channel_body(rx);
     res
@@ -742,7 +756,7 @@ async fn hold_for(
     }
     let deadline = Instant::now() + max_wait;
     while Instant::now() < deadline {
-        if buffered(HOLD_SECONDS) {
+        if media.download_blocked() || buffered(HOLD_SECONDS) {
             break;
         }
         tokio::select! {
@@ -763,6 +777,13 @@ async fn pipe_p2p(
         return Err((0, CastError::new("No local P2P source", 502)));
     };
     let lease = ReaderLease::new(media, start);
+    let no_space = |written| {
+        media.clear_window();
+        (written, CastError::new(NO_MEDIA_SPACE, 507))
+    };
+    if start > 0 && media.download_blocked() && needs_block(core, blob, start).await {
+        return Err(no_space(0));
+    }
     // Prefetch belongs to the stream's one window, not to the response.
     let opts = StreamOptions {
         start,
@@ -780,6 +801,12 @@ async fn pipe_p2p(
     let mut cushioned = false;
     let mut checked_at = Instant::now() - HOLD_CHECK;
     loop {
+        if stream.remaining() > 0
+            && media.download_blocked()
+            && needs_block(core, blob, start + written).await
+        {
+            return Err(no_space(written));
+        }
         let next = async {
             stream
                 .next()

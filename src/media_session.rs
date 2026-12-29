@@ -137,6 +137,24 @@ pub const MEDIA_CHUNK_BYTES: usize = 60 * 1024;
 const SNIFF_BYTES: u64 = 256;
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(1500);
 
+pub(crate) const NO_MEDIA_SPACE: &str = "Not enough free space to download more media";
+
+/// ByteStream yields one block at a time. On a tight disk locate the next one locally,
+/// without requesting a seek proof or assuming the film's blocks have a uniform size.
+pub(crate) async fn needs_block(core: &hypercore::Core, blob: BlobId, offset: u64) -> bool {
+    if offset == 0 {
+        return !core.has(blob.block_offset);
+    }
+    let Some(pos) = blob.byte_offset.checked_add(offset) else {
+        return true;
+    };
+    !matches!(core.seek(pos, false).await, Ok(Some((index, _))) if core.has(index))
+}
+
+fn space_error() -> bare_rpc::RemoteError {
+    bare_rpc::RemoteError::with_code(NO_MEDIA_SPACE, "507", 507)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -483,7 +501,7 @@ impl MediaSessionManager {
         let core = session.core();
         let active_key = *session.key();
         let probe = req.purpose == "probe";
-        let head = if req.purpose == "download" {
+        let head = if req.purpose == "download" && !node.blobs().media_download_blocked() {
             sniff_head_bytes(&session, blob, true).await
         } else if !probe && core.has(blob.block_offset) {
             // Keep mediaOpen's mime/ext parity with JS src/media-session.js when block 0 is local.
@@ -565,10 +583,19 @@ impl MediaSessionManager {
                         end <= core.length()
                             && core.count_local(rec.blob.block_offset, end) >= rec.blob.block_length
                     }));
+        let node = lock(&self.node).clone();
+        let guarded = node
+            .as_ref()
+            .filter(|node| !local_blob && node.blobs().downloads_incomplete());
+        let blocked = || guarded.is_some_and(|node| node.blobs().media_download_blocked());
+        if req.offset > 0 && blocked() && needs_block(&core, rec.blob, req.offset).await {
+            abort_read(out, space_error()).await;
+            return;
+        }
         let opts = StreamOptions {
             start: req.offset,
             length: Some(length),
-            window_bytes: if rec.probe || local_blob {
+            window_bytes: if rec.probe || local_blob || guarded.is_some() {
                 0
             } else {
                 rec.window_bytes
@@ -578,7 +605,7 @@ impl MediaSessionManager {
 
         // A read that waits on the network gets a stall watch from its first network wait, the
         // seeks of a non-uniform blob included; a fully local blob needs none.
-        let net = lock(&self.node).as_ref().map(|node| node.net());
+        let net = node.as_ref().map(|node| node.net());
         let stall = match net {
             Some(net) if !local_blob => Some(StallTask::start(
                 &self.stall,
@@ -621,6 +648,14 @@ impl MediaSessionManager {
 
         let mut served = 0u64;
         loop {
+            if stream.remaining() > 0
+                && blocked()
+                && needs_block(&core, rec.blob, req.offset + served).await
+            {
+                bag.destroy(NO_MEDIA_SPACE);
+                abort_read(out, space_error()).await;
+                return;
+            }
             let next = tokio::select! {
                 biased;
                 () = until_suspended(&mut suspended) => {
