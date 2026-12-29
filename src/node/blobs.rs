@@ -392,6 +392,7 @@ struct PinState {
     by_key: HashMap<String, PinRecord>,
     by_blob: HashMap<[u8; 32], HashSet<String>>,
     queue: Vec<String>,
+    waiting: Vec<String>,
     jobs: HashMap<String, tokio::task::JoinHandle<()>>,
     retry_scheduled: bool,
     #[cfg(test)]
@@ -1279,71 +1280,66 @@ where
             if pins.jobs.contains_key(key) || pins.queue.iter().any(|k| k == key) {
                 return;
             }
+            pins.waiting.retain(|k| k != key);
             pins.queue.push(key.to_owned());
         }
         self.pump_pins();
     }
 
-    fn retry_pin_later(&self, key: String) {
-        if self.inner.host.closing() {
+    fn finish_pin_download(&self, key: String, done: bool) {
+        let mut pins = lock(&self.inner.pins);
+        // A cancelled job must not retire a newer request for the same key.
+        if pins
+            .jobs
+            .get(&key)
+            .is_none_or(|job| job.id() != tokio::task::id())
+        {
             return;
         }
-        let schedule = {
-            let mut pins = lock(&self.inner.pins);
-            if !pins.by_key.contains_key(&key) {
-                return;
-            }
-            if !pins.queue.contains(&key) {
-                pins.queue.push(key);
-            }
-            if pins.retry_scheduled {
-                false
-            } else {
-                pins.retry_scheduled = true;
-                true
-            }
-        };
-        if !schedule {
+        pins.jobs.remove(&key);
+        if done || !pins.by_key.contains_key(&key) || self.inner.host.closing() {
             return;
         }
+        // Completions pump the ready queue immediately. Only the timer can promote failures.
+        pins.waiting.push(key);
+        if pins.retry_scheduled {
+            return;
+        }
+        pins.retry_scheduled = true;
         let blobs = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(PIN_RETRY_DELAY).await;
-            lock(&blobs.inner.pins).retry_scheduled = false;
+            {
+                let mut pins = lock(&blobs.inner.pins);
+                pins.retry_scheduled = false;
+                let PinState { queue, waiting, .. } = &mut *pins;
+                queue.append(waiting);
+            }
             blobs.pump_pins();
         });
     }
 
     fn pump_pins(&self) {
         while !self.inner.host.closing() {
-            let next = {
-                let mut pins = lock(&self.inner.pins);
-                if pins.jobs.len() >= PIN_CONCURRENCY || pins.queue.is_empty() {
-                    break;
-                }
-                let key = pins.queue.remove(0);
-                pins.by_key.get(&key).cloned().map(|rec| (key, rec))
-            };
-            let Some((key, record)) = next else {
+            // Claim the slot and publish its handle under the same lock as completion.
+            let mut pins = lock(&self.inner.pins);
+            if pins.jobs.len() >= PIN_CONCURRENCY || pins.queue.is_empty() {
+                break;
+            }
+            let key = pins.queue.remove(0);
+            let Some(record) = pins.by_key.get(&key).cloned() else {
                 continue;
             };
             let Some(blob_key) = parse_hex32(&record.blobs) else {
                 continue;
             };
-            if self.is_owned_blob(&blob_key) {
-                continue;
-            }
             let blobs = self.clone();
-            let job_key = key.clone();
             let handle = tokio::spawn(async move {
                 let done = blobs.run_pin_download(&record, blob_key).await;
-                lock(&blobs.inner.pins).jobs.remove(&job_key);
-                if !done && !blobs.inner.host.closing() {
-                    blobs.retry_pin_later(job_key);
-                }
+                blobs.finish_pin_download(record.key, done);
                 blobs.pump_pins();
             });
-            lock(&self.inner.pins).jobs.insert(key, handle);
+            pins.jobs.insert(key, handle);
         }
     }
 
@@ -1361,9 +1357,12 @@ where
         let Some(end) = start.checked_add(len) else {
             return true;
         };
-        let owned = self.is_owned_blob(&blob_key);
-        let holds = self.holds_all(&blob_key);
-        self.inner.swarm.want(blob_key, owned, holds);
+        if self.is_owned_blob(&blob_key) {
+            return true;
+        }
+        self.inner
+            .swarm
+            .want(blob_key, false, self.holds_all(&blob_key));
         let Ok(core) = self.blob_core(&blob_key).await else {
             return false;
         };
@@ -1430,6 +1429,7 @@ where
         let handle = {
             let mut pins = lock(&self.inner.pins);
             pins.queue.retain(|k| k != key);
+            pins.waiting.retain(|k| k != key);
             pins.jobs.remove(key)
         };
         if let Some(handle) = handle {
@@ -1442,6 +1442,7 @@ where
         let handles: Vec<tokio::task::JoinHandle<()>> = {
             let mut pins = lock(&self.inner.pins);
             pins.queue.clear();
+            pins.waiting.clear();
             pins.jobs.drain().map(|(_, h)| h).collect()
         };
         for handle in handles {
