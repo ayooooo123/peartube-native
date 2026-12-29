@@ -1040,6 +1040,7 @@ mod tests {
             done.expect("the held-back read ends on suspend"),
             Some("done")
         );
+        assert!(film.served().is_some(), "the player keeps its place");
         let error = player
             .frame(|msg| match msg {
                 Message::Stream {

@@ -1293,6 +1293,7 @@ struct Player {
     films: Mutex<Vec<Film>>,
     closed: Mutex<HashSet<[u8; 32]>>,
     close_next: AtomicBool,
+    suspended: AtomicBool,
 }
 
 impl Player {
@@ -1332,6 +1333,9 @@ impl BlobStreams for Player {
     }
     fn take_closed(&self) -> HashSet<[u8; 32]> {
         std::mem::take(&mut *self.closed.lock().unwrap())
+    }
+    fn suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
     }
     fn abort_streams(&self, _only: Option<[u8; 32]>, _except: Option<[u8; 32]>) {}
     fn link(&self, _key: &[u8; 32], _blob: &hyperblobs::BlobId, _mime: &str) -> String {
@@ -1991,13 +1995,17 @@ async fn node_playing(dir: &Path) -> (Arc<CoreNode>, Arc<MediaSessionManager>, [
     (node, media, film, opened.handle)
 }
 
-/// A suspend ends the reads of a player that is still there: it opens the film again.
+/// A suspend ends the reads of a player that is still there: it reads on after the resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_suspend_is_not_a_close() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (node, media, film, _) = node_playing(dir.path()).await;
-    media.suspend();
-    media.resume();
+    // `suspend_node` and `resume` in `app.rs`: the store first, then the streams.
+    node.store().suspend().await.expect("park the store");
+    node.suspend_blob_server().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    node.store().resume().await.expect("reopen the store");
+    node.resume_blob_server().await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(
         local_blocks(node.store(), film, 24).await,
@@ -2006,6 +2014,33 @@ async fn a_suspend_is_not_a_close() {
     );
     media.set_node(None);
     node.close().await.expect("close node");
+}
+
+/// The player keeps its handle over a suspend, but it starts again after the resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_gives_the_player_its_time_to_settle_again() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    tv.blobs.register_media_streams(Some(player.clone()));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tv.host.0.now_ms.fetch_add(60_000, Ordering::Relaxed);
+    player.suspended.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tv.leave_free(900 * MIB);
+    player.suspended.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        BLOCKS,
+        "nothing goes right after the resume"
+    );
+    play_until_trimmed(&tv.host, &tv.store, film, BLOCKS).await;
+    assert!(
+        local_blocks(&tv.store, film, BLOCKS).await < BLOCKS,
+        "the film is trimmed later"
+    );
+    tv.close().await;
 }
 
 /// A seek overlaps the read before it. The player still needs what that read did not get.
