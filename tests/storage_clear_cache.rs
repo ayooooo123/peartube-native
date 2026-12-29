@@ -1469,11 +1469,20 @@ async fn a_film_paused_in_the_app_is_trimmed_like_a_cast() {
     host.0.disk.store(before + 900 * MIB, Ordering::Relaxed);
 
     play_until_trimmed(&host, &store, film, FILM_BLOCKS).await;
+    // The files shrink after the blocks are cleared, and later on a busy machine. The clock of the
+    // host stands still here, so no second trim makes up for a short one.
+    let blocks = local_blocks(&store, film, FILM_BLOCKS).await;
+    let first = db_bytes(dir.path());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while db_bytes(dir.path()) + 100 * MIB > before && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let after = db_bytes(dir.path());
-    println!("paused film: disk {before} -> {after}");
+    let left = local_blocks(&store, film, FILM_BLOCKS).await;
+    println!("paused film: disk {before} -> {first} -> {after}, blocks {blocks} -> {left}");
     assert!(
         after + 100 * MIB <= before,
-        "the watched part stayed on disk: {before} -> {after}"
+        "the watched part stayed on disk: {before} -> {after}, {left} of {FILM_BLOCKS} blocks left"
     );
     let core = store
         .get(StoreGetOptions::key(film))
