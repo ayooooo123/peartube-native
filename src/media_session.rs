@@ -323,14 +323,18 @@ impl OpenSession {
         }
     }
 
-    fn cancel_all(&self) {
+    fn stop_reads(&self, reason: &'static str) {
         let bags: Vec<RequestBag> = lock(&self.active_bags)
             .drain()
             .map(|(_, bag)| bag)
             .collect();
         for bag in bags {
-            bag.destroy("session closed");
+            bag.destroy(reason);
         }
+    }
+
+    fn cancel_all(&self) {
+        self.stop_reads("session closed");
         self.session.close();
     }
 }
@@ -366,11 +370,14 @@ impl MediaSessionManager {
     }
 
     /// `suspend()`: in-flight and new reads fail with `MEDIA_SUSPENDED` instead of ending as a
-    /// clean EOF of a truncated read. The flag is set before the sessions close, so a read sees
-    /// it first.
+    /// clean EOF of a truncated read. The flag is set before the reads stop, so a read sees it
+    /// first. The handles stay open: the player reads on with them after [`Self::resume`].
     pub fn suspend(&self) {
         self.suspended.send_replace(true);
-        self.abort_all(None, None);
+        let open: Vec<Arc<OpenSession>> = lock(&self.sessions).values().cloned().collect();
+        for rec in open {
+            rec.stop_reads("media suspended");
+        }
     }
 
     pub fn resume(&self) {
@@ -661,6 +668,10 @@ impl MediaSessionManager {
                     return;
                 }
             }
+            // Local blocks and an unpaused write never wait, and a task woken from here runs on
+            // this worker only once this read lets go of it. Without this the RPC writer starves:
+            // the player gets no byte, sends no `PAUSE`, and the film piles up in memory.
+            tokio::task::yield_now().await;
             if let Some(stall) = &stall {
                 stall.resume();
             }
