@@ -44,6 +44,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::cast::media::{SETTLING_MS, evict_plan, trim_every};
 use crate::cast::{DEFAULT_STREAM_BYTES_PER_SEC, STREAM_FLOOR_BYTES};
+use crate::external::store::{StateReadError, load_json_state, write_json_state};
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
 use crate::node::api::{
@@ -385,6 +386,8 @@ struct PinRecord {
 
 #[derive(Default)]
 struct PinState {
+    read_error: Option<StateReadError>,
+    damaged: Vec<Value>,
     by_key: HashMap<String, PinRecord>,
     by_blob: HashMap<[u8; 32], HashSet<String>>,
     queue: Vec<String>,
@@ -922,7 +925,7 @@ where
             blobs.ensure_block_counter(&session).await;
         }
         blobs.load_lru();
-        blobs.load_pins();
+        blobs.load_pins(&mut lock(&blobs.inner.pins));
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
         Ok(blobs)
@@ -1083,6 +1086,9 @@ where
     }
 
     async fn settle_kept(&self) -> bool {
+        if !self.check_downloads().unwrap_or(false) {
+            return false;
+        }
         if lock(&self.inner.kept).known {
             return true;
         }
@@ -1121,41 +1127,77 @@ where
         true
     }
 
-    fn load_pins(&self) {
-        let path = self.inner.storage.join("pins.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(list) = serde_json::from_str::<Vec<PinRecord>>(&text) else {
-            return;
-        };
-        let mut pins = lock(&self.inner.pins);
-        for record in list {
-            if record.key.is_empty() || !is_hex64(&record.blobs) {
-                continue;
+    fn load_pins(&self, pins: &mut PinState) {
+        let rows = load_json_state(&self.inner.storage.join("pins.json"), Vec::new, |bytes| {
+            serde_json::from_slice::<Vec<Value>>(bytes).map_err(|err| err.to_string())
+        });
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => {
+                pins.read_error = Some(err);
+                return;
             }
-            let Some(blob_key) = parse_hex32(&record.blobs) else {
-                continue;
-            };
-            pins.index(&record.key, blob_key);
-            pins.by_key.insert(record.key.clone(), record);
+        };
+        pins.read_error = None;
+        for row in rows {
+            if let Ok(record) = PinRecord::deserialize(&row)
+                && !record.key.is_empty()
+                && record.blob.block_offset < 1 << 53
+                && record.blob.block_length < 1 << 53
+                && let Some(blob_key) = parse_hex32(&record.blobs)
+            {
+                pins.index(&record.key, blob_key);
+                pins.by_key.insert(record.key.clone(), record);
+            } else {
+                // Losing even one damaged row would authorize cleanup after a restart.
+                pins.damaged.push(row);
+            }
         }
+    }
+
+    /// A read error blocks edits. Individual broken rows allow edits but not deletion of blocks.
+    fn check_downloads(&self) -> Result<bool, CodedError> {
+        let mut pins = lock(&self.inner.pins);
+        let retry = matches!(pins.read_error, Some(StateReadError::Unreadable { .. }));
+        if retry {
+            self.load_pins(&mut pins);
+        }
+        if pins.read_error.is_some() {
+            return Err(CodedError {
+                message: "The list of downloads cannot be read. Nothing was changed.".into(),
+                code: None,
+                status: 503,
+            });
+        }
+        let complete = pins.damaged.is_empty();
+        drop(pins);
+        if retry {
+            let blobs = self.clone();
+            tokio::spawn(async move { blobs.resume_pins().await });
+        }
+        Ok(complete)
     }
 
     fn commit_pin(&self, key: &str, next_record: Option<PinRecord>) -> Result<(), std::io::Error> {
         let mut pins = lock(&self.inner.pins);
-        let mut next_values: Vec<&PinRecord> = pins
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Row<'a> {
+            Download(&'a PinRecord),
+            Damaged(&'a Value),
+        }
+        let rows: Vec<_> = pins
             .by_key
             .iter()
             .filter(|(k, _)| k.as_str() != key)
-            .map(|(_, v)| v)
+            .map(|(_, v)| Row::Download(v))
+            .chain(next_record.as_ref().map(Row::Download))
+            .chain(pins.damaged.iter().map(Row::Damaged))
             .collect();
-        if let Some(ref record) = next_record {
-            next_values.push(record);
-        }
-        let payload = serde_json::to_vec(&next_values).map_err(std::io::Error::other)?;
-        let path = self.inner.storage.join("pins.json");
-        write_private_atomic(&path, &payload)?;
+        let mut payload = serde_json::to_vec(&rows).map_err(std::io::Error::other)?;
+        payload.push(b'\n');
+        write_json_state(&self.inner.storage.join("pins.json"), &payload)
+            .map_err(|err| std::io::Error::other(err.message()))?;
         if let Some(prev) = pins.by_key.remove(key)
             && let Some(prev_blob) = parse_hex32(&prev.blobs)
         {
@@ -1390,6 +1432,7 @@ where
         if key.is_empty() {
             return Err(CodedError::new("key required"));
         }
+        self.check_downloads()?;
         if !on {
             let prev = lock(&self.inner.pins).by_key.get(key).cloned();
             let Some(prev) = prev else {
