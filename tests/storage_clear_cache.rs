@@ -25,6 +25,7 @@ use peartube_native::node::blobs::{
     SendFuture, ViewEntries,
 };
 use peartube_native::node::core::{CoreNode, create_node};
+use peartube_native::node::storage::read_core_stats_from_store;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncRead;
 
@@ -1913,10 +1914,10 @@ async fn the_cache_limit_forgets_the_place_of_a_player_that_closed() {
     const BLOCKS: u64 = 192;
     let (tv, [film, other]) = Tv::open([("film", BLOCKS), ("other", 24)]).await;
     let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
-    let core = tv.store.get(StoreGetOptions::key(other)).await;
-    let core = core.expect("other film");
+    // Read from the disk: a film that is open here is not cleared.
+    let (store, disc) = (tv.store.clone(), tv.blobs.blob_disc(&other));
     *player.change.lock().unwrap() = Some(Box::new(move |films| {
-        if core.count_local(0, 24) == 0 {
+        if read_core_stats_from_store(store.store(), &disc).is_none_or(|core| core.blocks == 0) {
             films.clear();
         }
     }));
