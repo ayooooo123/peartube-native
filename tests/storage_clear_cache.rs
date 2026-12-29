@@ -2032,7 +2032,8 @@ async fn a_closed_film_is_kept_for_a_second_play() {
     // The next film starts at once.
     let (tv, [film, next]) = Tv::open([("film", BLOCKS), ("next", BLOCKS)]).await;
     let player = tv.play_and_close(film, BLOCKS);
-    tv.pass_ms(0).await;
+    // Later than the last touch of the closed film: the newest touch is the film that plays.
+    tv.pass_ms(1_000).await;
     tv.blobs.blob_core(&next).await.expect("open the next film");
     let plays_next = plays(2, next, BLOCKS, BLOCKS);
     player.films.lock().unwrap().push(plays_next);
