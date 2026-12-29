@@ -36,7 +36,7 @@ async fn search(gs: &GlobalSearch, query: &str, id: Option<&str>, mode: SearchMo
 }
 
 /// Makes every run, the last refresh and every refusal `by` older; no timer fires.
-fn age(gs: &GlobalSearch, by: Duration) {
+pub(super) fn age(gs: &GlobalSearch, by: Duration) {
     let mut state = lock(&gs.inner.state);
     for run in state.held_runs() {
         lock(run).at -= by;
@@ -86,7 +86,7 @@ async fn fill(gs: &GlobalSearch) {
     futures_util::future::join_all(OTHERS.map(|query| search(gs, query, None, Prewarm))).await;
 }
 
-fn ms(ms: u64) -> Duration {
+pub(super) fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
 

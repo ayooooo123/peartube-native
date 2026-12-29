@@ -1061,7 +1061,7 @@ impl CoreNode {
         self.inner.sources.get().cloned().expect("sources open")
     }
 
-    fn global_search(&self) -> crate::search::GlobalSearch {
+    pub(crate) fn global_search(&self) -> crate::search::GlobalSearch {
         self.net().search.get().cloned().expect("search open")
     }
 

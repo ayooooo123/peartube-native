@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use peartube_native::external::bridge::CoreExternalNode;
-use peartube_native::external::{ExternalHost, ExternalNode, ExternalOptions};
+use peartube_native::external::{ExternalHost, ExternalNode, ExternalOptions, PlayResponse};
 use peartube_native::lan::host::HostAdapter;
 use peartube_native::lan::mdns::{Adapter, SelfAddressAdapter};
 use peartube_native::lan::{KeyPair, LanDiscovery};
@@ -108,6 +108,13 @@ async fn open_lan(node: &CoreNode) -> Arc<LanDiscovery> {
 }
 
 async fn add_film(node: &CoreNode, id: &str, title: &str) -> String {
+    let channel = publish_film(node, id, title).await;
+    node.serve_search(Some(Arc::new(|_| true)));
+    channel
+}
+
+/// Adds the film without answering searches yet.
+async fn publish_film(node: &CoreNode, id: &str, title: &str) -> String {
     let bytes: Vec<u8> = (0..300_000u32).map(|index| (index >> 3) as u8).collect();
     let published = node
         .publish(
@@ -124,7 +131,6 @@ async fn add_film(node: &CoreNode, id: &str, title: &str) -> String {
         )
         .await
         .expect("publish");
-    node.serve_search(Some(Arc::new(|_| true)));
     published.channel
 }
 
@@ -368,6 +374,38 @@ async fn the_peer_key_in_the_status_connects_the_relay_before_the_first_search()
 
     let rows = device.first_search().await;
     assert!(has_film(&rows), "the first search has the file: {rows:?}");
+    device.close().await;
+    relay.close().await.expect("close the relay");
+}
+
+/// App `test/first-play.test.js`, on a real swarm: the relay announces itself only after the search
+/// that Play started has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_comes_online_during_the_first_press_plays() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let net = testnet().await;
+    let relay = open_node(&dir.path().join("relay"), &net.bootstrap).await;
+    publish_film(&relay, ID, TITLE).await;
+    let device = open_device(dir.path(), &net.bootstrap, relay_at("")).await;
+
+    let external = device.external.clone();
+    let playing = tokio::spawn(async move {
+        external
+            .resolve_play(json!({ "id": ID, "title": TITLE }))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    relay.serve_search(Some(Arc::new(|_| true)));
+    let played = tokio::time::timeout(Duration::from_secs(30), playing)
+        .await
+        .expect("Play settles")
+        .expect("Play does not panic");
+    let out = match played {
+        Ok(PlayResponse::PearTube { entry, .. }) => entry.title,
+        Ok(PlayResponse::External { provider, .. }) => provider,
+        Err(error) => format!("{} {}", error.status, error.message),
+    };
+    assert_eq!(out, TITLE);
     device.close().await;
     relay.close().await.expect("close the relay");
 }
