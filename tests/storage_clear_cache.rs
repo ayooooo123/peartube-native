@@ -109,8 +109,7 @@ async fn replicate_readonly_core(
     writer_store.replicate(&ma);
     reader_store.replicate(&mb);
 
-    // A film of a few hundred MiB on network storage needs more than seconds.
-    tokio::time::timeout(Duration::from_secs(180), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         r.update(Some(Duration::from_secs(10)))
             .await
             .expect("update replicated core");
@@ -2191,7 +2190,7 @@ async fn a_player_is_where_its_earliest_open_read_is() {
                     length: 0,
                 };
                 media.read_stream(read, out, cancel).await;
-                let _ = event_tx.send(100 + first);
+                event_tx.send(100 + first).expect("the test listens");
             }
         });
     }
@@ -2220,14 +2219,18 @@ async fn a_player_is_where_its_earliest_open_read_is() {
     });
     send(request(2, PING, &[]));
     let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
-    'pong: loop {
-        let chunk = from_server.recv().await.expect("the server stays up");
-        for message in splitter.push(&chunk).expect("a whole frame") {
-            if matches!(message, Message::Response { id: 2, .. }) {
-                break 'pong;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let chunk = from_server.recv().await.expect("the server stays up");
+            for message in splitter.push(&chunk).expect("a whole frame") {
+                if matches!(message, Message::Response { id: 2, .. }) {
+                    return;
+                }
             }
         }
-    }
+    })
+    .await
+    .expect("the pause landed");
     gate.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), async {
         while !media.stream_progress().contains_key(&film) {

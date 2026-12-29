@@ -583,13 +583,16 @@ pub fn evict_plan(free: u64, rate: f64, playhead_byte: u64) -> Option<EvictOptio
 }
 
 /// A tight disk trims every three seconds instead of every fifteen.
-pub fn trim_due(free: u64, since_last: Duration) -> bool {
-    let every = if free < STREAM_RESERVE_BYTES {
+pub fn trim_every(free: u64) -> Duration {
+    if free < STREAM_RESERVE_BYTES {
         Duration::from_millis(3_000)
     } else {
         Duration::from_millis(EVICT_EVERY_MS)
-    };
-    since_last >= every
+    }
+}
+
+pub fn trim_due(free: u64, last_evict_at: Instant) -> bool {
+    last_evict_at.elapsed() >= trim_every(free)
 }
 
 fn partial_headers(
@@ -1472,12 +1475,12 @@ mod tests {
         let high_rate = 16.0 * 1024.0 * 1024.0;
         let three_windows = (3.0 * high_rate * READ_AHEAD_SECONDS as f64) as u64;
         assert!(evict_plan(three_windows, high_rate, 0).is_some());
-        let long_ago = Duration::from_secs(EVICT_EVERY_MS / 1000 + 1);
+        let long_ago = Instant::now() - Duration::from_secs(EVICT_EVERY_MS / 1000 + 1);
         assert!(
             trim_due(STREAM_FLOOR_BYTES, long_ago),
             "a tight disk waits 3 s"
         );
         assert!(trim_due(64 * 1024 * 1024 * 1024, long_ago));
-        assert!(!trim_due(64 * 1024 * 1024 * 1024, Duration::ZERO));
+        assert!(!trim_due(64 * 1024 * 1024 * 1024, Instant::now()));
     }
 }

@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use crate::cast::media::{SETTLING_MS, evict_plan, trim_due};
+use crate::cast::media::{SETTLING_MS, evict_plan, trim_every};
 use crate::cast::{DEFAULT_STREAM_BYTES_PER_SEC, STREAM_FLOOR_BYTES};
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
@@ -5067,7 +5067,8 @@ where
                 let since = |at: u64| Duration::from_millis(now.saturating_sub(at));
                 let free = blobs.inner.host.free_bytes().unwrap_or(u64::MAX);
                 let settling = since(*opened_at) < Duration::from_millis(SETTLING_MS);
-                if (settling && free >= STREAM_FLOOR_BYTES) || !trim_due(free, since(*trimmed_at)) {
+                if (settling && free >= STREAM_FLOOR_BYTES) || since(*trimmed_at) < trim_every(free)
+                {
                     continue;
                 }
                 let Some(plan) = position
