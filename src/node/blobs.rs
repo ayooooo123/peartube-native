@@ -3280,6 +3280,15 @@ where
                 .min(session.length())
                 .min(playhead.saturating_sub(keep_blocks)),
         );
+        // The player may have gone back since `playhead_byte`.
+        let is_needed = |end: u64| {
+            self.films().iter().any(|film| {
+                film.key == *key
+                    && film.position.is_some_and(|at| {
+                        (film.blob.block_offset + at / bs).saturating_sub(keep_blocks) < end
+                    })
+            })
+        };
         let mut cleared = 0u64;
         let mut cleared_ranges: Vec<(u64, u64, u64)> = Vec::new();
         let data_pointer = session.core().storage().data_pointer();
@@ -3317,7 +3326,7 @@ where
             let end = clear_to.min(start + max_blocks);
             let blocks = session.count_local(start, end);
             if blocks > 0 {
-                if session.clear(start, end).await.is_err() {
+                if is_needed(end) || session.clear(start, end).await.is_err() {
                     break;
                 }
                 behind_range = Some(match behind_range {
@@ -3822,8 +3831,10 @@ where
                 break;
             }
             let before = *total;
-            // A core may hold several films: only the one that plays is trimmed.
-            let film = self.films().into_iter().find(|film| film.key == key);
+            // A core may hold several films: only the one that plays is trimmed, and none if all
+            // are only open.
+            let films = self.films().into_iter().filter(|film| film.key == key);
+            let film = films.max_by_key(|film| film.position.is_some());
             self.evict_behind(
                 &key,
                 film.map_or_else(
@@ -3836,7 +3847,9 @@ where
                     |film| film.blob,
                 ),
                 EvictOptions {
-                    playhead_byte: progress.get(&key).copied().unwrap_or(0),
+                    playhead_byte: film
+                        .map_or_else(|| progress.get(&key).copied(), |film| film.position)
+                        .unwrap_or(0),
                     keep_behind_bytes: keep_behind,
                     keep_ahead_bytes: None,
                     max_bytes: Some(remaining),
@@ -4987,8 +5000,8 @@ where
     ) {
         // Per open player: when it was first seen, and its film last trimmed.
         let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
-        // When each film's player closed.
-        let mut closed: HashMap<[u8; 32], u64> = HashMap::new();
+        // Per film whose player closed: when its last reader left, `None` while there is one.
+        let mut closed: HashMap<[u8; 32], Option<u64>> = HashMap::new();
         let mut just_closed = false;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -5007,17 +5020,21 @@ where
             // One tick after the close, so the reads of that player have ended.
             let reclaim = std::mem::take(&mut just_closed);
             let now = blobs.inner.host.now_ms();
-            for key in streams.take_closed() {
-                closed.insert(key, now);
-                just_closed = true;
-            }
-            let playing = streams.streaming_keys();
+            closed.extend(streams.take_closed().into_iter().map(|key| (key, None)));
+            let read = blobs.combined_stream_state().1;
             closed.retain(|key, at| {
-                !playing.contains(key) && now.saturating_sub(*at) < RECENT_WINDOW_MS
+                if read.contains(key) || blobs.is_tracked(key) {
+                    *at = None;
+                } else if at.is_none() {
+                    *at = Some(now);
+                    just_closed = true;
+                }
+                at.is_none_or(|at| now.saturating_sub(at) < RECENT_WINDOW_MS)
             });
             if reclaim {
-                let closed = closed.keys().copied().collect();
-                blobs.run_ceiling(None, &closed).await;
+                let left = closed.iter().filter(|(_, at)| at.is_some());
+                let left = left.map(|(key, _)| *key).collect();
+                blobs.run_ceiling(None, &left).await;
             }
             let films = streams.films();
             open.retain(|handle, _| films.iter().any(|film| film.handle == *handle));
