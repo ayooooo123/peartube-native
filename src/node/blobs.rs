@@ -1391,7 +1391,8 @@ where
         let mut events = core.events();
         let bag = RequestBag::new();
         let download = core.download_with_bag(start, Some(end), true, bag.clone());
-        let deadline = tokio::time::sleep(Duration::from_millis(PIN_STALL_MS));
+        let stall = Duration::from_millis(PIN_STALL_MS);
+        let deadline = tokio::time::sleep(stall);
         tokio::pin!(deadline, download);
         let ok = loop {
             tokio::select! {
@@ -1402,6 +1403,12 @@ where
                         || self.cache_floor_bytes().is_some_and(|room| room < BLOB_BLOCK_SIZE)
                     {
                         break false;
+                    }
+                    // A lagged receiver may have missed a committed block.
+                    if matches!(event, Ok(CoreEvent::Download { .. })
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
+                    {
+                        deadline.as_mut().reset(tokio::time::Instant::now() + stall);
                     }
                 }
             }
