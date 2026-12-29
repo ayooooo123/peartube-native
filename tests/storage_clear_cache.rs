@@ -2385,6 +2385,80 @@ async fn downloads_store(
     .unwrap()
 }
 
+async fn over_cap_store(
+    dir: &Path,
+    pins: &str,
+    restart: bool,
+) -> (
+    Corestore,
+    Blobs<DummyChannel, DummySwarm, DiskHost>,
+    [u8; 32],
+) {
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let mut store = open_disk_store(dir);
+    let film = replicate_readonly_core(&writer, &store, "download", &film_blocks(2)).await;
+    writer.close().await;
+    let path = dir.join("pins.json");
+    std::fs::write(&path, pins).unwrap();
+    if restart {
+        let first = downloads_store(dir, &store, &film).await;
+        assert!(first.clear_cache(None, None).await.is_err());
+        drop(first);
+        store.close().await;
+        assert!(!path.exists());
+        assert!(std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pins.json.corrupt-")
+                && std::fs::read(entry.path()).unwrap() == pins.as_bytes()
+        }));
+        store = open_disk_store(dir);
+    }
+    let blobs = downloads_store(dir, &store, &film).await;
+    blobs.blob_core(&film).await.unwrap();
+    blobs.set_cache_max_bytes(BLOCK as f64);
+    assert!(blobs.cached_total_bytes().await > blobs.cache_max_bytes());
+    (store, blobs, film)
+}
+
+#[tokio::test]
+async fn downloads_over_cap_plays_with_broken_list_but_honors_disk_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, blobs, film) = over_cap_store(dir.path(), "[", false).await;
+    let next = blobs.resolve_media([0x31; 32]).await;
+    assert!(next.is_some());
+    next.unwrap().close();
+    assert!(blobs.clear_cache(None, None).await.is_err());
+    assert_eq!(local_blocks(&store, film, 2).await, 2);
+    blobs.host().0.disk.store(1024 * MIB, Ordering::Relaxed);
+    assert!(blobs.resolve_media([0x32; 32]).await.is_none());
+    store.close().await;
+}
+
+#[tokio::test]
+async fn downloads_over_cap_plays_after_quarantine_restart_without_clearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, blobs, film) = over_cap_store(dir.path(), "[", true).await;
+    assert!(blobs.clear_cache(None, None).await.is_err());
+    assert_eq!(local_blocks(&store, film, 2).await, 2);
+    let next = blobs.resolve_media([0x31; 32]).await;
+    assert!(next.is_some());
+    next.unwrap().close();
+    store.close().await;
+}
+
+#[tokio::test]
+async fn downloads_over_cap_healthy_list_still_limits_new_films() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, blobs, _) = over_cap_store(dir.path(), "[]", false).await;
+    assert!(blobs.resolve_media([0x31; 32]).await.is_none());
+    blobs.set_cache_max_bytes(0.0);
+    blobs.resolve_media([0x31; 32]).await.unwrap().close();
+    store.close().await;
+}
+
 #[tokio::test]
 async fn downloads_unreadable_refuses_eviction_then_recovers_pin_only_film() {
     let dir = tempfile::tempdir().unwrap();
