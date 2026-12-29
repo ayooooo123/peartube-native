@@ -1150,7 +1150,12 @@ impl Inner {
         self.lookups.fetch_add(1, Ordering::AcqRel);
         let swarm = self.host.swarm();
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(ASK_TIMEOUT, swarm.refresh(*SEARCH_TOPIC)).await;
+            // A lookup that takes longer goes on in the swarm.
+            if let Ok(Err(error)) =
+                tokio::time::timeout(ASK_TIMEOUT, swarm.refresh(*SEARCH_TOPIC)).await
+            {
+                eprintln!("search: looking for more relays failed: {error}");
+            }
         });
     }
 
