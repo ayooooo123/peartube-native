@@ -1294,6 +1294,8 @@ struct Player {
     closed: Mutex<HashSet<[u8; 32]>>,
     close_next: AtomicBool,
     suspended: AtomicBool,
+    /// Every player goes back to this byte once blocks of this core are gone.
+    goes_back: Mutex<Option<(Arc<hypercore::Session>, u64)>>,
 }
 
 impl Player {
@@ -1329,7 +1331,15 @@ impl BlobStreams for Player {
         progress
     }
     fn films(&self) -> Vec<Film> {
-        self.films.lock().unwrap().clone()
+        let mut films = self.films.lock().unwrap().clone();
+        if let Some((core, byte)) = &*self.goes_back.lock().unwrap()
+            && core.count_local(0, core.length()) < core.length()
+        {
+            films
+                .iter_mut()
+                .for_each(|film| film.position = Some(*byte));
+        }
+        films
     }
     fn take_closed(&self) -> HashSet<[u8; 32]> {
         std::mem::take(&mut *self.closed.lock().unwrap())
@@ -1849,6 +1859,30 @@ async fn a_film_that_two_players_read_is_not_trimmed() {
     tv.close().await;
 }
 
+/// The player seeks back while the blocks behind its old place are being cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_back_during_a_trim_keeps_what_the_player_went_back_to() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    let core = tv.blobs.blob_core(&film).await.expect("film core");
+    *player.goes_back.lock().unwrap() = Some((core, 100 * BLOCK as u64));
+    tv.blobs.register_media_streams(Some(player));
+    let behind_the_old_place = EvictOptions {
+        playhead_byte: BLOCKS * BLOCK as u64,
+        keep_behind_bytes: 8 * MIB,
+        keep_ahead_bytes: None,
+        max_bytes: None,
+    };
+    tv.blobs
+        .evict_behind(&film, part(0, BLOCKS), behind_the_old_place)
+        .await;
+    let gone = BLOCKS - local_blocks(&tv.store, film, BLOCKS).await;
+    assert!(gone > 0, "the trim began");
+    assert_eq!(gone, 64, "the blocks around the new place stay");
+    tv.close().await;
+}
+
 /// The player closes between the two looks a cache pass takes at it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_player_that_closes_during_a_cache_pass_is_not_missed() {
@@ -1885,8 +1919,10 @@ async fn a_closed_player_leaves_a_film_that_is_still_cast() {
         BLOCKS,
         "the cast still reads the film"
     );
+    // The cast outlasts the ten minutes for which a close counts.
+    tv.host.0.now_ms.fetch_add(11 * 60_000, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
     drop(cast_read);
-    player.close(film);
     tv.shrinks(playing, 16 * MIB).await;
     assert_eq!(
         local_blocks(&tv.store, film, BLOCKS).await,
@@ -1924,6 +1960,37 @@ async fn trimming_a_film_keeps_the_film_beside_it_in_the_same_core() {
     assert!(
         local_blocks(&tv.store, both, BESIDE + FILM).await < left,
         "the cache limit trims the film that plays"
+    );
+    tv.close().await;
+}
+
+/// Two films of one core are open, and only the second one is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cache_limit_trims_the_film_that_plays_not_one_that_is_only_open() {
+    const UNREAD: u64 = 96;
+    const FILM: u64 = 192;
+    let (tv, [both]) = Tv::open([("both", UNREAD + FILM)]).await;
+    let unread = Film {
+        position: None,
+        reading: false,
+        ..plays(1, both, UNREAD, 0)
+    };
+    let film = Film {
+        blob: part(UNREAD, FILM),
+        ..plays(2, both, FILM, FILM)
+    };
+    tv.blobs
+        .register_media_streams(Some(Player::of([unread, film])));
+    tv.leave_free(900 * MIB);
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(
+        local_blocks(&tv.store, both, UNREAD).await,
+        UNREAD,
+        "the film that is only open"
+    );
+    assert!(
+        local_blocks(&tv.store, both, UNREAD + FILM).await < UNREAD + FILM,
+        "the film that plays is trimmed"
     );
     tv.close().await;
 }
