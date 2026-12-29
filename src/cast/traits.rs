@@ -171,6 +171,10 @@ pub trait CastPeer: Send + Sync {
     fn join_holder(&self, _key_hex: &str, _entry: &ParsedEntry) -> HolderStop {
         Box::new(|| {})
     }
+    /// `node.trackRead(coreKeyHex)`: the core counts as read until the result is dropped.
+    fn track_read(&self, _core_key_hex: &str) -> Option<Arc<()>> {
+        None
+    }
     /// `node.streamProgress().get(coreKeyHex)`: the byte a player last read of that core over the
     /// media session or HTTP, while one reads it.
     fn stream_progress(&self, _core_key_hex: &str) -> Option<u64> {

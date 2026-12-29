@@ -2,25 +2,36 @@
 //! orphan adoption, cold-boot LRU hydration, Tier 1 pins, storageBreakdown, 5 GB cap floor,
 //! legacy reclaim, and Clear Cache disk compaction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bare_rpc::{
+    CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, Rpc, STREAM_PAUSE,
+    STREAM_RESPONSE, encode_frame,
+};
+use bytes::Bytes;
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use hypercore::storage::StoreOptions;
 use peartube_native::app_settings::{MIN_CACHE_GB, normalize_app_settings};
+use peartube_native::ipc_schema::peartube_ipc::{MediaOpenReq, MediaReadReq};
+use peartube_native::media_session::MediaSessionManager;
 use peartube_native::node::Node;
 use peartube_native::node::api::{Announce, Blob, PutMeta, SearchOptions, StorageBreakdownOptions};
 use peartube_native::node::blobs::{
-    BlobHost, Blobs, ChannelView, Compact, ContentSwarm, SendFuture, ViewEntries,
+    BlobHost, BlobStreams, Blobs, ChannelView, Compact, ContentSwarm, EvictOptions, Film,
+    SendFuture, ViewEntries,
 };
-use peartube_native::node::core::create_node;
+use peartube_native::node::core::{CoreNode, create_node};
+use peartube_native::node::storage::read_core_stats_from_store;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncRead;
 
 const BLOCK: usize = 512 * 1024;
+/// Blocks that a test's setup copies under one time limit.
+const COPY_PART: usize = 32;
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -101,16 +112,24 @@ async fn replicate_readonly_core(
     writer_store.replicate(&ma);
     reader_store.replicate(&mb);
 
-    tokio::time::timeout(Duration::from_secs(15), async {
-        r.update(Some(Duration::from_secs(10)))
-            .await
-            .expect("update replicated core");
-        r.download(0, Some(blocks.len() as u64), true)
-            .await
-            .expect("download replicated blocks");
-    })
-    .await
-    .expect("replication timed out");
+    // The limit is for each part and starts again only once the part before it is here.
+    let total = blocks.len() as u64;
+    for first in (0..total).step_by(COPY_PART) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            if first == 0 {
+                r.update(Some(Duration::from_secs(10)))
+                    .await
+                    .expect("update replicated core");
+            }
+            let end = total.min(first + COPY_PART as u64);
+            r.download(first, Some(end), true)
+                .await
+                .expect("download replicated blocks");
+            assert_eq!(r.count_local(first, end), end - first);
+        })
+        .await
+        .expect("replication timed out");
+    }
 
     assert_eq!(r.count_local(0, blocks.len() as u64), blocks.len() as u64);
     r.close();
@@ -188,6 +207,8 @@ struct DiskHostInner {
     guest: bool,
     store: Corestore,
     now_ms: AtomicU64,
+    /// Bytes the fake disk has for this store and free space; 0 for a disk that is never short.
+    disk: AtomicU64,
     closing: AtomicBool,
     compactions: Mutex<Vec<Compact>>,
     announces: Mutex<HashMap<String, Announce>>,
@@ -210,6 +231,7 @@ impl DiskHost {
             guest: false,
             store,
             now_ms: AtomicU64::new(now),
+            disk: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             compactions: Mutex::new(Vec::new()),
             announces: Mutex::new(HashMap::new()),
@@ -255,7 +277,10 @@ impl BlobHost for DiskHost {
         db_bytes(&self.0.storage_dir)
     }
     fn free_bytes(&self) -> Option<u64> {
-        Some(100 * 1024 * 1024 * 1024)
+        match self.0.disk.load(Ordering::Relaxed) {
+            0 => Some(100 * 1024 * 1024 * 1024),
+            disk => Some(disk.saturating_sub(db_bytes(&self.0.storage_dir))),
+        }
     }
     fn flush(&self) -> SendFuture<'_, ()> {
         let store = self.0.store.clone();
@@ -1268,6 +1293,1073 @@ async fn cold_boot_ceiling_evicts_idle_recent_cores_and_reclaims_disk_space() {
     );
 
     store2.close().await;
+}
+
+const MIB: u64 = 1024 * 1024;
+
+type ChangeFilms = dyn Fn(&mut Vec<Film>) + Send;
+
+/// Players inside the app. With `close_next`, all of them close right after the next look at them.
+#[derive(Default)]
+struct Player {
+    films: Mutex<Vec<Film>>,
+    closed: Mutex<HashSet<[u8; 32]>>,
+    close_next: AtomicBool,
+    suspended: AtomicBool,
+    /// Changes what each look at the films finds.
+    change: Mutex<Option<Box<ChangeFilms>>>,
+}
+
+impl Player {
+    fn of(films: impl IntoIterator<Item = Film>) -> Arc<Self> {
+        Arc::new(Self {
+            films: Mutex::new(films.into_iter().collect()),
+            ..Self::default()
+        })
+    }
+
+    fn close(&self, key: [u8; 32]) {
+        self.films.lock().unwrap().retain(|film| film.key != key);
+        self.closed.lock().unwrap().insert(key);
+    }
+}
+
+impl BlobStreams for Player {
+    fn streaming_keys(&self) -> HashSet<[u8; 32]> {
+        let keys: HashSet<_> = self.films().iter().map(|film| film.key).collect();
+        if self.close_next.swap(false, Ordering::AcqRel) {
+            keys.iter().for_each(|key| self.close(*key));
+        }
+        keys
+    }
+    fn stream_progress(&self) -> HashMap<[u8; 32], u64> {
+        let mut progress = HashMap::new();
+        for film in self.films() {
+            if let Some(at) = film.position {
+                let furthest = progress.entry(film.key).or_insert(at);
+                *furthest = at.max(*furthest);
+            }
+        }
+        progress
+    }
+    fn films(&self) -> Vec<Film> {
+        let mut films = self.films.lock().unwrap().clone();
+        if let Some(change) = &*self.change.lock().unwrap() {
+            change(&mut films);
+        }
+        films
+    }
+    fn take_closed(&self) -> HashSet<[u8; 32]> {
+        std::mem::take(&mut *self.closed.lock().unwrap())
+    }
+    fn suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+    fn abort_streams(&self, _only: Option<[u8; 32]>, _except: Option<[u8; 32]>) {}
+    fn link(&self, _key: &[u8; 32], _blob: &hyperblobs::BlobId, _mime: &str) -> String {
+        String::new()
+    }
+}
+
+/// `count` blocks of a core, from block `first`.
+fn part(first: u64, count: u64) -> hyperblobs::BlobId {
+    hyperblobs::BlobId {
+        block_offset: first,
+        block_length: count,
+        byte_offset: first * BLOCK as u64,
+        byte_length: count * BLOCK as u64,
+    }
+}
+
+/// One player of a film of `blocks` blocks that has read `read` of them.
+fn plays(handle: u64, key: [u8; 32], blocks: u64, read: u64) -> Film {
+    Film {
+        handle,
+        key,
+        blob: part(0, blocks),
+        position: Some(read * BLOCK as u64),
+        reading: true,
+    }
+}
+
+async fn local_blocks(store: &Corestore, key: [u8; 32], end: u64) -> u64 {
+    let core = store
+        .get(StoreGetOptions::key(key))
+        .await
+        .expect("open core");
+    let blocks = core.count_local(0, end);
+    core.close();
+    blocks
+}
+
+fn film_blocks(count: u64) -> Vec<Vec<u8>> {
+    (0..count).map(|i| payload_block(i as u8, BLOCK)).collect()
+}
+
+fn parse_key(hex: &str) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (byte, pair) in key.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    key
+}
+
+fn unfinished_save(key: &[u8; 32], blocks: u64) -> Announce {
+    let size = blocks * BLOCK as u64;
+    serde_json::from_value(json!({
+        "type": "announce", "id": "film:unfinished", "title": "Unfinished", "size": size,
+        "blobs": hex_encode(key), "sha256": "ab".repeat(32),
+        "blob": {"blockOffset": 0, "blockLength": blocks, "byteOffset": 0, "byteLength": size}
+    }))
+    .expect("announce")
+}
+
+fn upload_meta() -> PutMeta {
+    PutMeta {
+        id: "film:upload".into(),
+        title: "Upload".into(),
+        private_entry: None,
+        epoch: None,
+        store: Some("video:upload".into()),
+        expected_size: None,
+        extra: Map::new(),
+    }
+}
+
+/// Runs the host's clock past the pause after a start until `film` has under `blocks` blocks, or
+/// for 15 s.
+async fn play_until_trimmed(host: &DiskHost, store: &Corestore, film: [u8; 32], blocks: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while local_blocks(store, film, blocks).await == blocks
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        host.0.now_ms.fetch_add(5_000, Ordering::Relaxed);
+    }
+    // The pass that cleared the blocks also shrinks the files.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+}
+
+/// The film waits at one byte, as a paused player does, on a nearly full disk with no cache limit:
+/// the watched part leaves the disk by the rules of a cast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_film_paused_in_the_app_is_trimmed_like_a_cast() {
+    const FILM_BLOCKS: u64 = 384;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer = Corestore::open(writer_dir.path()).expect("writer store");
+    let store = open_disk_store(dir.path());
+    let film = replicate_readonly_core(&writer, &store, "film", &film_blocks(FILM_BLOCKS)).await;
+    writer.close().await;
+    let host = DiskHost::with_saved_list(dir.path().to_path_buf(), store.clone(), 5_000_000);
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host.clone(),
+        true,
+    )
+    .await
+    .expect("blobs open");
+    blobs.blob_core(&film).await.expect("film core");
+    let playhead = 368u64;
+    blobs.register_media_streams(Some(Player::of([plays(1, film, FILM_BLOCKS, playhead)])));
+    let before = db_bytes(dir.path());
+    host.0.disk.store(before + 900 * MIB, Ordering::Relaxed);
+
+    play_until_trimmed(&host, &store, film, FILM_BLOCKS).await;
+    // The files shrink after the blocks are cleared, and later on a busy machine. The clock of the
+    // host stands still here, so no second trim makes up for a short one.
+    let blocks = local_blocks(&store, film, FILM_BLOCKS).await;
+    let first = db_bytes(dir.path());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while db_bytes(dir.path()) + 100 * MIB > before && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = db_bytes(dir.path());
+    let left = local_blocks(&store, film, FILM_BLOCKS).await;
+    println!("paused film: disk {before} -> {first} -> {after}, blocks {blocks} -> {left}");
+    assert!(
+        after + 100 * MIB <= before,
+        "the watched part stayed on disk: {before} -> {after}, {left} of {FILM_BLOCKS} blocks left"
+    );
+    let core = store
+        .get(StoreGetOptions::key(film))
+        .await
+        .expect("film core");
+    // A skip back of 64 MiB stays local.
+    assert_eq!(
+        core.count_local(playhead - 128, FILM_BLOCKS),
+        FILM_BLOCKS - playhead + 128
+    );
+    core.close();
+    blobs.register_media_streams(None);
+    store.close().await;
+}
+
+/// Playing a saved title, an unfinished save or an upload never trims it, beside a film that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn playing_a_saved_title_an_unfinished_save_or_an_upload_keeps_it() {
+    const BLOCKS: u64 = 192;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer = Corestore::open(writer_dir.path()).expect("writer store");
+    let store = open_disk_store(dir.path());
+    let blocks = film_blocks(BLOCKS);
+    let film = replicate_readonly_core(&writer, &store, "film", &blocks).await;
+    let saved = replicate_readonly_core(&writer, &store, "saved", &blocks).await;
+    let unfinished = replicate_readonly_core(&writer, &store, "unfinished", &blocks).await;
+    writer.close().await;
+    let half = store
+        .get(StoreGetOptions::key(unfinished))
+        .await
+        .expect("unfinished core");
+    half.clear(180, BLOCKS)
+        .await
+        .expect("the end of the save is missing");
+    half.close();
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!([hex_encode(&saved)]).to_string(),
+    )
+    .expect("saved list");
+    let host = DiskHost::new(dir.path().to_path_buf(), store.clone(), 5_000_000);
+    host.0
+        .announces
+        .lock()
+        .unwrap()
+        .insert("unfinished".into(), unfinished_save(&unfinished, BLOCKS));
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host.clone(),
+        true,
+    )
+    .await
+    .expect("blobs open");
+    blobs.pin("unfinished", true).await.expect("pin");
+    let upload = blobs
+        .put(
+            upload_meta(),
+            BytesSource(payload_block(9, BLOCKS as usize * BLOCK)),
+        )
+        .await
+        .expect("upload");
+    let upload = parse_key(&upload.blobs);
+    for key in [film, saved, unfinished, upload] {
+        blobs.blob_core(&key).await.expect("open core");
+    }
+    blobs.register_media_streams(Some(Player::of(
+        (1..)
+            .zip([film, saved, unfinished, upload])
+            .map(|(handle, key)| plays(handle, key, BLOCKS, BLOCKS)),
+    )));
+    host.0
+        .disk
+        .store(db_bytes(dir.path()) + 900 * MIB, Ordering::Relaxed);
+
+    play_until_trimmed(&host, &store, film, BLOCKS).await;
+    assert!(
+        local_blocks(&store, film, BLOCKS).await < BLOCKS,
+        "the film that is only watched is trimmed"
+    );
+    assert_eq!(
+        local_blocks(&store, saved, BLOCKS).await,
+        BLOCKS,
+        "saved title"
+    );
+    assert_eq!(
+        local_blocks(&store, unfinished, BLOCKS).await,
+        180,
+        "unfinished save"
+    );
+    assert_eq!(local_blocks(&store, upload, BLOCKS).await, BLOCKS, "upload");
+    blobs.register_media_streams(None);
+    blobs.stop_all_pin_downloads();
+    store.close().await;
+}
+
+/// A film larger than the free disk plays inside the app. The ceiling gives the watched part back
+/// until the reserve is free again; the part ahead, a saved title, an unfinished save and an upload
+/// stay.
+#[tokio::test]
+async fn a_film_played_in_the_app_gives_the_disk_reserve_back() {
+    const RESERVE: u64 = 2 * 1024 * MIB;
+    const FILM_BLOCKS: u64 = 512;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer = Corestore::open(writer_dir.path()).expect("writer store");
+    let store = open_disk_store(dir.path());
+    let short = film_blocks(6);
+    let saved = replicate_readonly_core(&writer, &store, "saved", &short).await;
+    let unfinished = replicate_readonly_core(&writer, &store, "unfinished", &short).await;
+    let half = store
+        .get(StoreGetOptions::key(unfinished))
+        .await
+        .expect("unfinished core");
+    half.clear(3, 6).await.expect("half of the save is missing");
+    half.close();
+    let film = replicate_readonly_core(&writer, &store, "film", &film_blocks(FILM_BLOCKS)).await;
+    writer.close().await;
+
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!([hex_encode(&saved)]).to_string(),
+    )
+    .expect("saved list");
+    let host = DiskHost::new(dir.path().to_path_buf(), store.clone(), 5_000_000);
+    host.0
+        .announces
+        .lock()
+        .unwrap()
+        .insert("unfinished".into(), unfinished_save(&unfinished, 6));
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        host.clone(),
+        true,
+    )
+    .await
+    .expect("blobs open");
+    blobs.pin("unfinished", true).await.expect("pin");
+    let upload = blobs
+        .put(upload_meta(), BytesSource(payload_block(9, 2 * BLOCK)))
+        .await
+        .expect("upload");
+
+    blobs.set_cache_max_bytes(10e9);
+    blobs.blob_core(&film).await.expect("film core");
+    let playhead = 496u64;
+    blobs.register_media_streams(Some(Player::of([plays(1, film, FILM_BLOCKS, playhead)])));
+
+    // Half of the film went into the reserve: far more than the tenth of the cache that one pass
+    // evicts beyond its limit.
+    let before = db_bytes(dir.path());
+    let disk = before + RESERVE - 130 * MIB;
+    host.0.disk.store(disk, Ordering::Relaxed);
+    // The film plays, then waits at the same byte.
+    let ceiling = blobs.enforce_cache_ceiling(None).await;
+    let paused = blobs.enforce_cache_ceiling(None).await;
+    let after = db_bytes(dir.path());
+    println!(
+        "in-app play: disk {before} -> {after}, evicted {} then {}",
+        ceiling.evicted, paused.evicted
+    );
+    assert!(
+        disk - after >= RESERVE,
+        "the reserve is short by {} bytes",
+        RESERVE.saturating_sub(disk - after)
+    );
+    let core = store
+        .get(StoreGetOptions::key(film))
+        .await
+        .expect("film core");
+    assert_eq!(
+        core.count_local(playhead - 8, FILM_BLOCKS),
+        FILM_BLOCKS - playhead + 8,
+        "the player's own part of the film stays"
+    );
+    core.close();
+    assert_eq!(local_blocks(&store, saved, 6).await, 6, "saved title");
+    assert_eq!(
+        local_blocks(&store, unfinished, 6).await,
+        3,
+        "unfinished save"
+    );
+    let upload = parse_key(&upload.blobs);
+    assert_eq!(local_blocks(&store, upload, 2).await, 2, "upload");
+    blobs.register_media_streams(None);
+    blobs.stop_all_pin_downloads();
+    store.close().await;
+}
+
+/// The film a closed player leaves is plain cache after 40 s, not ten minutes later or after a
+/// restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_player_gives_its_film_back_to_the_cache_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer = Corestore::open(writer_dir.path()).expect("writer store");
+    let store = open_disk_store(dir.path());
+    let saved = replicate_readonly_core(&writer, &store, "saved", &film_blocks(3)).await;
+    let film = replicate_readonly_core(&writer, &store, "film", &film_blocks(24)).await;
+    writer.close().await;
+    store.close().await;
+    std::fs::write(
+        dir.path().join("kept-copies.json"),
+        json!([hex_encode(&saved)]).to_string(),
+    )
+    .expect("saved list");
+
+    let node = create_node(json!({
+        "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("node");
+    let media = Arc::new(MediaSessionManager::new());
+    media.set_node(Some(node.clone()));
+    let opened = media
+        .open(MediaOpenReq {
+            kind: "p2p".into(),
+            key: String::new(),
+            blobs: hex_encode(&film),
+            // 24 blocks from 0, 12 MiB from 0, as compact uints.
+            blob_spec: vec![0, 24, 0, 0xfe, 0, 0, 0xc0, 0].into(),
+            purpose: "play".into(),
+        })
+        .await
+        .expect("open the film");
+    node.set_cache_max_bytes(4.0 * MIB as f64).await;
+    node.enforce_cache_ceiling(None).await.expect("pass");
+    assert_eq!(
+        local_blocks(node.store(), film, 24).await,
+        24,
+        "the film stays while a player has it open"
+    );
+
+    let playing = db_bytes(dir.path());
+    assert!(media.close(opened.handle));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while db_bytes(dir.path()) + 8 * MIB > playing && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let closed = db_bytes(dir.path());
+    println!("closed player: disk {playing} -> {closed}");
+    assert!(
+        closed + 8 * MIB <= playing,
+        "a closed player kept its film on disk: {playing} -> {closed}"
+    );
+    assert_eq!(local_blocks(node.store(), film, 24).await, 0);
+    assert_eq!(local_blocks(node.store(), saved, 3).await, 3, "saved title");
+    media.set_node(None);
+    node.close().await.expect("close node");
+}
+
+/// A TV whose fake disk holds a replica of each film in `films` (name, blocks), all of them open.
+struct Tv {
+    dir: tempfile::TempDir,
+    _writer_dir: tempfile::TempDir,
+    store: Corestore,
+    host: DiskHost,
+    blobs: Blobs<DummyChannel, DummySwarm, DiskHost>,
+}
+
+impl Tv {
+    async fn open<const N: usize>(films: [(&str, u64); N]) -> (Self, [[u8; 32]; N]) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer_dir = tempfile::tempdir().expect("writer dir");
+        let writer = Corestore::open(writer_dir.path()).expect("writer store");
+        let store = open_disk_store(dir.path());
+        let mut keys = [[0; 32]; N];
+        for (key, (name, blocks)) in keys.iter_mut().zip(films) {
+            *key = replicate_readonly_core(&writer, &store, name, &film_blocks(blocks)).await;
+        }
+        writer.close().await;
+        let host = DiskHost::with_saved_list(dir.path().to_path_buf(), store.clone(), 5_000_000);
+        let blobs = Blobs::open(
+            dir.path().to_path_buf(),
+            store.clone(),
+            DummyChannel::default(),
+            DummySwarm,
+            host.clone(),
+            true,
+        )
+        .await
+        .expect("blobs open");
+        for key in &keys {
+            blobs.blob_core(key).await.expect("open core");
+        }
+        let tv = Self {
+            dir,
+            _writer_dir: writer_dir,
+            store,
+            host,
+            blobs,
+        };
+        (tv, keys)
+    }
+
+    fn leave_free(&self, bytes: u64) {
+        let disk = db_bytes(self.dir.path()) + bytes;
+        self.host.0.disk.store(disk, Ordering::Relaxed);
+    }
+
+    /// The blocks of a film on disk, counted without opening it, which would touch it.
+    fn on_disk(&self, film: [u8; 32]) -> u64 {
+        let disc = self.blobs.blob_disc(&film);
+        read_core_stats_from_store(self.store.store(), &disc).map_or(0, |core| core.blocks)
+    }
+
+    /// Closes the one player of `film` on a disk over its limit. No timer has seen the close yet.
+    fn play_and_close(&self, film: [u8; 32], blocks: u64) -> Arc<Player> {
+        let player = Player::of([plays(1, film, blocks, blocks)]);
+        self.blobs.register_media_streams(Some(player.clone()));
+        self.leave_free(1900 * MIB);
+        player.close(film);
+        player
+    }
+
+    async fn is_cleared(&self, film: [u8; 32]) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.on_disk(film) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.on_disk(film) == 0
+    }
+
+    async fn pass_ms(&self, ms: u64) {
+        self.host.0.now_ms.fetch_add(ms, Ordering::Relaxed);
+        // The films are looked at once a second.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+    }
+
+    /// Lets the 40 s after a close pass, then waits until the files are `bytes` smaller than
+    /// `before`, for 15 s. Only the disk is watched: counting blocks opens the film, and a film
+    /// that is open is not cleared.
+    async fn shrinks(&self, before: u64, bytes: u64) {
+        self.pass_ms(0).await;
+        self.pass_ms(40_000).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while db_bytes(self.dir.path()) + bytes > before && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    async fn trim_behind_the_end(&self, film: [u8; 32], blocks: u64) {
+        let opts = EvictOptions {
+            playhead_byte: blocks * BLOCK as u64,
+            keep_behind_bytes: 8 * MIB,
+            keep_ahead_bytes: None,
+            max_bytes: None,
+        };
+        self.blobs.evict_behind(&film, part(0, blocks), opts).await;
+    }
+
+    async fn close(self) {
+        self.blobs.register_media_streams(None);
+        self.store.close().await;
+    }
+}
+
+/// Two players of one film can be far apart, so it is not trimmed. A handle that never read is no
+/// player, and neither is a second request of one cast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_film_that_two_players_read_is_not_trimmed() {
+    const BLOCKS: u64 = 192;
+    let films = [
+        ("film", BLOCKS),
+        ("twice", BLOCKS),
+        ("cast", BLOCKS),
+        ("alone", BLOCKS),
+    ];
+    let (tv, [film, twice, cast, alone]) = Tv::open(films).await;
+    let idle = Film {
+        position: None,
+        reading: false,
+        ..plays(2, film, BLOCKS, 0)
+    };
+    tv.blobs.register_media_streams(Some(Player::of([
+        plays(1, film, BLOCKS, BLOCKS),
+        idle,
+        plays(3, twice, BLOCKS, 32),
+        plays(4, twice, BLOCKS, BLOCKS),
+        plays(5, cast, BLOCKS, BLOCKS),
+    ])));
+    let cast_read = tv.blobs.track_read(cast);
+    tv.leave_free(900 * MIB);
+    play_until_trimmed(&tv.host, &tv.store, film, BLOCKS).await;
+    assert!(
+        local_blocks(&tv.store, film, BLOCKS).await < BLOCKS,
+        "the film with one player is trimmed"
+    );
+    for _ in 0..4 {
+        tv.host.0.now_ms.fetch_add(5_000, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        local_blocks(&tv.store, twice, BLOCKS).await,
+        BLOCKS,
+        "two players in the app"
+    );
+    assert_eq!(
+        local_blocks(&tv.store, cast, BLOCKS).await,
+        BLOCKS,
+        "a player in the app and a cast"
+    );
+    drop(cast_read);
+    play_until_trimmed(&tv.host, &tv.store, cast, BLOCKS).await;
+    assert!(
+        local_blocks(&tv.store, cast, BLOCKS).await < BLOCKS,
+        "the cast ended"
+    );
+
+    let requests = [tv.blobs.track_read(alone), tv.blobs.track_read(alone)];
+    let behind_the_earlier = EvictOptions {
+        playhead_byte: 160 * BLOCK as u64,
+        keep_behind_bytes: 64 * MIB,
+        keep_ahead_bytes: None,
+        max_bytes: None,
+    };
+    tv.blobs
+        .evict_behind(&alone, part(0, BLOCKS), behind_the_earlier)
+        .await;
+    drop(requests);
+    assert_eq!(
+        local_blocks(&tv.store, alone, BLOCKS).await,
+        BLOCKS - 24,
+        "one cast with two requests is trimmed behind the earlier one"
+    );
+    tv.close().await;
+}
+
+/// The player seeks back while the blocks behind its old place are being cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_back_during_a_trim_keeps_what_the_player_went_back_to() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    let core = tv.blobs.blob_core(&film).await.expect("film core");
+    *player.change.lock().unwrap() = Some(Box::new(move |films| {
+        if core.count_local(0, BLOCKS) < BLOCKS {
+            films[0].position = Some(100 * BLOCK as u64);
+        }
+    }));
+    tv.blobs.register_media_streams(Some(player));
+    tv.trim_behind_the_end(film, BLOCKS).await;
+    let gone = BLOCKS - local_blocks(&tv.store, film, BLOCKS).await;
+    assert!(gone > 0, "the trim began");
+    assert_eq!(gone, 64, "the blocks around the new place stay");
+    tv.close().await;
+}
+
+/// The player closes while the blocks behind it are being cleared: its place says nothing about
+/// what a cast that goes on still needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trim_stops_when_its_player_closes() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    let core = tv.blobs.blob_core(&film).await.expect("film core");
+    *player.change.lock().unwrap() = Some(Box::new(move |films| {
+        if core.count_local(0, BLOCKS) < BLOCKS {
+            films.clear();
+        }
+    }));
+    tv.blobs.register_media_streams(Some(player));
+    tv.trim_behind_the_end(film, BLOCKS).await;
+    let gone = BLOCKS - local_blocks(&tv.store, film, BLOCKS).await;
+    assert_eq!(gone, 64, "only the first clear");
+    tv.close().await;
+}
+
+/// The player closes while the cache limit clears another film. The cast that goes on is far
+/// behind the place where the player was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cache_limit_forgets_the_place_of_a_player_that_closed() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film, other]) = Tv::open([("film", BLOCKS), ("other", 24)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    // Read from the disk: a film that is open here is not cleared.
+    let (store, disc) = (tv.store.clone(), tv.blobs.blob_disc(&other));
+    let on_disk = read_core_stats_from_store(store.store(), &disc).map(|core| core.blocks);
+    assert_eq!(on_disk, Some(24), "the other film is on the disk");
+    *player.change.lock().unwrap() = Some(Box::new(move |films| {
+        if read_core_stats_from_store(store.store(), &disc).is_none_or(|core| core.blocks == 0) {
+            films.clear();
+        }
+    }));
+    tv.blobs.register_media_streams(Some(player));
+    let _cast_read = tv.blobs.track_read(film);
+    tv.leave_free(900 * MIB);
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(
+        local_blocks(&tv.store, other, 24).await,
+        0,
+        "the other film goes"
+    );
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        BLOCKS,
+        "the blocks that the cast reads next"
+    );
+    tv.close().await;
+}
+
+/// A closed film is kept for 40 s: a second Play finds it, and the next film can still take its
+/// place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_film_is_kept_for_a_second_play() {
+    const BLOCKS: u64 = 48;
+
+    // Play again: its link is opened at once, and its player opens the film later.
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let _player = tv.play_and_close(film, BLOCKS);
+    let link = unfinished_save(&film, BLOCKS);
+    tv.blobs.warm(&link).await.expect("open the link");
+    tv.pass_ms(0).await;
+    tv.pass_ms(25_000).await;
+    assert_eq!(tv.on_disk(film), BLOCKS, "the film that Play chose");
+    let opened = tv
+        .blobs
+        .resolve_media_blob(film, Some(part(0, BLOCKS)))
+        .await;
+    assert!(opened.is_some(), "the film opens");
+    drop(opened);
+    tv.close().await;
+
+    // The film goes after 40 s, touched or not.
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let _player = tv.play_and_close(film, BLOCKS);
+    tv.pass_ms(0).await;
+    tv.pass_ms(38_000).await;
+    assert_eq!(tv.on_disk(film), BLOCKS, "nothing touched it for 38 s");
+    for _ in 0..3 {
+        tv.blobs.blob_core(&film).await.expect("touch the film");
+        tv.pass_ms(500).await;
+    }
+    assert_eq!(tv.on_disk(film), BLOCKS, "before the 40 s");
+    tv.pass_ms(500).await;
+    assert!(tv.is_cleared(film).await, "after the 40 s");
+    tv.close().await;
+
+    // The next film starts at once.
+    let (tv, [film, next]) = Tv::open([("film", BLOCKS), ("next", BLOCKS)]).await;
+    let player = tv.play_and_close(film, BLOCKS);
+    // Later than the last touch of the closed film: the newest touch is the film that plays.
+    tv.pass_ms(1_000).await;
+    tv.blobs.blob_core(&next).await.expect("open the next film");
+    let plays_next = plays(2, next, BLOCKS, BLOCKS);
+    player.films.lock().unwrap().push(plays_next);
+    tv.leave_free(1900 * MIB);
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(tv.on_disk(film), 0, "the closed film makes room");
+    assert!(tv.on_disk(next) > 0, "the film that plays");
+    tv.close().await;
+}
+
+/// The player closes between the two looks a cache pass takes at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_player_that_closes_during_a_cache_pass_is_not_missed() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    tv.blobs.register_media_streams(Some(player.clone()));
+    let playing = db_bytes(tv.dir.path());
+    tv.leave_free(1900 * MIB);
+    player.close_next.store(true, Ordering::Release);
+    tv.shrinks(playing, 48 * MIB).await;
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        0,
+        "the film of the closed player goes"
+    );
+    tv.close().await;
+}
+
+/// The app's player closes while the same film is still cast from this device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_player_leaves_a_film_that_is_still_cast() {
+    const BLOCKS: u64 = 64;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    tv.blobs.register_media_streams(Some(player.clone()));
+    let cast_read = tv.blobs.track_read(film);
+    let playing = db_bytes(tv.dir.path());
+    tv.leave_free(1900 * MIB);
+    player.close(film);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        BLOCKS,
+        "the cast still reads the film"
+    );
+    // The cast outlasts the ten minutes for which a close counts.
+    tv.host.0.now_ms.fetch_add(11 * 60_000, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(cast_read);
+    tv.shrinks(playing, 16 * MIB).await;
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        0,
+        "the film goes once nothing reads it"
+    );
+    tv.close().await;
+}
+
+/// Older cores hold several films. Neither the trim nor the cache limit takes the one beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trimming_a_film_keeps_the_film_beside_it_in_the_same_core() {
+    const BESIDE: u64 = 96;
+    const FILM: u64 = 192;
+    let (tv, [both]) = Tv::open([("both", BESIDE + FILM)]).await;
+    tv.blobs.register_media_streams(Some(Player::of([Film {
+        blob: part(BESIDE, FILM),
+        ..plays(1, both, FILM, FILM)
+    }])));
+    tv.leave_free(900 * MIB);
+    play_until_trimmed(&tv.host, &tv.store, both, BESIDE + FILM).await;
+    let left = local_blocks(&tv.store, both, BESIDE + FILM).await;
+    assert!(left < BESIDE + FILM, "the film that plays is trimmed");
+    assert_eq!(
+        local_blocks(&tv.store, both, BESIDE).await,
+        BESIDE,
+        "the film beside it"
+    );
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(
+        local_blocks(&tv.store, both, BESIDE).await,
+        BESIDE,
+        "the film beside it, after a pass of the cache limit"
+    );
+    assert!(
+        local_blocks(&tv.store, both, BESIDE + FILM).await < left,
+        "the cache limit trims the film that plays"
+    );
+    tv.close().await;
+}
+
+/// Two films of one core are open, and only the second one is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cache_limit_trims_the_film_that_plays_not_one_that_is_only_open() {
+    const UNREAD: u64 = 96;
+    const FILM: u64 = 192;
+    let (tv, [both]) = Tv::open([("both", UNREAD + FILM)]).await;
+    let unread = Film {
+        position: None,
+        reading: false,
+        ..plays(1, both, UNREAD, 0)
+    };
+    let film = Film {
+        blob: part(UNREAD, FILM),
+        ..plays(2, both, FILM, FILM)
+    };
+    tv.blobs
+        .register_media_streams(Some(Player::of([unread, film])));
+    tv.leave_free(900 * MIB);
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(
+        local_blocks(&tv.store, both, UNREAD).await,
+        UNREAD,
+        "the film that is only open"
+    );
+    assert!(
+        local_blocks(&tv.store, both, UNREAD + FILM).await < UNREAD + FILM,
+        "the film that plays is trimmed"
+    );
+    tv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_counts_for_ten_minutes_not_for_ever() {
+    const BLOCKS: u64 = 128;
+    let (tv, [old, film]) = Tv::open([("old", BLOCKS), ("film", BLOCKS)]).await;
+    let player = Player::of([
+        plays(1, old, BLOCKS, BLOCKS),
+        plays(2, film, BLOCKS, BLOCKS),
+    ]);
+    tv.blobs.register_media_streams(Some(player.clone()));
+    player.close(old);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tv.host.0.now_ms.fetch_add(11 * 60_000, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Something other than a player reads the old film now.
+    tv.blobs.blob_core(&old).await.expect("old film");
+    let playing = db_bytes(tv.dir.path());
+    tv.leave_free(1900 * MIB);
+    player.close(film);
+    tv.shrinks(playing, 32 * MIB).await;
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        0,
+        "the film of the closed player goes"
+    );
+    assert_eq!(
+        local_blocks(&tv.store, old, BLOCKS).await,
+        BLOCKS,
+        "the film that is read now stays"
+    );
+    tv.close().await;
+}
+
+/// A node with one 24-block film, its cache limit under the film's size, and the film open.
+async fn node_playing(dir: &Path) -> (Arc<CoreNode>, Arc<MediaSessionManager>, [u8; 32], u64) {
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer = Corestore::open(writer_dir.path()).expect("writer store");
+    let store = open_disk_store(dir);
+    let film = replicate_readonly_core(&writer, &store, "film", &film_blocks(24)).await;
+    writer.close().await;
+    store.close().await;
+    std::fs::write(
+        dir.join("kept-copies.json"),
+        json!(["ef".repeat(32)]).to_string(),
+    )
+    .expect("saved list");
+    let node = create_node(json!({
+        "storage": dir, "bootstrap": ["127.0.0.1:9"], "worklet": true, "streamServer": false
+    }))
+    .await
+    .expect("node");
+    let media = Arc::new(MediaSessionManager::new());
+    media.set_node(Some(node.clone()));
+    let opened = media
+        .open(MediaOpenReq {
+            kind: "p2p".into(),
+            key: String::new(),
+            blobs: hex_encode(&film),
+            // 24 blocks from 0, 12 MiB from 0, as compact uints.
+            blob_spec: vec![0, 24, 0, 0xfe, 0, 0, 0xc0, 0].into(),
+            purpose: "play".into(),
+        })
+        .await
+        .expect("open the film");
+    node.set_cache_max_bytes(4.0 * MIB as f64).await;
+    (node, media, film, opened.handle)
+}
+
+/// A suspend ends the reads of a player that is still there: it reads on after the resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_is_not_a_close() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (node, media, film, _) = node_playing(dir.path()).await;
+    // `suspend_node` and `resume` in `app.rs`: the store first, then the streams.
+    node.store().suspend().await.expect("park the store");
+    node.suspend_blob_server().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    node.store().resume().await.expect("reopen the store");
+    node.resume_blob_server().await;
+    // Longer than a closed film is kept.
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    assert_eq!(
+        local_blocks(node.store(), film, 24).await,
+        24,
+        "the film waits for its player"
+    );
+    media.set_node(None);
+    node.close().await.expect("close node");
+}
+
+/// The player keeps its handle over a suspend, but it starts again after the resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_gives_the_player_its_time_to_settle_again() {
+    const BLOCKS: u64 = 192;
+    let (tv, [film]) = Tv::open([("film", BLOCKS)]).await;
+    let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
+    tv.blobs.register_media_streams(Some(player.clone()));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tv.host.0.now_ms.fetch_add(60_000, Ordering::Relaxed);
+    player.suspended.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tv.leave_free(900 * MIB);
+    player.suspended.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        local_blocks(&tv.store, film, BLOCKS).await,
+        BLOCKS,
+        "nothing goes right after the resume"
+    );
+    play_until_trimmed(&tv.host, &tv.store, film, BLOCKS).await;
+    assert!(
+        local_blocks(&tv.store, film, BLOCKS).await < BLOCKS,
+        "the film is trimmed later"
+    );
+    tv.close().await;
+}
+
+/// A seek overlaps the read before it. The player still needs what that read did not get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_player_is_where_its_earliest_open_read_is() {
+    const READ: u64 = 1;
+    const PING: u64 = 2;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (node, media, film, handle) = node_playing(dir.path()).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let mut router = CommandRouter::new();
+    {
+        let (media, gate) = (media.clone(), gate.clone());
+        router.on_request(READ, move |req| {
+            let (media, gate, event_tx) = (media.clone(), gate.clone(), event_tx.clone());
+            async move {
+                let first = u64::from(req.data()[0]);
+                let cancel = req.cancel_signal();
+                let out = req.create_response_stream().await.expect("response stream");
+                event_tx.send(first).expect("the test listens");
+                gate.acquire().await.expect("gate open").forget();
+                let read = MediaReadReq {
+                    handle,
+                    offset: first * BLOCK as u64,
+                    length: 0,
+                };
+                media.read_stream(read, out, cancel).await;
+                event_tx.send(100 + first).expect("the test listens");
+            }
+        });
+    }
+    router.on_request(PING, |req| async move {
+        req.reply(Bytes::new()).expect("pong");
+    });
+    let (to_server, server_in) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let (server_out, mut from_server) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let server = Rpc::from_channels(server_out, server_in, Arc::new(router), Options::default());
+    let send = |message| to_server.send(encode_frame(&message)).expect("send");
+    let request = |id, command, data: &'static [u8]| Message::Request {
+        id,
+        command,
+        stream: 0,
+        data: Some(Bytes::from_static(data)),
+    };
+
+    // The player holds back a read at block 4 before its first write.
+    send(request(1, READ, &[4]));
+    assert_eq!(events.recv().await, Some(4));
+    send(Message::Stream {
+        id: 1,
+        flags: STREAM_RESPONSE | STREAM_PAUSE,
+        error: None,
+        data: None,
+    });
+    send(request(2, PING, &[]));
+    let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let chunk = from_server.recv().await.expect("the server stays up");
+            for message in splitter.push(&chunk).expect("a whole frame") {
+                if matches!(message, Message::Response { id: 2, .. }) {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the pause landed");
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !media.stream_progress().contains_key(&film) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the read reached its first write");
+
+    // Its seek to block 8 reads to the end of the film.
+    send(request(3, READ, &[8]));
+    assert_eq!(events.recv().await, Some(8));
+    gate.add_permits(1);
+    let done = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
+    assert_eq!(done.expect("the seek is read"), Some(108));
+    let at = media.stream_progress()[&film];
+    assert!(at <= 5 * BLOCK as u64, "the player is counted at byte {at}");
+
+    drop(server);
+    media.set_node(None);
+    node.close().await.expect("close node");
 }
 
 #[tokio::test]

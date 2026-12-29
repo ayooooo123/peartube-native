@@ -1027,6 +1027,11 @@ impl CoreNode {
         self.blobs().register_media_streams(streams);
     }
 
+    /// `trackRead(hex)`: the core counts as read until the result is dropped.
+    pub fn track_read(&self, core_key_hex: &str) -> Option<Arc<()>> {
+        parse_hex32(core_key_hex).map(|key| self.blobs().track_read(key))
+    }
+
     /// `streamProgress()`: the furthest byte a live HTTP or media-session stream read of core
     /// `core_key_hex`, if one reads it.
     pub fn stream_progress(&self, core_key_hex: &str) -> Option<u64> {

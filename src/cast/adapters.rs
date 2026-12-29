@@ -372,6 +372,9 @@ impl CastPeer for NodePeer {
             .get_or_init(|| Arc::new(holders::LeftHolders::new(&self.node)));
         holders::join_holder(&self.node, left, key_hex, entry)
     }
+    fn track_read(&self, core_key_hex: &str) -> Option<Arc<()>> {
+        self.node.track_read(core_key_hex)
+    }
     fn stream_progress(&self, core_key_hex: &str) -> Option<u64> {
         self.node.stream_progress(core_key_hex)
     }

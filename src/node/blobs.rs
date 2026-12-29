@@ -42,6 +42,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use crate::cast::media::{SETTLING_MS, evict_plan, trim_every};
+use crate::cast::{DEFAULT_STREAM_BYTES_PER_SEC, STREAM_FLOOR_BYTES};
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
 use crate::node::api::{
@@ -483,6 +485,17 @@ pub trait ContentSwarm: Send + Sync {
     fn wake_lan_demand(&self) {}
 }
 
+/// One player's film: its part of the core, and the first byte the player still needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Film {
+    pub handle: u64,
+    pub key: [u8; 32],
+    pub blob: BlobId,
+    pub position: Option<u64>,
+    /// False for a handle that never read.
+    pub reading: bool,
+}
+
 /// The live HTTP range server's view of streams, for the cache ceiling.
 pub trait BlobStreams: Send + Sync {
     fn streaming_keys(&self) -> HashSet<[u8; 32]>;
@@ -495,6 +508,18 @@ pub trait BlobStreams: Send + Sync {
         self.abort_streams(None, None);
     }
     fn resume_streams(&self) {}
+    /// Every film open in the app, one per player.
+    fn films(&self) -> Vec<Film> {
+        Vec::new()
+    }
+    /// Films whose player closed since the last call.
+    fn take_closed(&self) -> HashSet<[u8; 32]> {
+        HashSet::new()
+    }
+    /// Whether the streams wait for [`Self::resume_streams`].
+    fn suspended(&self) -> bool {
+        false
+    }
 }
 
 struct ServerStreams(Arc<BlobServer>);
@@ -759,6 +784,10 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     player_active: AtomicBool,
     streams: Mutex<Option<Arc<dyn BlobStreams>>>,
     media_streams: Mutex<Option<Arc<dyn BlobStreams>>>,
+    /// Cores that a reader outside those two reads: a cast's own HTTP route.
+    open_reads: Mutex<HashMap<[u8; 32], Weak<()>>>,
+    /// Counts registrations, so the pass of an earlier one ends.
+    media_epoch: AtomicU64,
     gc_queue: tokio::sync::Mutex<()>,
     ceiling_pass: tokio::sync::Mutex<()>,
     lru_hydration: tokio::sync::Mutex<()>,
@@ -856,6 +885,8 @@ where
             player_active: AtomicBool::new(false),
             streams: Mutex::new(None),
             media_streams: Mutex::new(None),
+            open_reads: Mutex::new(HashMap::new()),
+            media_epoch: AtomicU64::new(0),
             gc_queue: tokio::sync::Mutex::new(()),
             ceiling_pass: tokio::sync::Mutex::new(()),
             lru_hydration: tokio::sync::Mutex::new(()),
@@ -3209,6 +3240,19 @@ where
 
     /// Drains spent blocks behind the playhead, oldest first, and reclaims the space once.
     pub async fn evict_behind(&self, key: &[u8; 32], blob: BlobId, opts: EvictOptions) -> u64 {
+        let film = self.films(key).into_iter().find(|f| f.position.is_some());
+        self.evict_behind_film(key, blob, opts, film.map(|film| film.handle))
+            .await
+    }
+
+    /// `film` is the handle of the player whose place `opts` holds, if it is one of the app.
+    async fn evict_behind_film(
+        &self,
+        key: &[u8; 32],
+        blob: BlobId,
+        opts: EvictOptions,
+        film: Option<u64>,
+    ) -> u64 {
         if blob.block_length <= 16
             || self.is_owned_blob(key)
             || !self.settle_kept().await
@@ -3220,7 +3264,17 @@ where
         let Some(session) = self.open_core(key).filter(|s| !s.is_closed()) else {
             return 0;
         };
-        if self.is_owned_blob(key) || self.is_held(key) || session.writable() {
+        // Asked again before each clear: a save or a second player may start in between, or the
+        // player may close.
+        let keeps_all = || {
+            film.is_some_and(|handle| !self.films(key).iter().any(|f| f.handle == handle))
+                || self.is_owned_blob(key)
+                || self.is_held(key)
+                || lock(&self.inner.pending_keep).contains(key)
+                || self.is_shared(key)
+                || session.writable()
+        };
+        if keeps_all() {
             return 0;
         }
         let bs = 4096.max(
@@ -3241,6 +3295,14 @@ where
                 .min(session.length())
                 .min(playhead.saturating_sub(keep_blocks)),
         );
+        // The player may have gone back since `playhead_byte`.
+        let is_needed = |end: u64| {
+            self.films(key).iter().any(|film| {
+                film.position.is_some_and(|at| {
+                    (film.blob.block_offset + at / bs).saturating_sub(keep_blocks) < end
+                })
+            })
+        };
         let mut cleared = 0u64;
         let mut cleared_ranges: Vec<(u64, u64, u64)> = Vec::new();
         let data_pointer = session.core().storage().data_pointer();
@@ -3272,12 +3334,13 @@ where
         let mut behind_range: Option<(u64, u64)> = None;
         while start < clear_to
             && !self.inner.host.closing()
+            && !keeps_all()
             && opts.max_bytes.is_none_or(|max| cleared * bs < max)
         {
             let end = clear_to.min(start + max_blocks);
             let blocks = session.count_local(start, end);
             if blocks > 0 {
-                if session.clear(start, end).await.is_err() {
+                if is_needed(end) || session.clear(start, end).await.is_err() {
                     break;
                 }
                 behind_range = Some(match behind_range {
@@ -3437,6 +3500,7 @@ where
         }
         if check_active
             && (self.combined_stream_state().1.contains(key)
+                || self.is_tracked(key)
                 || self.is_warming(key)
                 || self.open_core(key).is_some_and(|s| Self::has_reader(&s)))
         {
@@ -3537,8 +3601,17 @@ where
         total.saturating_add(self.held_total_bytes())
     }
 
-    /// Runs one ceiling pass; serialised, so two passes never fight over the same victims.
     pub async fn enforce_cache_ceiling(&self, keep_hex: Option<[u8; 32]>) -> CacheCeiling {
+        self.run_ceiling(keep_hex, &HashSet::new()).await
+    }
+
+    /// Runs one ceiling pass; serialised, so two passes never fight over the same victims. A film
+    /// in `closed` was read recently, but its player is gone.
+    async fn run_ceiling(
+        &self,
+        keep_hex: Option<[u8; 32]>,
+        closed: &HashSet<[u8; 32]>,
+    ) -> CacheCeiling {
         let _pass = self.inner.ceiling_pass.lock().await;
         let _ = self.hydrate_cached_lru().await;
         let _ = self.adopt_orphan_cores(false).await;
@@ -3552,26 +3625,24 @@ where
             };
         }
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
+        let free = self.inner.host.free_bytes().unwrap_or(u64::MAX);
+        if budget == 0 && free >= CACHE_DISK_RESERVE {
+            return CacheCeiling {
+                evicted: 0,
+                cached_bytes: total,
+            };
+        }
+        // Inside the reserve this is less than the cache holds, also when the cache is under budget.
+        let disk_limit = total
+            .saturating_add(free)
+            .saturating_sub(CACHE_DISK_RESERVE);
         let limit = if budget > 0 {
-            match self.cache_floor_bytes() {
-                Some(spare) => budget.min(total.saturating_add(spare)),
-                None => budget,
-            }
+            budget.min(disk_limit)
         } else {
-            match self.inner.host.free_bytes() {
-                Some(free) if free < CACHE_DISK_RESERVE => {
-                    total.saturating_sub(CACHE_DISK_RESERVE - free)
-                }
-                _ => {
-                    return CacheCeiling {
-                        evicted: 0,
-                        cached_bytes: total,
-                    };
-                }
-            }
+            disk_limit
         };
         let target = limit / 10 * 9;
-        let (progress, streaming) = self.combined_stream_state();
+        let streaming = self.combined_stream_state().1;
         let is_streaming = !streaming.is_empty();
         let disk_critical = self.disk_below_reserve();
         let protected = self.protected_blob_bytes();
@@ -3607,7 +3678,7 @@ where
             disk_excess = disk_after.saturating_sub(target);
         }
         let need_to_free = total.saturating_sub(target).max(disk_excess);
-        let playing = self.resolve_playing_key(keep_hex);
+        let playing = self.resolve_playing_key(keep_hex, closed);
         let pass_touch_seq = lock(&self.inner.ledger).next_use_seq;
         let victims = self.collect_ceiling_victims(playing, &streaming);
         let mut evicted = 0u64;
@@ -3637,7 +3708,6 @@ where
                 .trim_active_streams(
                     playing,
                     &streaming,
-                    &progress,
                     budget,
                     target,
                     need_to_free,
@@ -3667,7 +3737,11 @@ where
         }
     }
 
-    fn resolve_playing_key(&self, keep_hex: Option<[u8; 32]>) -> Option<[u8; 32]> {
+    fn resolve_playing_key(
+        &self,
+        keep_hex: Option<[u8; 32]>,
+        closed: &HashSet<[u8; 32]>,
+    ) -> Option<[u8; 32]> {
         if keep_hex.is_some() {
             return keep_hex;
         }
@@ -3679,7 +3753,7 @@ where
             ledger
                 .last_used
                 .iter()
-                .filter(|(key, _)| cores.map.contains_key(*key))
+                .filter(|(key, _)| cores.map.contains_key(*key) && !closed.contains(*key))
                 .max_by_key(|(_, (at, seq))| (*at, u64::MAX - *seq))
                 .map(|(key, (at, _))| (*key, *at))
         };
@@ -3730,7 +3804,6 @@ where
         &self,
         playing: Option<[u8; 32]>,
         streaming: &HashSet<[u8; 32]>,
-        progress: &HashMap<[u8; 32], u64>,
         budget: u64,
         target: u64,
         need_to_free: u64,
@@ -3770,20 +3843,32 @@ where
                 break;
             }
             let before = *total;
-            self.evict_behind(
+            // A core may hold several films: only the one that plays is trimmed, and none if all
+            // are only open.
+            let films = self.films(&key).into_iter();
+            let film = films.max_by_key(|film| film.position.is_some());
+            // Read now: a player may have closed since the pass began.
+            let progress = || self.combined_stream_state().0.get(&key).copied();
+            self.evict_behind_film(
                 &key,
-                BlobId {
-                    block_offset: 0,
-                    block_length: core.length(),
-                    byte_offset: 0,
-                    byte_length: core.byte_length(),
-                },
+                film.map_or_else(
+                    || BlobId {
+                        block_offset: 0,
+                        block_length: core.length(),
+                        byte_offset: 0,
+                        byte_length: core.byte_length(),
+                    },
+                    |film| film.blob,
+                ),
                 EvictOptions {
-                    playhead_byte: progress.get(&key).copied().unwrap_or(0),
+                    playhead_byte: film
+                        .map_or_else(progress, |film| film.position)
+                        .unwrap_or(0),
                     keep_behind_bytes: keep_behind,
                     keep_ahead_bytes: None,
                     max_bytes: Some(remaining),
                 },
+                film.map(|film| film.handle),
             )
             .await;
             *total = self.cached_total_bytes().await;
@@ -4760,17 +4845,20 @@ where
         } else {
             length.min(30 * BLOB_BLOCK_SIZE)
         };
-        if self.cache_room_bytes().await < need {
-            self.schedule_ceiling(None);
-            return Ok(());
-        }
         let Some(key) = parse_hex32(&entry.blobs) else {
             return Ok(());
         };
+        let owned = self.is_owned_blob(&key);
+        if self.cache_room_bytes().await < need {
+            if !owned {
+                self.touch_cached(Some(key));
+            }
+            self.schedule_ceiling(Some(key));
+            return Ok(());
+        }
         if entry.blob.block_length == 0 && entry.blob.byte_length == 0 {
             return Ok(());
         }
-        let owned = self.is_owned_blob(&key);
         let holds_all = self.holds_all(&key);
         self.inner.swarm.want(key, owned, holds_all);
         let core = self.blob_core(&key).await?;
@@ -4880,7 +4968,133 @@ where
     /// Registers direct HRPC media sessions so the cache ceiling protects open sessions and
     /// `clear_cache` / `stop_server` aborts them alongside HTTP streams.
     pub fn register_media_streams(&self, streams: Option<Arc<dyn BlobStreams>>) {
-        *lock(&self.inner.media_streams) = streams;
+        *lock(&self.inner.media_streams) = streams.clone();
+        let epoch = self.inner.media_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(streams) = streams {
+            tokio::spawn(Self::tend_media_streams(
+                Arc::downgrade(&self.inner),
+                streams,
+                epoch,
+            ));
+        }
+    }
+
+    /// `trackRead(hex)`: the core counts as read until the result is dropped.
+    pub fn track_read(&self, key: [u8; 32]) -> Arc<()> {
+        let mut reads = lock(&self.inner.open_reads);
+        reads.retain(|_, read| read.strong_count() > 0);
+        let read = reads.get(&key).and_then(Weak::upgrade).unwrap_or_default();
+        reads.insert(key, Arc::downgrade(&read));
+        read
+    }
+
+    fn is_tracked(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.open_reads)
+            .get(key)
+            .is_some_and(|read| read.strong_count() > 0)
+    }
+
+    /// The players of one core that are open in the app.
+    fn films(&self, key: &[u8; 32]) -> Vec<Film> {
+        let streams = lock(&self.inner.media_streams).clone();
+        let films = streams.map_or_else(Vec::new, |streams| streams.films());
+        films.into_iter().filter(|film| film.key == *key).collect()
+    }
+
+    /// Two players of one core, in the app, over the blob server or as a cast, can be far apart:
+    /// nothing is trimmed then. All HTTP requests of one route are one player.
+    fn is_shared(&self, key: &[u8; 32]) -> bool {
+        let films = self.films(key).iter().filter(|f| f.reading).count();
+        let server = lock(&self.inner.streams).clone();
+        let served = server.is_some_and(|server| server.streaming_keys().contains(key));
+        films + usize::from(served) + usize::from(self.is_tracked(key)) > 1
+    }
+
+    /// The cache rules for films that play inside the app, once a second and also while they are
+    /// paused: an open film is trimmed as a cast is, and a film whose player closed is plain cache
+    /// 40 s later, so that a second Play still finds it.
+    async fn tend_media_streams(
+        inner: Weak<Inner<C, S, H>>,
+        streams: Arc<dyn BlobStreams>,
+        epoch: u64,
+    ) {
+        // Per open player: when it was first seen, and its film last trimmed.
+        let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
+        // Per film whose player closed: when its last reader left, `None` while there is one.
+        let mut closed: HashMap<[u8; 32], Option<u64>> = HashMap::new();
+        // The closed films that are plain cache now.
+        let mut plain: HashSet<[u8; 32]> = HashSet::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(inner) = inner.upgrade() else { return };
+            let blobs = Self::from_inner(inner);
+            if blobs.inner.host.closing()
+                || blobs.inner.media_epoch.load(Ordering::Relaxed) != epoch
+            {
+                return;
+            }
+            // The store is parked, and each player settles again after the resume.
+            if streams.suspended() {
+                open.clear();
+                continue;
+            }
+            let before = std::mem::take(&mut plain);
+            let now = blobs.inner.host.now_ms();
+            closed.extend(streams.take_closed().into_iter().map(|key| (key, None)));
+            let read = blobs.combined_stream_state().1;
+            closed.retain(|key, at| {
+                if read.contains(key) || blobs.is_tracked(key) {
+                    *at = None;
+                    return true;
+                }
+                let age = now.saturating_sub(*at.get_or_insert(now));
+                if age >= RECENT_WINDOW_MS && before.contains(key) {
+                    return false;
+                }
+                if age >= 2 * SETTLING_MS {
+                    plain.insert(*key);
+                }
+                true
+            });
+            if !plain.is_subset(&before) {
+                blobs.run_ceiling(None, &plain).await;
+            }
+            let films = streams.films();
+            open.retain(|handle, _| films.iter().any(|film| film.handle == *handle));
+            for Film {
+                handle,
+                key,
+                blob,
+                position,
+                ..
+            } in films
+            {
+                let now = blobs.inner.host.now_ms();
+                let (opened_at, trimmed_at) = open.entry(handle).or_insert((now, now));
+                let since = |at: u64| Duration::from_millis(now.saturating_sub(at));
+                let free = blobs.inner.host.free_bytes().unwrap_or(u64::MAX);
+                let settling = since(*opened_at) < Duration::from_millis(SETTLING_MS);
+                if (settling && free >= STREAM_FLOOR_BYTES) || since(*trimmed_at) < trim_every(free)
+                {
+                    continue;
+                }
+                let Some(plan) = position
+                    .and_then(|at| evict_plan(free, DEFAULT_STREAM_BYTES_PER_SEC as f64, at))
+                else {
+                    continue;
+                };
+                *trimmed_at = now;
+                let opts = EvictOptions {
+                    playhead_byte: plan.playhead_byte,
+                    keep_behind_bytes: plan.keep_behind_bytes,
+                    keep_ahead_bytes: plan.keep_ahead_bytes,
+                    max_bytes: Some(plan.max_bytes),
+                };
+                blobs
+                    .evict_behind_film(&key, blob, opts, Some(handle))
+                    .await;
+            }
+        }
     }
 
     /// Resolves a P2P blob key for direct HRPC `MediaSession` playback (encryption key lookup,

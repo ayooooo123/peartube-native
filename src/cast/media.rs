@@ -490,6 +490,7 @@ fn reserve_window(
 struct ReaderLease<'a> {
     media: &'a Media,
     id: u64,
+    _read: Option<Arc<()>>,
     bag: RequestBag,
 }
 
@@ -498,6 +499,10 @@ impl<'a> ReaderLease<'a> {
         Self {
             media,
             id: media.register_reader(start),
+            _read: media
+                .peer
+                .as_ref()
+                .and_then(|peer| peer.track_read(&media.core_key_hex)),
             bag: RequestBag::new(),
         }
     }
@@ -578,13 +583,16 @@ pub fn evict_plan(free: u64, rate: f64, playhead_byte: u64) -> Option<EvictOptio
 }
 
 /// A tight disk trims every three seconds instead of every fifteen.
-pub fn trim_due(free: u64, last_evict_at: Instant) -> bool {
-    let every = if free < STREAM_RESERVE_BYTES {
+pub fn trim_every(free: u64) -> Duration {
+    if free < STREAM_RESERVE_BYTES {
         Duration::from_millis(3_000)
     } else {
         Duration::from_millis(EVICT_EVERY_MS)
-    };
-    last_evict_at.elapsed() >= every
+    }
+}
+
+pub fn trim_due(free: u64, last_evict_at: Instant) -> bool {
+    last_evict_at.elapsed() >= trim_every(free)
 }
 
 fn partial_headers(
@@ -1014,6 +1022,7 @@ mod tests {
     struct BudgetPeer {
         cache_bytes: u64,
         budget: Arc<tokio::sync::Semaphore>,
+        read: Arc<()>,
     }
 
     impl CastPeer for BudgetPeer {
@@ -1022,6 +1031,9 @@ mod tests {
         }
         fn memory_window_budget(&self) -> Option<Arc<tokio::sync::Semaphore>> {
             Some(self.budget.clone())
+        }
+        fn track_read(&self, _core_key_hex: &str) -> Option<Arc<()>> {
+            Some(self.read.clone())
         }
         fn peer_key(&self) -> String {
             String::new()
@@ -1108,6 +1120,7 @@ mod tests {
         Arc::new(BudgetPeer {
             cache_bytes,
             budget: Arc::new(tokio::sync::Semaphore::new((cache_bytes * 3 / 4) as usize)),
+            read: Arc::new(()),
         })
     }
 
@@ -1127,6 +1140,21 @@ mod tests {
             }),
             Some(peer),
         )
+    }
+
+    /// The node counts a cast's requests as reads of the film, and the earlier one is its place.
+    #[tokio::test]
+    async fn the_node_knows_a_film_is_cast_until_its_last_request_ends() {
+        let peers = peers(1).await;
+        let peer = budget_peer();
+        let media = budget_media(peers.reader.clone(), peer.clone());
+        let late = ReaderLease::new(&media, 900);
+        let early = ReaderLease::new(&media, 100);
+        assert_eq!(media.lead_byte(&Map::new(), None), 100);
+        drop(late);
+        assert!(Arc::strong_count(&peer.read) > 1, "one request is open");
+        drop(early);
+        assert_eq!(Arc::strong_count(&peer.read), 1, "no request is open");
     }
 
     /// The budget the stream's window holds, in blocks.

@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::ipc_schema::peartube_ipc::{MediaOpenReq, MediaOpenRes, MediaReadReq};
 use crate::node::Node;
-use crate::node::blobs::BlobStreams;
+use crate::node::blobs::{BlobStreams, Film};
 use crate::node::core::CoreNode;
 use crate::protocol::{hex_decode, is_hex64, is_media_file, media_format};
 
@@ -296,10 +296,13 @@ struct OpenSession {
     key: [u8; 32],
     session: Session,
     blob: BlobId,
+    /// The byte this player last read.
+    last_byte: Mutex<Option<u64>>,
     window_bytes: u64,
     probe: bool,
     next_bag_id: AtomicU64,
-    active_bags: Mutex<HashMap<u64, RequestBag>>,
+    /// The open reads, and the byte each has reached.
+    active_bags: Mutex<HashMap<u64, (RequestBag, Arc<AtomicU64>)>>,
 }
 
 struct BagGuard {
@@ -314,9 +317,9 @@ impl Drop for BagGuard {
 }
 
 impl OpenSession {
-    fn register_bag(self: &Arc<Self>, bag: RequestBag) -> BagGuard {
+    fn register_bag(self: &Arc<Self>, bag: RequestBag, position: Arc<AtomicU64>) -> BagGuard {
         let id = self.next_bag_id.fetch_add(1, Ordering::Relaxed);
-        lock(&self.active_bags).insert(id, bag);
+        lock(&self.active_bags).insert(id, (bag, position));
         BagGuard {
             session: Arc::clone(self),
             id,
@@ -326,7 +329,7 @@ impl OpenSession {
     fn stop_reads(&self, reason: &'static str) {
         let bags: Vec<RequestBag> = lock(&self.active_bags)
             .drain()
-            .map(|(_, bag)| bag)
+            .map(|(_, (bag, _))| bag)
             .collect();
         for bag in bags {
             bag.destroy(reason);
@@ -337,6 +340,20 @@ impl OpenSession {
         self.stop_reads("session closed");
         self.session.close();
     }
+
+    fn film(&self, handle: u64) -> Film {
+        let reads = lock(&self.active_bags);
+        let last_byte = *lock(&self.last_byte);
+        // A seek can overlap the read before it: the earlier one counts.
+        let open = reads.values().map(|(_, at)| at.load(Ordering::Relaxed));
+        Film {
+            handle,
+            key: self.key,
+            blob: self.blob,
+            position: last_byte.map(|at| open.fold(at, u64::min)),
+            reading: last_byte.is_some() || !reads.is_empty(),
+        }
+    }
 }
 
 /// Manages open direct-IPC media sessions for a running `CoreNode`.
@@ -344,7 +361,8 @@ pub struct MediaSessionManager {
     node: Mutex<Option<Arc<CoreNode>>>,
     next_handle: AtomicU64,
     sessions: Mutex<HashMap<u64, Arc<OpenSession>>>,
-    progress: Mutex<HashMap<[u8; 32], u64>>,
+    /// Films whose player closed since the last `take_closed`.
+    closed: Mutex<HashSet<[u8; 32]>>,
     /// `createStallGuard({ stallMs })`, shared by every read so a peer's reset budget holds.
     stall: Arc<StallGuard>,
     /// `suspended`: reads fail with `MEDIA_SUSPENDED` while it is true.
@@ -363,7 +381,7 @@ impl MediaSessionManager {
             node: Mutex::new(None),
             next_handle: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
-            progress: Mutex::new(HashMap::new()),
+            closed: Mutex::new(HashSet::new()),
             stall: StallGuard::new(stall::STALL_MS),
             suspended: tokio::sync::watch::Sender::new(false),
         }
@@ -394,6 +412,7 @@ impl MediaSessionManager {
             old.register_media_streams(None);
         }
         self.abort_all(None, None);
+        lock(&self.closed).clear();
         if let Some(next) = node {
             next.register_media_streams(Some(Arc::clone(self) as Arc<dyn BlobStreams>));
         }
@@ -482,6 +501,7 @@ impl MediaSessionManager {
             key: active_key,
             session,
             blob,
+            last_byte: Mutex::new(None),
             window_bytes: node.media_window_bytes(),
             probe,
             next_bag_id: AtomicU64::new(1),
@@ -532,7 +552,8 @@ impl MediaSessionManager {
         }
 
         let bag = RequestBag::new();
-        let _bag_guard = rec.register_bag(bag.clone());
+        let position = Arc::new(AtomicU64::new(req.offset));
+        let _bag_guard = rec.register_bag(bag.clone(), Arc::clone(&position));
         let core = rec.session.core().clone();
         let local_blob = rec.session.writable()
             || (rec.blob.block_length > 0
@@ -557,7 +578,6 @@ impl MediaSessionManager {
 
         // A read that waits on the network gets a stall watch from its first network wait, the
         // seeks of a non-uniform blob included; a fully local blob needs none.
-        let position = Arc::new(AtomicU64::new(req.offset));
         let net = lock(&self.node).as_ref().map(|node| node.net());
         let stall = match net {
             Some(net) if !local_blob => Some(StallTask::start(
@@ -640,7 +660,7 @@ impl MediaSessionManager {
             // sequential playback (and tracks backward seeks accurately instead of pinning at EOF).
             if !rec.probe && (served >= 256 * 1024 || total < 2 * 1024 * 1024) {
                 let end_pos = req.offset.saturating_add(served);
-                lock(&self.progress).insert(rec.key, end_pos);
+                *lock(&rec.last_byte) = Some(end_pos);
             }
 
             // A player that holds the read back is no network stall.
@@ -679,17 +699,15 @@ impl MediaSessionManager {
     }
 
     pub fn close(&self, handle: u64) -> bool {
-        let (rec, clear_key, now_idle) = {
+        let (rec, now_idle) = {
             let mut sessions = lock(&self.sessions);
             let Some(rec) = sessions.remove(&handle) else {
                 return false;
             };
-            let still_open = sessions.values().any(|s| s.key == rec.key);
-            let clear_key = if still_open { None } else { Some(rec.key) };
-            (rec, clear_key, sessions.is_empty())
+            (rec, sessions.is_empty())
         };
-        if let Some(key) = clear_key {
-            lock(&self.progress).remove(&key);
+        if !rec.probe {
+            lock(&self.closed).insert(rec.key);
         }
         rec.cancel_all();
         if now_idle && let Some(node) = lock(&self.node).clone() {
@@ -699,7 +717,7 @@ impl MediaSessionManager {
     }
 
     pub fn abort_all(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
-        let (targets, clear_keys, now_idle): (Vec<Arc<OpenSession>>, Vec<[u8; 32]>, bool) = {
+        let (targets, now_idle): (Vec<Arc<OpenSession>>, bool) = {
             let mut map = lock(&self.sessions);
             let mut drop_ids = Vec::new();
             for (&handle, rec) in map.iter() {
@@ -715,22 +733,13 @@ impl MediaSessionManager {
                 .into_iter()
                 .filter_map(|id| map.remove(&id))
                 .collect();
-            let remaining: HashSet<[u8; 32]> = map.values().map(|s| s.key).collect();
-            let clear_keys: Vec<[u8; 32]> = targets
-                .iter()
-                .map(|s| s.key)
-                .filter(|k| !remaining.contains(k))
-                .collect();
             let now_idle = !targets.is_empty() && map.is_empty();
-            (targets, clear_keys, now_idle)
+            (targets, now_idle)
         };
-        if !clear_keys.is_empty() {
-            let mut progress = lock(&self.progress);
-            for key in clear_keys {
-                progress.remove(&key);
-            }
-        }
         for rec in targets {
+            if !rec.probe {
+                lock(&self.closed).insert(rec.key);
+            }
             rec.cancel_all();
         }
         if now_idle && let Some(node) = lock(&self.node).clone() {
@@ -755,7 +764,25 @@ impl BlobStreams for MediaSessionManager {
     }
 
     fn stream_progress(&self) -> HashMap<[u8; 32], u64> {
-        lock(&self.progress).clone()
+        let mut progress = HashMap::new();
+        for film in self.films() {
+            if let Some(at) = film.position {
+                let furthest = progress.entry(film.key).or_insert(at);
+                *furthest = at.max(*furthest);
+            }
+        }
+        progress
+    }
+
+    fn films(&self) -> Vec<Film> {
+        lock(&self.sessions)
+            .iter()
+            .map(|(&handle, s)| s.film(handle))
+            .collect()
+    }
+
+    fn take_closed(&self) -> HashSet<[u8; 32]> {
+        std::mem::take(&mut *lock(&self.closed))
     }
 
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
@@ -772,6 +799,10 @@ impl BlobStreams for MediaSessionManager {
 
     fn resume_streams(&self) {
         self.resume();
+    }
+
+    fn suspended(&self) -> bool {
+        self.is_suspended()
     }
 }
 
@@ -852,6 +883,7 @@ mod tests {
                         byte_offset: 0,
                         byte_length: blocks * BLOCK_BYTES as u64,
                     },
+                    last_byte: Mutex::new(None),
                     window_bytes: 0,
                     probe: false,
                     next_bag_id: AtomicU64::new(1),
@@ -1006,6 +1038,7 @@ mod tests {
             done.expect("the held-back read ends on suspend"),
             Some("done")
         );
+        assert!(film.served().is_some(), "the player keeps its place");
         let error = player
             .frame(|msg| match msg {
                 Message::Stream {
