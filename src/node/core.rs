@@ -485,9 +485,12 @@ impl BlobHost for Host {
     }
 
     fn free_bytes(&self) -> Option<u64> {
-        self.0
-            .upgrade()
-            .and_then(|shared| crate::cast::disk::free_disk_bytes(shared.storage.path()))
+        let shared = self.0.upgrade()?;
+        #[cfg(test)]
+        if let Some(bytes) = *shared.test_free_bytes.lock().unwrap() {
+            return Some(bytes);
+        }
+        crate::cast::disk::free_disk_bytes(shared.storage.path())
     }
 
     fn flush(&self) -> super::blobs::SendFuture<'_, ()> {
@@ -628,6 +631,8 @@ fn dir_bytes(path: &Path) -> u64 {
 
 /// The node's storage and the late-bound halves of its graph.
 pub struct Shared {
+    #[cfg(test)]
+    test_free_bytes: Mutex<Option<u64>>,
     pub storage: Storage,
     pub local_db: Arc<LocalDb>,
     pub opts: Value,
@@ -946,6 +951,11 @@ impl CoreNode {
     /// The swarm, the connection set and the traffic sample.
     pub fn net(&self) -> Arc<Network> {
         self.inner.net.get().cloned().expect("network open")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_free_bytes(&self, bytes: u64) {
+        *self.inner.test_free_bytes.lock().unwrap() = Some(bytes);
     }
 
     /// The node's storage directory (beside `corestore/`).
@@ -1669,6 +1679,8 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
         .parse()
         .map_err(|_| NodeError("invalid stream host".into()))?;
     let shared: Arc<Shared> = Arc::new_cyclic(|_weak| Shared {
+        #[cfg(test)]
+        test_free_bytes: Mutex::new(None),
         storage,
         local_db,
         opts: options.clone(),

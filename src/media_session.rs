@@ -1012,6 +1012,146 @@ mod tests {
         }
     }
 
+    // The peer stays reachable: only the disk guard can keep block 1 off this node.
+    async fn reserve_reader(
+        pins: &str,
+    ) -> (tempfile::TempDir, Arc<CoreNode>, hypercore::Core, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pins.json"), pins).unwrap();
+        let node = crate::node::core::create_node(serde_json::json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true,
+            "streamServer": false
+        }))
+        .await
+        .unwrap();
+        node.set_test_free_bytes(4 << 30);
+        let source = corestore::Corestore::open(&dir.path().join("source")).unwrap();
+        let writer = source
+            .get(corestore::GetOptions::name("film"))
+            .await
+            .unwrap();
+        writer
+            .append(&[vec![7; BLOCK_BYTES], vec![8; BLOCK_BYTES]])
+            .await
+            .unwrap();
+        let reader = node.blobs().blob_core(writer.key()).await.unwrap();
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let info = |is_initiator| protomux::StreamInfo {
+            is_initiator,
+            handshake_hash: Some([7; 64]),
+            remote_public_key: None,
+        };
+        let a = protomux::Mux::new(ar, aw, info(true));
+        let b = protomux::Mux::new(br, bw, info(false));
+        writer.core().replicate(&a);
+        reader.core().replicate(&b);
+        tokio::time::timeout(Duration::from_secs(10), reader.get(0, Default::default()))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!reader.has(1));
+        (dir, node, reader.core().clone(), writer)
+    }
+
+    #[tokio::test]
+    async fn downloads_reserve_media_stops_at_the_gap_and_keeps_local_playback() {
+        for broken in [true, false] {
+            let (_dir, node, reader, _writer) =
+                reserve_reader(if broken { "[" } else { "[]" }).await;
+            let media = Arc::new(MediaSessionManager::new());
+            media.set_node(Some(node.clone()));
+            let request = || MediaOpenReq {
+                kind: "p2p".into(),
+                key: String::new(),
+                blobs: hex_lower(reader.key()),
+                blob_spec: vec![0, 2, 0, 0xfe, 0, 0, 2, 0].into(),
+                purpose: "play".into(),
+            };
+            assert_eq!(media.open(request()).await.unwrap().handle, HANDLE);
+            node.set_test_free_bytes(1 << 30);
+            let mut player = Player::connect(&media);
+            let read = player.read_all(1).await;
+            if broken {
+                assert!(read.is_err());
+                assert_eq!(read.unwrap_err().code, "507");
+                assert!(!reader.has(1));
+                media.set_node(None);
+                let retry = Arc::new(MediaSessionManager::new());
+                retry.set_node(Some(node.clone()));
+                retry.open(request()).await.unwrap();
+                let mut player = Player::connect(&retry);
+                assert_eq!(player.read_all(2).await.unwrap_err().code, "507");
+                assert!(!reader.has(1));
+                node.set_test_free_bytes(4 << 30);
+                reader.get(1, Default::default()).await.unwrap().unwrap();
+                node.set_test_free_bytes(1 << 30);
+                assert_eq!(player.read_all(3).await.unwrap(), 2 * BLOCK_BYTES as u64);
+                retry.set_node(None);
+            } else {
+                assert_eq!(read.unwrap(), 2 * BLOCK_BYTES as u64);
+                media.set_node(None);
+            }
+            node.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_reserve_cast_stops_at_the_gap_and_keeps_local_playback() {
+        use crate::cast::adapters::NodePeer;
+        use crate::cast::media::{Media, windowed_response};
+        use http_body_util::BodyExt;
+        for broken in [true, false] {
+            let (_dir, node, reader, _writer) =
+                reserve_reader(if broken { "[" } else { "[]" }).await;
+            let media = Arc::new(Media::new(
+                "stream".into(),
+                serde_json::json!({}),
+                String::new(),
+                Some(reader.clone()),
+                hex_lower(reader.key()),
+                Some(BlobId {
+                    block_offset: 0,
+                    block_length: 2,
+                    byte_offset: 0,
+                    byte_length: 2 * BLOCK_BYTES as u64,
+                }),
+                Some(Arc::new(NodePeer::new(node.clone()))),
+            ));
+            let response = || windowed_response(media.clone(), None, false).into_body();
+            let mut body = response();
+            node.set_test_free_bytes(1 << 30);
+            assert_eq!(
+                body.frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap()
+                    .len(),
+                BLOCK_BYTES
+            );
+            let next = body.frame().await.unwrap();
+            if broken {
+                assert!(next.is_err());
+                assert!(next.unwrap_err().to_string().contains("507"));
+                assert!(response().collect().await.is_err());
+                assert!(!reader.has(1));
+                assert_eq!(media.window_range(), None);
+                node.set_test_free_bytes(4 << 30);
+                reader.get(1, Default::default()).await.unwrap().unwrap();
+                node.set_test_free_bytes(1 << 30);
+                assert_eq!(
+                    response().collect().await.unwrap().to_bytes().len(),
+                    2 * BLOCK_BYTES
+                );
+            } else {
+                assert_eq!(next.unwrap().into_data().unwrap().len(), BLOCK_BYTES);
+            }
+            node.close().await.unwrap();
+        }
+    }
+
     /// JS `suspend()` ends every read: one the player holds back with `PAUSE` ends with
     /// `MEDIA_SUSPENDED` too, instead of waiting for a resume a suspended player never sends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

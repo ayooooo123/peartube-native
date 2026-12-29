@@ -2500,7 +2500,11 @@ async fn downloads_unreadable_refuses_eviction_then_recovers_pin_only_film() {
     blobs.enforce_cache_ceiling(None).await;
     assert!(!blobs.is_pinned_blob(&film));
     assert_eq!(local_blocks(&store, stream, 1).await, 1);
-    blobs.host().0.now_ms.fetch_add(60_000, Ordering::Relaxed);
+    // A wall-clock correction cannot hold off automatic recovery past one minute.
+    blobs.host().0.now_ms.fetch_sub(120_000, Ordering::Relaxed);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
     blobs.enforce_cache_ceiling(None).await;
     assert!(blobs.is_pinned_blob(&film));
     assert!(!blobs.is_kept(&film));
