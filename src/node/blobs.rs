@@ -387,6 +387,7 @@ struct PinRecord {
 #[derive(Default)]
 struct PinState {
     read_error: Option<StateReadError>,
+    retry_read_at_ms: u64,
     damaged: Vec<Value>,
     by_key: HashMap<String, PinRecord>,
     by_blob: HashMap<[u8; 32], HashSet<String>>,
@@ -396,6 +397,10 @@ struct PinState {
 }
 
 impl PinState {
+    fn complete(&self) -> bool {
+        self.read_error.is_none() && self.damaged.is_empty()
+    }
+
     fn index(&mut self, key: &str, blob_key: [u8; 32]) {
         self.by_blob
             .entry(blob_key)
@@ -1085,8 +1090,8 @@ where
         }
     }
 
-    async fn settle_kept(&self) -> bool {
-        if !self.check_downloads().unwrap_or(false) {
+    async fn settle_kept(&self, manual: bool) -> bool {
+        if !self.check_downloads(manual).unwrap_or(false) {
             return false;
         }
         if lock(&self.inner.kept).known {
@@ -1134,6 +1139,7 @@ where
         let rows = match rows {
             Ok(rows) => rows,
             Err(err) => {
+                pins.retry_read_at_ms = self.inner.host.now_ms().saturating_add(60_000);
                 pins.read_error = Some(err);
                 return;
             }
@@ -1156,10 +1162,14 @@ where
     }
 
     /// A read error blocks edits. Individual broken rows allow edits but not deletion of blocks.
-    fn check_downloads(&self) -> Result<bool, CodedError> {
+    fn check_downloads(&self, manual: bool) -> Result<bool, CodedError> {
         let mut pins = lock(&self.inner.pins);
         let retry = matches!(pins.read_error, Some(StateReadError::Unreadable { .. }));
         if retry {
+            // Frequent automatic trims wait a minute. A user action can recover immediately.
+            if !manual && self.inner.host.now_ms() < pins.retry_read_at_ms {
+                return Ok(false);
+            }
             self.load_pins(&mut pins);
         }
         if pins.read_error.is_some() {
@@ -1169,7 +1179,7 @@ where
                 status: 503,
             });
         }
-        let complete = pins.damaged.is_empty();
+        let complete = pins.complete();
         drop(pins);
         if retry {
             let blobs = self.clone();
@@ -1432,7 +1442,7 @@ where
         if key.is_empty() {
             return Err(CodedError::new("key required"));
         }
-        self.check_downloads()?;
+        self.check_downloads(true)?;
         if !on {
             let prev = lock(&self.inner.pins).by_key.get(key).cloned();
             let Some(prev) = prev else {
@@ -3298,7 +3308,7 @@ where
     ) -> u64 {
         if blob.block_length <= 16
             || self.is_owned_blob(key)
-            || !self.settle_kept().await
+            || !self.settle_kept(false).await
             || self.is_held(key)
         {
             return 0;
@@ -3430,7 +3440,9 @@ where
     pub async fn cache_room_bytes(&self) -> u64 {
         let floor = self.cache_floor_bytes().unwrap_or(u64::MAX);
         let limit = self.cache_max_bytes();
-        if floor == 0 || limit == 0 {
+        // An incomplete list counts downloads as cache, but cleanup cannot free them.
+        // Use the in-memory state on the playback path and always keep the disk reserve.
+        if floor == 0 || limit == 0 || !lock(&self.inner.pins).complete() {
             return floor;
         }
         floor.min(limit.saturating_sub(self.cached_total_bytes().await))
@@ -3514,7 +3526,7 @@ where
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
             || self.is_owned_blob(key)
-            || !self.settle_kept().await
+            || !self.settle_kept(false).await
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
@@ -3658,7 +3670,7 @@ where
         let _pass = self.inner.ceiling_pass.lock().await;
         let _ = self.hydrate_cached_lru().await;
         let _ = self.adopt_orphan_cores(false).await;
-        let known = self.settle_kept().await;
+        let known = self.settle_kept(false).await;
         let budget = self.cache_max_bytes();
         let mut total = self.cached_total_bytes().await;
         if !known {
@@ -4007,7 +4019,7 @@ where
         key: Option<&str>,
         keep_blobs_hex: Option<[u8; 32]>,
     ) -> Result<CacheCleared, BlobsError> {
-        if !self.settle_kept().await {
+        if !self.settle_kept(true).await {
             return Err(BlobsError::KeptUnknown);
         }
         if let Some(key) = key {

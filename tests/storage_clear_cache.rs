@@ -2495,6 +2495,12 @@ async fn downloads_unreadable_refuses_eviction_then_recovers_pin_only_film() {
             .to_string(),
     )
     .unwrap();
+    // Playback consults memory only, and repeated automatic passes back off for a minute.
+    assert!(blobs.cache_room_bytes().await >= BLOCK as u64);
+    blobs.enforce_cache_ceiling(None).await;
+    assert!(!blobs.is_pinned_blob(&film));
+    assert_eq!(local_blocks(&store, stream, 1).await, 1);
+    blobs.host().0.now_ms.fetch_add(60_000, Ordering::Relaxed);
     blobs.enforce_cache_ceiling(None).await;
     assert!(blobs.is_pinned_blob(&film));
     assert!(!blobs.is_kept(&film));
