@@ -5011,8 +5011,8 @@ where
     }
 
     /// The cache rules for films that play inside the app, once a second and also while they are
-    /// paused: an open film is trimmed as a cast is, and a film whose player closed is soon plain
-    /// cache. It waits 20 s, and 20 s more if anything touched it since, so a second Play finds it.
+    /// paused: an open film is trimmed as a cast is, and a film whose player closed is plain cache
+    /// 40 s later, so that a second Play still finds it.
     async fn tend_media_streams(
         inner: Weak<Inner<C, S, H>>,
         streams: Arc<dyn BlobStreams>,
@@ -5047,14 +5047,11 @@ where
                     *at = None;
                     return true;
                 }
-                let at = *at.get_or_insert(now);
-                let age = now.saturating_sub(at);
+                let age = now.saturating_sub(*at.get_or_insert(now));
                 if age >= RECENT_WINDOW_MS && before.contains(key) {
                     return false;
                 }
-                let used = lock(&blobs.inner.ledger).last_used.get(key).copied();
-                let touched = used.is_some_and(|(used, _)| used > at);
-                if age >= SETTLING_MS * if touched { 2 } else { 1 } {
+                if age >= 2 * SETTLING_MS {
                     plain.insert(*key);
                 }
                 true
