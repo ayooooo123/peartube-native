@@ -323,14 +323,18 @@ impl OpenSession {
         }
     }
 
-    fn cancel_all(&self) {
+    fn stop_reads(&self, reason: &'static str) {
         let bags: Vec<RequestBag> = lock(&self.active_bags)
             .drain()
             .map(|(_, bag)| bag)
             .collect();
         for bag in bags {
-            bag.destroy("session closed");
+            bag.destroy(reason);
         }
+    }
+
+    fn cancel_all(&self) {
+        self.stop_reads("session closed");
         self.session.close();
     }
 }
@@ -366,11 +370,14 @@ impl MediaSessionManager {
     }
 
     /// `suspend()`: in-flight and new reads fail with `MEDIA_SUSPENDED` instead of ending as a
-    /// clean EOF of a truncated read. The flag is set before the sessions close, so a read sees
-    /// it first.
+    /// clean EOF of a truncated read. The flag is set before the reads stop, so a read sees it
+    /// first. The handles stay open: the player reads on with them after [`Self::resume`].
     pub fn suspend(&self) {
         self.suspended.send_replace(true);
-        self.abort_all(None, None);
+        let open: Vec<Arc<OpenSession>> = lock(&self.sessions).values().cloned().collect();
+        for rec in open {
+            rec.stop_reads("media suspended");
+        }
     }
 
     pub fn resume(&self) {
@@ -661,6 +668,10 @@ impl MediaSessionManager {
                     return;
                 }
             }
+            // Local blocks and an unpaused write never wait, and a task woken from here runs on
+            // this worker only once this read lets go of it. Without this the RPC writer starves:
+            // the player gets no byte, sends no `PAUSE`, and the film piles up in memory.
+            tokio::task::yield_now().await;
             if let Some(stall) = &stall {
                 stall.resume();
             }
@@ -772,21 +783,22 @@ fn hex_lower(key: &[u8; 32]) -> String {
 mod tests {
     use super::*;
     use bare_rpc::{
-        CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, Rpc, STREAM_ERROR,
-        STREAM_PAUSE, STREAM_RESPONSE, encode_frame,
+        CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, Rpc, STREAM_DATA,
+        STREAM_END, STREAM_ERROR, STREAM_PAUSE, STREAM_RESPONSE, encode_frame,
     };
     use tokio::sync::{Semaphore, mpsc};
 
     const READ: u64 = 1;
     const PING: u64 = 2;
+    const PING_ID: u64 = 1000;
+    const HANDLE: u64 = 1;
     const BLOCK_BYTES: usize = 64 * 1024;
-    const BLOCKS: u64 = 8;
 
     /// Reads the server's frames until `wanted` picks one.
     async fn next_frame<T>(
         frames: &mut mpsc::UnboundedReceiver<Bytes>,
         splitter: &mut FrameSplitter,
-        wanted: impl Fn(Message) -> Option<T>,
+        mut wanted: impl FnMut(Message) -> Option<T>,
     ) -> T {
         loop {
             let chunk = frames.recv().await.expect("the server stays up");
@@ -798,134 +810,270 @@ mod tests {
         }
     }
 
+    /// A node with a film of local blocks, open as media handle `HANDLE`.
+    struct Film {
+        _dir: tempfile::TempDir,
+        node: Arc<CoreNode>,
+        media: Arc<MediaSessionManager>,
+        key: [u8; 32],
+    }
+
+    impl Film {
+        async fn open(blocks: u64) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let node = crate::node::core::create_node(serde_json::json!({
+                "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+            }))
+            .await
+            .expect("node");
+            let film = node
+                .store()
+                .get(corestore::GetOptions::name("media-fixture"))
+                .await
+                .expect("film core");
+            let mut left = blocks;
+            while left > 0 {
+                let batch = left.min(64);
+                let data: Vec<Vec<u8>> = (0..batch).map(|_| vec![7u8; BLOCK_BYTES]).collect();
+                film.append(&data).await.expect("append the film");
+                left -= batch;
+            }
+            let key = *film.key();
+            let media = Arc::new(MediaSessionManager::new());
+            media.set_node(Some(node.clone()));
+            lock(&media.sessions).insert(
+                HANDLE,
+                Arc::new(OpenSession {
+                    key,
+                    session: film,
+                    blob: BlobId {
+                        block_offset: 0,
+                        block_length: blocks,
+                        byte_offset: 0,
+                        byte_length: blocks * BLOCK_BYTES as u64,
+                    },
+                    window_bytes: 0,
+                    probe: false,
+                    next_bag_id: AtomicU64::new(1),
+                    active_bags: Mutex::new(HashMap::new()),
+                }),
+            );
+            Self {
+                _dir: dir,
+                node,
+                media,
+                key,
+            }
+        }
+
+        /// The byte the read has reached, once it has one.
+        fn served(&self) -> Option<u64> {
+            self.media.stream_progress().get(&self.key).copied()
+        }
+    }
+
+    /// A player's connection to the engine. Each read waits for a permit of `gate`.
+    struct Player {
+        _server: Rpc,
+        to_server: mpsc::UnboundedSender<Bytes>,
+        from_server: mpsc::UnboundedReceiver<Bytes>,
+        splitter: FrameSplitter,
+        gate: Arc<Semaphore>,
+        events: mpsc::UnboundedReceiver<&'static str>,
+    }
+
+    impl Player {
+        fn connect(media: &Arc<MediaSessionManager>) -> Self {
+            let gate = Arc::new(Semaphore::new(0));
+            let (event_tx, events) = mpsc::unbounded_channel::<&'static str>();
+            let mut router = CommandRouter::new();
+            {
+                let media = media.clone();
+                let gate = gate.clone();
+                router.on_request(READ, move |req| {
+                    let media = media.clone();
+                    let gate = gate.clone();
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let cancel = req.cancel_signal();
+                        let out = req.create_response_stream().await.expect("response stream");
+                        event_tx.send("opened").expect("the test listens");
+                        gate.acquire().await.expect("gate open").forget();
+                        let read = MediaReadReq {
+                            handle: HANDLE,
+                            offset: 0,
+                            length: 0,
+                        };
+                        media.read_stream(read, out, cancel).await;
+                        let _ = event_tx.send("done");
+                    }
+                });
+            }
+            router.on_request(PING, |req| async move {
+                req.reply(Bytes::new()).expect("pong");
+            });
+            let (to_server, server_in) = mpsc::unbounded_channel::<Bytes>();
+            let (server_out, from_server) = mpsc::unbounded_channel::<Bytes>();
+            let router = Arc::new(router);
+            Self {
+                _server: Rpc::from_channels(server_out, server_in, router, Options::default()),
+                to_server,
+                from_server,
+                splitter: FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE),
+                gate,
+                events,
+            }
+        }
+
+        fn request(&self, id: u64, command: u64) {
+            self.to_server
+                .send(encode_frame(&Message::Request {
+                    id,
+                    command,
+                    stream: 0,
+                    data: Some(Bytes::new()),
+                }))
+                .expect("the server listens");
+        }
+
+        async fn frame<T>(&mut self, wanted: impl FnMut(Message) -> Option<T>) -> T {
+            next_frame(&mut self.from_server, &mut self.splitter, wanted).await
+        }
+
+        /// Holds read `id` back. The server handles frames in order: its answer to the ping
+        /// comes after the pause.
+        async fn pause(&mut self, id: u64) {
+            self.to_server
+                .send(encode_frame(&Message::Stream {
+                    id,
+                    flags: STREAM_RESPONSE | STREAM_PAUSE,
+                    error: None,
+                    data: None,
+                }))
+                .expect("pause");
+            self.request(PING_ID, PING);
+            self.frame(|msg| matches!(msg, Message::Response { id: PING_ID, .. }).then_some(()))
+                .await;
+        }
+
+        /// Reads the film from its start: the bytes up to its end, or the error it stopped with.
+        async fn read_all(&mut self, id: u64) -> Result<u64, bare_rpc::RemoteError> {
+            self.request(id, READ);
+            self.gate.add_permits(1);
+            let mut got = 0u64;
+            self.frame(|msg| match msg {
+                Message::Stream {
+                    id: of,
+                    flags,
+                    error,
+                    data,
+                } if of == id => {
+                    got += data.map_or(0, |data| data.len() as u64);
+                    if let Some(error) = error {
+                        return Some(Err(error));
+                    }
+                    (flags & STREAM_END != 0).then_some(Ok(got))
+                }
+                _ => None,
+            })
+            .await
+        }
+    }
+
     /// JS `suspend()` ends every read: one the player holds back with `PAUSE` ends with
     /// `MEDIA_SUSPENDED` too, instead of waiting for a resume a suspended player never sends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_suspend_ends_a_read_the_player_holds_back() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let node = crate::node::core::create_node(serde_json::json!({
-            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
-        }))
-        .await
-        .expect("node");
-        let film = node
-            .store()
-            .get(corestore::GetOptions::name("media-fixture"))
-            .await
-            .expect("film core");
-        let blocks: Vec<Vec<u8>> = (0..BLOCKS).map(|_| vec![7u8; BLOCK_BYTES]).collect();
-        film.append(&blocks).await.expect("append the film");
-        let key = *film.key();
-        let media = Arc::new(MediaSessionManager::new());
-        let handle = 1;
-        lock(&media.sessions).insert(
-            handle,
-            Arc::new(OpenSession {
-                key,
-                session: film,
-                blob: BlobId {
-                    block_offset: 0,
-                    block_length: BLOCKS,
-                    byte_offset: 0,
-                    byte_length: BLOCKS * 64 * 1024,
-                },
-                window_bytes: 0,
-                probe: false,
-                next_bag_id: AtomicU64::new(1),
-                active_bags: Mutex::new(HashMap::new()),
-            }),
-        );
-
+        let film = Film::open(8).await;
+        let mut player = Player::connect(&film.media);
         // The read starts only once the player's `PAUSE` landed, so its first write waits.
-        let gate = Arc::new(Semaphore::new(0));
-        let (event_tx, mut events) = mpsc::unbounded_channel::<&'static str>();
-        let mut router = CommandRouter::new();
-        {
-            let media = media.clone();
-            let gate = gate.clone();
-            router.on_request(READ, move |req| {
-                let media = media.clone();
-                let gate = gate.clone();
-                let event_tx = event_tx.clone();
-                async move {
-                    let cancel = req.cancel_signal();
-                    let out = req.create_response_stream().await.expect("response stream");
-                    event_tx.send("opened").expect("the test listens");
-                    let _permit = gate.acquire().await.expect("gate open");
-                    let read = MediaReadReq {
-                        handle,
-                        offset: 0,
-                        length: 0,
-                    };
-                    media.read_stream(read, out, cancel).await;
-                    event_tx.send("done").expect("the test listens");
-                }
-            });
-        }
-        router.on_request(PING, |req| async move {
-            req.reply(Bytes::new()).expect("pong");
-        });
-        let (to_server, server_in) = mpsc::unbounded_channel::<Bytes>();
-        let (server_out, mut from_server) = mpsc::unbounded_channel::<Bytes>();
-        let server =
-            Rpc::from_channels(server_out, server_in, Arc::new(router), Options::default());
-        let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
-
-        let request = |id, command| {
-            encode_frame(&Message::Request {
-                id,
-                command,
-                stream: 0,
-                data: Some(Bytes::new()),
-            })
-        };
-        to_server.send(request(1, READ)).expect("read request");
-        assert_eq!(events.recv().await, Some("opened"));
-        to_server
-            .send(encode_frame(&Message::Stream {
-                id: 1,
-                flags: STREAM_RESPONSE | STREAM_PAUSE,
-                error: None,
-                data: None,
-            }))
-            .expect("pause");
-        // The server handles frames in order: its answer to the ping comes after the pause.
-        to_server.send(request(2, PING)).expect("ping");
-        next_frame(&mut from_server, &mut splitter, |msg| {
-            matches!(msg, Message::Response { id: 2, .. }).then_some(())
-        })
-        .await;
-        gate.add_permits(1);
+        player.request(1, READ);
+        assert_eq!(player.events.recv().await, Some("opened"));
+        player.pause(1).await;
+        player.gate.add_permits(1);
         // The read tracks its first block just before it writes it.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !media.stream_progress().contains_key(&key) {
+            while film.served().is_none() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the read reached its first write");
 
-        media.suspend();
-        let done = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        film.media.suspend();
+        let done = tokio::time::timeout(Duration::from_secs(5), player.events.recv()).await;
         assert_eq!(
             done.expect("the held-back read ends on suspend"),
             Some("done")
         );
-        let error = next_frame(&mut from_server, &mut splitter, |msg| match msg {
-            Message::Stream {
-                id: 1,
-                flags,
-                error,
-                ..
-            } if flags & STREAM_ERROR != 0 => Some(error),
-            _ => None,
-        })
-        .await;
+        let error = player
+            .frame(|msg| match msg {
+                Message::Stream {
+                    id: 1,
+                    flags,
+                    error,
+                    ..
+                } if flags & STREAM_ERROR != 0 => Some(error),
+                _ => None,
+            })
+            .await;
         assert_eq!(
             error.map(|error| error.code),
             Some(MEDIA_SUSPENDED.to_owned())
         );
-        drop(server);
-        node.close().await.expect("close node");
+        film.node.close().await.expect("close node");
+    }
+
+    /// JS `suspend()` ends the reads and keeps the handles: a player that comes back from the
+    /// home screen reads on with the handle it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_media_handle_survives_a_suspend_and_resume() {
+        let film = Film::open(8).await;
+        let mut player = Player::connect(&film.media);
+        // `suspend_node` and `resume` in `app.rs`: the store first, then the streams.
+        film.node.store().suspend().await.expect("park the store");
+        film.node.suspend_blob_server().await;
+        let suspended = player.read_all(1).await;
+        assert_eq!(
+            suspended.map_err(|error| error.code),
+            Err(MEDIA_SUSPENDED.to_owned())
+        );
+
+        film.node.store().resume().await.expect("reopen the store");
+        film.node.resume_blob_server().await;
+        let resumed = player.read_all(2).await;
+        assert_eq!(
+            resumed.map_err(|error| error.message),
+            Ok(8 * BLOCK_BYTES as u64)
+        );
+        film.node.close().await.expect("close node");
+    }
+
+    /// The film is on disk, so no read of it waits on the network. The player must still get its
+    /// first bytes, and its `PAUSE` must stop the read, long before the film is all in memory.
+    /// Four workers, as in `backend::runtime`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_of_local_blocks_stops_when_the_player_holds_it_back() {
+        const FILM_BLOCKS: u64 = 1024;
+        let film = Film::open(FILM_BLOCKS).await;
+        let mut player = Player::connect(&film.media);
+        player.request(1, READ);
+        player.gate.add_permits(1);
+        player
+            .frame(|msg| match msg {
+                Message::Stream { id: 1, flags, .. } => (flags & STREAM_DATA != 0).then_some(()),
+                _ => None,
+            })
+            .await;
+        player.pause(1).await;
+
+        // The read notes its progress from 256 KiB on: none means it stopped before that.
+        let served = film.served().unwrap_or(0);
+        let total = FILM_BLOCKS * BLOCK_BYTES as u64;
+        assert!(
+            served < total / 2,
+            "{served} of {total} bytes were queued for a player that held the read back"
+        );
+        film.node.close().await.expect("close node");
     }
 }
