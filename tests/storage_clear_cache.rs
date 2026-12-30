@@ -1972,7 +1972,7 @@ async fn a_trim_stops_when_its_player_closes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cache_limit_forgets_the_place_of_a_player_that_closed() {
     const BLOCKS: u64 = 192;
-    let (tv, [film, other]) = Tv::open([("film", BLOCKS), ("other", 24)]).await;
+    let (tv, [other, film]) = Tv::open([("other", 24), ("film", BLOCKS)]).await;
     let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
     // Read from the disk: a film that is open here is not cleared.
     let (store, disc) = (tv.store.clone(), tv.blobs.blob_disc(&other));
