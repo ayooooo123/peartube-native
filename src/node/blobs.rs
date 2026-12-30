@@ -5952,6 +5952,77 @@ async fn stalled_pin_waits_for_the_retry_timer() {
         .expect("stalled pin retries before timeout");
 }
 
+/// The ledger as `Blobs::open` leaves it: only what `cache-lru.json` lists, in this order.
+#[cfg(test)]
+fn restart_ledger(
+    dir: &std::path::Path,
+    node: &crate::node::core::CoreNode,
+    list: &[([u8; 32], u64)],
+) {
+    let list: Map<String, Value> = list.iter().map(|(key, at)| (hex(key), json!(at))).collect();
+    std::fs::write(dir.join("cache-lru.json"), Value::Object(list).to_string())
+        .expect("write recency list");
+    let blobs = node.blobs();
+    {
+        let mut ledger = lock(&blobs.inner.ledger);
+        ledger.last_used.clear();
+        ledger.next_use_seq = 0;
+    }
+    blobs.load_lru();
+}
+
+/// `blob_core` lists a film as open before it touches it, so a cache pass can meet films that only
+/// `cache-lru.json` knows. Their times count, not their order in that file.
+#[cfg(test)]
+#[tokio::test]
+async fn films_not_touched_since_the_start_rank_by_time() {
+    let (dir, node, source, writer, _reader) = connected_pin_reader(1).await;
+    let other = source
+        .get(StoreGetOptions::name("other"))
+        .await
+        .expect("open other writer");
+    let (later, earlier) = (*writer.key(), *other.key());
+    let blobs = node.blobs();
+    blobs.blob_core(&earlier).await.expect("open other film");
+    let now = blobs.inner.host.now_ms();
+    restart_ledger(
+        dir.path(),
+        &node,
+        &[(later, now - 1_000), (earlier, now - 60_000)],
+    );
+    assert_eq!(
+        blobs.resolve_playing_key(None, &HashSet::new()),
+        Some(later),
+        "the film used last is protected"
+    );
+    // A touch in this run counts more than any time in the file.
+    blobs.touch_cached(Some(earlier));
+    assert_eq!(
+        blobs.resolve_playing_key(None, &HashSet::new()),
+        Some(earlier),
+        "the film opened now is protected"
+    );
+    node.close().await.expect("close node");
+}
+
+/// The first touch of a run can come after its first cache pass began.
+#[cfg(test)]
+#[tokio::test]
+async fn the_first_pass_spares_a_film_opened_while_it_runs() {
+    let (dir, node, _source, writer, _reader) = connected_pin_reader(1).await;
+    let film = *writer.key();
+    let blobs = node.blobs();
+    restart_ledger(dir.path(), &node, &[]);
+    let pass = lock(&blobs.inner.ledger).next_use_seq;
+    blobs.touch_cached(Some(film));
+    let (freed, _) = blobs.clear_blob_hex_guarded(&film, None, false, pass).await;
+    assert_eq!(freed, 0, "a film opened after the pass began stays");
+    let pass = lock(&blobs.inner.ledger).next_use_seq;
+    let (freed, _) = blobs.clear_blob_hex_guarded(&film, None, false, pass).await;
+    assert!(freed > 0, "a film opened before the pass goes");
+    node.close().await.expect("close node");
+}
+
 #[cfg(test)]
 mod ranges_known_tests {
     use super::ranges_known;
