@@ -2076,6 +2076,8 @@ async fn a_film_opened_while_a_cache_pass_chooses_keeps_its_blocks() {
     const BLOCKS: u64 = 48;
     let (tv, [starts, plays]) = Tv::open([("starts", BLOCKS), ("plays", BLOCKS)]).await;
     tv.leave_free(1900 * MIB);
+    // The first pass of a start looks for unlisted films, and that reads the clock earlier.
+    tv.blobs.adopt_orphan_cores(false).await;
     let (blobs, runtime) = (tv.blobs.clone(), tokio::runtime::Handle::current());
     *tv.host.0.at_clock.lock().unwrap() = Some(Box::new(move || {
         tokio::task::block_in_place(|| runtime.block_on(blobs.blob_core(&starts)))
