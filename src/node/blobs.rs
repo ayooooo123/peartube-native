@@ -3777,8 +3777,9 @@ where
             disk_excess = disk_after.saturating_sub(target);
         }
         let need_to_free = total.saturating_sub(target).max(disk_excess);
-        let playing = self.resolve_playing_key(keep_hex, closed);
+        // First: a film that another thread opens after this line is newer than the pass, so the pass spares it.
         let pass_touch_seq = lock(&self.inner.ledger).next_use_seq;
+        let playing = self.resolve_playing_key(keep_hex, closed);
         let victims = self.collect_ceiling_victims(playing, &streaming);
         let mut evicted = 0u64;
         let mut evicted_ranges: Vec<(u64, u64, u64)> = Vec::new();
