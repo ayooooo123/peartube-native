@@ -2044,6 +2044,23 @@ async fn a_closed_film_is_kept_for_a_second_play() {
     tv.close().await;
 }
 
+/// The film opened last is the one that plays, also when both were opened in one millisecond.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_film_takes_its_place_when_both_open_in_one_millisecond() {
+    const BLOCKS: u64 = 48;
+    // The test clock stands still here, so both films have the same time.
+    let (tv, [film, next]) = Tv::open([("film", BLOCKS), ("next", BLOCKS)]).await;
+    let player = tv.play_and_close(film, BLOCKS);
+    tv.blobs.blob_core(&next).await.expect("open the next film");
+    let plays_next = plays(2, next, BLOCKS, BLOCKS);
+    player.films.lock().unwrap().push(plays_next);
+    tv.leave_free(1900 * MIB);
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(tv.on_disk(film), 0, "the closed film makes room");
+    assert!(tv.on_disk(next) > 0, "the film that plays");
+    tv.close().await;
+}
+
 /// The player closes between the two looks a cache pass takes at it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_player_that_closes_during_a_cache_pass_is_not_missed() {
