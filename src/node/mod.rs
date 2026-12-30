@@ -300,6 +300,7 @@ pub trait Node: Send + Sync + 'static {
                 seal_public_key: String::new(),
                 slots: Vec::new(),
                 pending_count: 0,
+                seed_on_disk: false,
             }
         }
     }

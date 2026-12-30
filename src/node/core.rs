@@ -3994,6 +3994,7 @@ impl Node for CoreNode {
                     seal_public_key: String::new(),
                     slots: Vec::new(),
                     pending_count: 0,
+                    seed_on_disk: false,
                 };
             };
             let st = identity.lock_vault();

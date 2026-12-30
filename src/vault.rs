@@ -16,6 +16,7 @@ use xsalsa20poly1305::{Nonce, XSalsa20Poly1305};
 use zeroize::Zeroize;
 
 use crate::app_settings::{js_number, js_string_or_empty};
+use crate::external::store::{StateReadError, WriteError, write_json_state_read_back};
 use crate::mnemonic::{seal_for_public_key, unseal_with_keypair};
 use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64, is_hex144};
 use crate::storage_format::{VAULT_PAYLOAD_FIELDS, unknown_fields};
@@ -41,6 +42,12 @@ impl VaultError {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+}
+
+impl From<WriteError> for VaultError {
+    fn from(failure: WriteError) -> Self {
+        Self::new(failure.error.message())
     }
 }
 
@@ -361,6 +368,9 @@ pub struct VaultStatus {
     pub seal_public_key: String,
     pub slots: Vec<PublicVaultSlot>,
     pub pending_count: usize,
+    /// `identity.json` still holds a readable seed beside the vault, or the write that empties it
+    /// is not surely on disk. Only [`crate::identity::Identity`] knows; it is false here.
+    pub seed_on_disk: bool,
 }
 
 /// `setupVault()` reply shape.
@@ -369,6 +379,9 @@ pub struct VaultStatus {
 pub struct VaultSetupResult {
     pub vmk_hex: String,
     pub status: VaultStatus,
+    /// The vault is in place, but a power cut can still undo it.
+    #[serde(skip)]
+    pub flush_error: Option<VaultError>,
 }
 
 /// `unlockVault()` reply shape.
@@ -699,26 +712,28 @@ impl VaultManager {
         }
     }
 
-    fn save_envelope(&mut self, next: VaultEnvelope) -> Result<(), VaultError> {
-        let mut text =
-            serde_json::to_string_pretty(&next).map_err(|e| VaultError::new(e.to_string()))?;
+    /// The old file can hold the only copy of the seed, so a new one must open, and read back as
+    /// written, before it takes its place.
+    fn save_envelope(&mut self, next: VaultEnvelope) -> Result<(), WriteError> {
+        let mut text = serde_json::to_string_pretty(&next)
+            .map_err(|e| StateReadError::Unreadable { source: e.into() })?;
         text.push('\n');
-        crate::external::store::write_json_state(&self.vault_file, text.as_bytes())
-            .map_err(|error| VaultError::new(error.message()))?;
-        self.envelope = Some(next);
-        Ok(())
-    }
-
-    /// Saves the vault that setup made and proves that the file itself opens: the caller empties
-    /// the readable seed next.
-    fn save_and_reopen(&mut self, next: VaultEnvelope, key: &[u8; 32]) -> Result<(), VaultError> {
-        self.save_envelope(next)?;
-        self.load_envelope();
-        self.envelope
-            .as_ref()
-            .and_then(|env| decrypt_vault_payload(&env.nonce, &env.ct, key))
-            .map(|_| ())
-            .ok_or_else(|| VaultError::new("The new vault.enc does not open, so setup stopped"))
+        let opens = self
+            .vmk
+            .is_some_and(|vmk| decrypt_vault_payload(&next.nonce, &next.ct, &vmk).is_some());
+        if !opens {
+            let source = std::io::Error::other("the new vault.enc does not open");
+            return Err(StateReadError::Unreadable { source }.into());
+        }
+        let saved = write_json_state_read_back(&self.vault_file, text.as_bytes());
+        let in_place = match &saved {
+            Ok(()) => true,
+            Err(failure) => failure.replaced,
+        };
+        if in_place {
+            self.envelope = Some(next);
+        }
+        saved
     }
 
     fn set_vmk(&mut self, key: [u8; 32]) {
@@ -767,6 +782,7 @@ impl VaultManager {
                 seal_public_key: env.seal_public_key.clone(),
                 slots: env.slots.iter().map(PublicVaultSlot::from).collect(),
                 pending_count: self.pending_count(),
+                seed_on_disk: false,
             },
             None => VaultStatus {
                 configured: false,
@@ -776,13 +792,14 @@ impl VaultManager {
                 seal_public_key: String::new(),
                 slots: Vec::new(),
                 pending_count: self.pending_count(),
+                seed_on_disk: false,
             },
         }
     }
 
     /// Makes the vault. One that is there keeps its key, which other sealed files and unlock slots
     /// need: a setup with the same key (a retry) saves the payload and adds a new slot, any other
-    /// setup fails.
+    /// setup fails. Once the new `vault.enc` is in place setup has succeeded.
     pub fn setup(
         &mut self,
         payload: &Value,
@@ -811,18 +828,27 @@ impl VaultManager {
             }
             let (nonce, ct) =
                 encrypt_vault_payload(&with_extras(payload, &self.payload_extras), &key_buf, None)?;
+            let record = slot
+                .map(|opts| build_slot_record(&key_buf, opts))
+                .transpose()?;
+            let wrapped = record.as_ref().is_some_and(|r| r.wrapped_vmk.is_some());
+            if clean_vmk.is_empty() && !wrapped {
+                return Err(VaultError::new(
+                    "A vault needs a key or an unlock slot that can open it",
+                ));
+            }
             let mut slots = before
                 .as_ref()
                 .map(|env| env.slots.clone())
                 .unwrap_or_default();
-            if let Some(opts) = slot {
-                let record = build_slot_record(&key_buf, opts)?;
+            if let Some(record) = record {
+                slots.retain(|s| s.id != record.id);
                 // A slot without a wrapped key only names the holder of the vault key: a retry
                 // does not name it twice.
                 let named = slots
                     .iter()
                     .any(|s| s.kind == record.kind && s.wrapped_vmk.is_none());
-                if record.wrapped_vmk.is_some() || !named {
+                if wrapped || !named {
                     slots.push(record);
                 }
             }
@@ -837,18 +863,23 @@ impl VaultManager {
                 ct,
                 slots,
             };
-            if let Err(error) = self.save_and_reopen(next, &key_buf) {
-                // The seed is still readable, and the next start must not find half a vault.
-                if before.is_none() {
-                    fs::remove_file(&self.vault_file).ok();
-                }
-                self.envelope = before;
-                return Err(error);
+            if before.is_none() {
+                self.set_vmk(key_buf);
             }
-            self.set_vmk(key_buf);
+            let flush_error = match self.save_envelope(next) {
+                Ok(()) => None,
+                Err(failure) if failure.replaced => Some(VaultError::from(failure)),
+                Err(failure) => {
+                    if before.is_none() {
+                        self.lock();
+                    }
+                    return Err(VaultError::from(failure));
+                }
+            };
             Ok(VaultSetupResult {
                 vmk_hex: hex_encode(&key_buf),
                 status: self.status(),
+                flush_error,
             })
         })();
         key_buf.zeroize();

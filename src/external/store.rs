@@ -1609,19 +1609,77 @@ pub(crate) fn write_json_state_mode(
     bytes: &[u8],
     mode: Option<u32>,
 ) -> Result<(), StateReadError> {
+    write_state(path, bytes, mode, false).map_err(|failure| failure.error)
+}
+
+/// [`write_json_state`], but the new file must read back as written before it replaces the old one.
+pub(crate) fn write_json_state_read_back(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
+    write_state(path, bytes, Some(0o600), true)
+}
+
+/// `restoreStateFile`: puts a private state file back as a snapshot saw it: its bytes, whatever
+/// they are, or no file.
+pub(crate) fn restore_state_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), StateReadError> {
+    if let Some(bytes) = bytes {
+        return replace_file(path, bytes, Some(0o600), false).map_err(|failure| failure.error);
+    }
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StateReadError::unreadable(e)),
+        _ => sync_parent_dir(parent_dir(path)).map_err(StateReadError::unreadable),
+    }
+}
+
+/// Why a state file was not written. With `replaced` the new file is in place all the same, and
+/// only the flush of its folder failed: a power cut can still undo it.
+pub(crate) struct WriteError {
+    pub(crate) error: StateReadError,
+    pub(crate) replaced: bool,
+}
+
+impl From<StateReadError> for WriteError {
+    fn from(error: StateReadError) -> Self {
+        Self {
+            error,
+            replaced: false,
+        }
+    }
+}
+
+fn write_state(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    read_back: bool,
+) -> Result<(), WriteError> {
+    guard_state_write(path)?;
+    replace_file(path, bytes, mode, read_back)?;
+    recover_path(path);
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Replaces a file: a flushed sibling temp file, an atomic rename, a flushed folder.
+fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    read_back: bool,
+) -> Result<(), WriteError> {
     #[cfg(not(unix))]
     let _ = mode;
-    guard_state_write(path)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_dir(path);
     fs::create_dir_all(parent).map_err(StateReadError::unreadable)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp_os);
 
+    let mut replaced = false;
     let write = (|| -> std::io::Result<()> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -1646,18 +1704,29 @@ pub(crate) fn write_json_state_mode(
                 fs::Permissions::from_mode(mode),
             ))?;
         }
+        if read_back {
+            if fs::read(&tmp)? != bytes {
+                return Err(std::io::Error::other(
+                    "the new file does not read back as written",
+                ));
+            }
+            #[cfg(test)]
+            write_steps::done("read back", path)?;
+        }
         fs::rename(&tmp, path)?;
+        replaced = true;
         #[cfg(test)]
         write_steps::done("rename", path)?;
         sync_parent_dir(parent)
     })();
 
-    if let Err(e) = write {
+    write.map_err(|e| {
         fs::remove_file(&tmp).ok();
-        return Err(StateReadError::unreadable(e));
-    }
-    recover_path(path);
-    Ok(())
+        WriteError {
+            error: StateReadError::unreadable(e),
+            replaced,
+        }
+    })
 }
 
 /// Shows a test each step of [`write_json_state`] on its thread. The test can look at the disk

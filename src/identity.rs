@@ -242,6 +242,8 @@ pub struct Identity<C: Channel> {
     extra_fields: Map<String, Value>,
     guest: bool,
     dirty: bool,
+    /// `identity.json` holds a readable seed, or the write that empties it is not surely on disk.
+    seed_readable: bool,
 }
 
 impl<C: Channel> Drop for Identity<C> {
@@ -264,6 +266,7 @@ pub struct SeedSwitch {
     seed_hex: String,
     founded: String,
     former_founded: Vec<String>,
+    seed_readable: bool,
 }
 
 impl SeedSwitch {
@@ -304,16 +307,8 @@ fn locked_error() -> IdentityError {
 
 /// Puts a file back as a snapshot saw it: its bytes, or no file.
 fn restore_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), IdentityError> {
-    match bytes {
-        Some(bytes) => crate::external::store::write_json_state(path, bytes)
-            .map_err(|error| IdentityError::new(error.message())),
-        None => match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(IdentityError::new(e.to_string()))
-            }
-            _ => Ok(()),
-        },
-    }
+    crate::external::store::restore_state_file(path, bytes)
+        .map_err(|error| IdentityError::new(error.message()))
 }
 
 /// A file's bytes, or `None` when there is no file.
@@ -570,6 +565,9 @@ impl<C: Channel> Identity<C> {
             }
         }
 
+        let mut readable = parse_optional_seed_from_json(&saved, false)?;
+        let seed_readable = !readable.is_empty();
+        readable.zeroize();
         let option_seed = ctx.master_seed.filter(|seed| !seed.is_empty());
         let option_phrase = ctx.mnemonic.filter(|phrase| !phrase.is_empty());
         let has_opt = option_seed.is_some() || option_phrase.is_some();
@@ -584,8 +582,9 @@ impl<C: Channel> Identity<C> {
                         current_seed_hex = vault_seed(&mut vault_mgr, &unlocked)?;
                         vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
                         load_access_map(&mut access_keys, unlocked.get("accessKeys"));
-                        // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
-                        if unlocked.get("mnemonic").is_some_and(js_truthy) {
+                        // Auto-migrate legacy vault payloads that still contained plaintext
+                        // `mnemonic`, and empty a readable seed.
+                        if unlocked.get("mnemonic").is_some_and(js_truthy) || seed_readable {
                             dirty = true;
                         }
                     }
@@ -641,6 +640,9 @@ impl<C: Channel> Identity<C> {
                 || (saved.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty());
         }
         mark_storage_format(&ctx.storage, folder_format)?;
+        if vault_mgr.is_locked() && seed_readable {
+            eprintln!("identity.json still holds a readable seed; the next unlock checks it");
+        }
 
         Ok(Self {
             channel: ctx.channel,
@@ -655,6 +657,7 @@ impl<C: Channel> Identity<C> {
             extra_fields,
             guest: ctx.guest,
             dirty,
+            seed_readable,
         })
     }
 
@@ -727,7 +730,9 @@ impl<C: Channel> Identity<C> {
     }
 
     pub fn vault_status(&self) -> VaultStatus {
-        self.vault_mgr.status()
+        let mut status = self.vault_mgr.status();
+        status.seed_on_disk = status.configured && self.seed_readable;
+        status
     }
 
     /// The saved subscriber epoch keys, keyed `channel:epoch` in insertion order.
@@ -736,17 +741,18 @@ impl<C: Channel> Identity<C> {
     }
 
     fn write_plaintext_identity(
-        &self,
-        master_seed: &str,
-        founded: &str,
-        access_keys: &Map<String, Value>,
+        &mut self,
+        master_seed: String,
+        access_keys: Map<String, Value>,
     ) -> Result<(), IdentityError> {
+        let readable = !master_seed.is_empty();
+        self.seed_readable |= readable;
         let mut payload = Map::new();
+        payload.insert("masterSeed".to_owned(), Value::String(master_seed));
         payload.insert(
-            "masterSeed".to_owned(),
-            Value::String(master_seed.to_owned()),
+            "founded".to_owned(),
+            Value::String(self.founded_key.clone()),
         );
-        payload.insert("founded".to_owned(), Value::String(founded.to_owned()));
         payload.insert(
             "formerFounded".to_owned(),
             Value::Array(
@@ -756,14 +762,42 @@ impl<C: Channel> Identity<C> {
                     .collect(),
             ),
         );
-        payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
+        payload.insert("accessKeys".to_owned(), Value::Object(access_keys));
         payload.extend(self.extra_fields.clone());
         let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
         text.push('\n');
         crate::external::store::write_json_state(&self.file, text.as_bytes())
-            .map_err(|error| IdentityError::new(error.message()))
+            .map_err(|error| IdentityError::new(error.message()))?;
+        self.seed_readable = readable;
+        Ok(())
+    }
+
+    /// `emptyReadableSeed`: empties the readable seed that the open vault holds too. Another seed
+    /// has no other copy, so it stays.
+    fn empty_readable_seed(&mut self) -> Result<(), IdentityError> {
+        let mut seed = String::new();
+        let mut access_keys = Map::new();
+        if self.seed_readable {
+            let left = crate::external::store::load_json_state_in_place(
+                &self.file,
+                || Value::Object(Map::new()),
+                |bytes| serde_json::from_slice::<Value>(bytes).map_err(|err| err.to_string()),
+            )
+            .map_err(|error| IdentityError::new(error.message()))?;
+            seed = parse_optional_seed_from_json(&left, false)?;
+            if seed == self.current_seed_hex {
+                seed.zeroize();
+            }
+            if !seed.is_empty() {
+                eprintln!("identity.json keeps a readable seed that is not in the vault");
+                if let Some(Value::Object(keys)) = left.get("accessKeys") {
+                    access_keys = keys.clone();
+                }
+            }
+        }
+        self.write_plaintext_identity(seed, access_keys)
     }
 
     /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` or
@@ -797,15 +831,11 @@ impl<C: Channel> Identity<C> {
                 "accessKeys": Value::Object(self.access_keys.clone()),
             });
             self.vault_mgr.save_unlocked(&payload, Some(meta))?;
-            self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
+            self.empty_readable_seed()?;
             self.dirty = false;
             return Ok(());
         }
-        self.write_plaintext_identity(
-            &self.current_seed_hex,
-            &self.founded_key,
-            &self.access_keys,
-        )?;
+        self.write_plaintext_identity(self.current_seed_hex.clone(), self.access_keys.clone())?;
         self.dirty = false;
         Ok(())
     }
@@ -845,7 +875,7 @@ impl<C: Channel> Identity<C> {
                 .unwrap_or_default(),
         };
         let vmk_hex = js_string_or_empty(opts.get("vmkHex"));
-        let res = self
+        let mut res = self
             .vault_mgr
             .setup(&payload, meta, &vmk_hex, Some(&slot))
             .inspect_err(|_| {
@@ -858,9 +888,18 @@ impl<C: Channel> Identity<C> {
                     self.dirty = was_dirty;
                 }
             })?;
-        self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
-        self.dirty = false;
+        let emptied = match res.flush_error.take() {
+            Some(error) => Err(error.into()),
+            None => self.empty_readable_seed(),
+        };
+        match emptied {
+            Ok(()) => self.dirty = false,
+            // The vault is in place, so setup succeeded. The next save, unlock or start with the
+            // key tries again.
+            Err(error) => eprintln!("could not finish emptying identity.json: {error}"),
+        }
         self.channel.update();
+        res.status = self.vault_status();
         Ok(res)
     }
 
@@ -877,9 +916,12 @@ impl<C: Channel> Identity<C> {
         self.current_seed_hex = next_seed;
         self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
         load_access_map(&mut self.access_keys, payload.get("accessKeys"));
-        // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
-        if payload.get("mnemonic").is_some_and(js_truthy) {
-            let _ = self.save_identity();
+        // Migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only, and empty
+        // a readable seed.
+        if (payload.get("mnemonic").is_some_and(js_truthy) || self.seed_readable)
+            && let Err(error) = self.save_identity()
+        {
+            eprintln!("could not save the identity at unlock: {error}");
         }
         let pending = self
             .sealed_pending()
@@ -888,7 +930,7 @@ impl<C: Channel> Identity<C> {
             .collect();
         self.channel.update();
         Ok(VaultUnlockResult {
-            status: self.vault_mgr.status(),
+            status: self.vault_status(),
             pending,
         })
     }
@@ -896,7 +938,7 @@ impl<C: Channel> Identity<C> {
     /// `lockVault`: zeroizes all secret key material in RAM and locks `vault.enc`.
     pub fn lock_vault(&mut self) -> VaultStatus {
         if !self.vault_mgr.is_configured() {
-            return self.vault_mgr.status();
+            return self.vault_status();
         }
         if let Some(mut old) = self.vault.take() {
             old.zeroize();
@@ -904,9 +946,9 @@ impl<C: Channel> Identity<C> {
         self.current_seed_hex.zeroize();
         self.current_seed_hex.clear();
         self.access_keys.clear();
-        let st = self.vault_mgr.lock();
+        self.vault_mgr.lock();
         self.channel.update();
-        st
+        self.vault_status()
     }
 
     /// Returns the live unlocked VMK so an in-session node restart can reopen the same vault.
@@ -1163,6 +1205,7 @@ impl<C: Channel> Identity<C> {
             seed_hex: self.current_seed_hex.clone(),
             founded: self.founded_key.clone(),
             former_founded: self.former_founded.clone(),
+            seed_readable: self.seed_readable,
         };
         snapshot.identity_file = read_if_present(&snapshot.identity_path)?;
         snapshot.vault_file = read_if_present(&snapshot.vault_path)?;
@@ -1195,6 +1238,7 @@ impl<C: Channel> Identity<C> {
             }
             restore_file(&self.file, snapshot.identity_file.as_deref())?;
         }
+        self.seed_readable = snapshot.seed_readable;
         self.dirty = false;
         self.channel.update();
         Ok(())
