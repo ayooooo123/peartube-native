@@ -1526,7 +1526,7 @@ async fn request(
 ) -> (u16, BTreeMap<String, String>, String) {
     let mut map = HeaderMap::new();
     for (name, value) in headers {
-        map.insert(
+        map.append(
             HeaderName::from_bytes(name.as_bytes()).unwrap(),
             HeaderValue::from_str(value).unwrap(),
         );
@@ -1540,7 +1540,7 @@ async fn request(
     let mut request = build.body(Full::new(Bytes::from(body.to_owned()))).unwrap();
     for (name, value) in &map {
         if name != "host" {
-            request.headers_mut().insert(name.clone(), value.clone());
+            request.headers_mut().append(name.clone(), value.clone());
         }
     }
     let client: Client<HttpConnector, Full<Bytes>> =
@@ -2351,4 +2351,232 @@ async fn wasm_gz_routes_serve_get_and_head_with_gzip_mime_and_versioned_cache_co
     tokio::time::timeout(Duration::from_secs(5), server.close())
         .await
         .expect("close timeout");
+}
+
+// ---------------------------------------------------------------- "you already have this" (304)
+// The cases of the app's `test/http-etag.test.js`.
+
+const PAGE: &str = "<!doctype html><title>PearTube</title>\n";
+/// The tag that the app's `etagOf` gives `PAGE`.
+const PAGE_TAG: &str = "\"17888b41d5bd3d4043f42f62de9396aa\"";
+
+/// A relay with a page, web assets, settings and a library, behind the token `secret`.
+async fn etag_relay(
+    dir: &std::path::Path,
+) -> (peartube_native::http::ApiServer, SocketAddr, Arc<Fake>) {
+    for (name, text) in [
+        ("index.html", PAGE),
+        ("player-worker.js", "worker"),
+        ("peartube_web_lite.wasm", "plain"),
+        ("peartube_web_lite.wasm.br", "brotli"),
+        ("peartube_web_lite.wasm.gz", "gzip"),
+    ] {
+        std::fs::write(dir.join(name), text).expect("write web file");
+    }
+    let mut options = full_options(Some("secret"));
+    options.web_dir = Some(dir.to_path_buf());
+    options.settings = Some(Arc::new(tokio::sync::Mutex::new(
+        peartube_native::settings::Settings::new(dir, Default::default()),
+    )));
+    let node = Arc::new(Fake::library(STREAM));
+    let server = Api::with_node(options, node.clone())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind");
+    let addr = server.addr();
+    (server, addr, node)
+}
+
+fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    headers.get(name).map(String::as_str)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_the_client_holds_is_a_304_and_any_other_gets_the_whole_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addr, _node) = etag_relay(dir.path()).await;
+    for (path, cache_control) in [
+        ("/", "no-cache"),
+        ("/v1/entries", "private, no-cache"),
+        ("/web/player-worker.js", "no-cache"),
+    ] {
+        let (status, headers, body) = get(addr, path, &[("host", HOST)]).await;
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(header(&headers, "cache-control"), Some(cache_control));
+        let etag = header(&headers, "etag").unwrap_or_default().to_owned();
+        assert_eq!(etag.len(), 34, "{path} has a tag: {etag:?}");
+        if path == "/" {
+            assert_eq!(etag, PAGE_TAG, "the same tag as the app's");
+        }
+
+        for held in [
+            vec![etag.clone()],
+            vec![format!("W/{etag}")],
+            vec![format!("\"other\", {etag}")],
+            vec![format!("\"other\",W/{etag} , \"b\"")],
+            vec!["*".to_owned()],
+            // A list may also come as more than one header line.
+            vec!["\"other\"".to_owned(), etag.clone()],
+        ] {
+            let mut sent = vec![("host", HOST)];
+            sent.extend(held.iter().map(|value| ("if-none-match", value.as_str())));
+            let (status, headers, body) = get(addr, path, &sent).await;
+            assert_eq!(status, 304, "{path} {held:?}");
+            assert_eq!(body, "", "{path} {held:?}");
+            assert_eq!(header(&headers, "etag"), Some(etag.as_str()));
+            assert_eq!(header(&headers, "cache-control"), Some(cache_control));
+            assert_eq!(header(&headers, "access-control-allow-origin"), Some("*"));
+        }
+
+        let zeros = "0".repeat(32);
+        for stale in [
+            format!("\"{zeros}\""),
+            format!("W/\"{zeros}\""),
+            etag.trim_matches('"').to_owned(),
+            "\"\"".to_owned(),
+            String::new(),
+        ] {
+            let sent = [("host", HOST), ("if-none-match", stale.as_str())];
+            let (status, _, whole) = get(addr, path, &sent).await;
+            assert_eq!(status, 200, "{path} {stale:?} names another version");
+            assert_eq!(whole, body, "{path} {stale:?}");
+        }
+    }
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn head_of_the_page_answers_as_get_without_the_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addr, _node) = etag_relay(dir.path()).await;
+    let (status, mut head, body) = request(addr, "HEAD", "/", &[("host", HOST)], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "");
+    let (status, mut got, body) = get(addr, "/", &[("host", HOST)]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, PAGE);
+    head.remove("date");
+    got.remove("date");
+    assert_eq!(head, got);
+    assert_eq!(
+        header(&got, "content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        header(&got, "cross-origin-opener-policy"),
+        Some("same-origin")
+    );
+    assert_eq!(
+        header(&got, "cross-origin-embedder-policy"),
+        Some("credentialless")
+    );
+
+    let held = [("host", HOST), ("if-none-match", PAGE_TAG)];
+    let (status, headers, _) = request(addr, "HEAD", "/", &held, "").await;
+    assert_eq!(status, 304);
+    assert_eq!(
+        header(&headers, "cross-origin-opener-policy"),
+        Some("same-origin")
+    );
+
+    // A browser that kept half of the page asks for the rest. There are no ranges here: it gets all.
+    let rest = [
+        ("host", HOST),
+        ("range", "bytes=9-"),
+        ("if-range", PAGE_TAG),
+    ];
+    let (status, _, body) = get(addr, "/", &rest).await;
+    assert_eq!((status, body.as_str()), (200, PAGE));
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_304_for_a_web_asset_names_the_same_variant_as_the_200() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addr, _node) = etag_relay(dir.path()).await;
+    let path = "/web/peartube_web_lite.wasm";
+    let mut tags = std::collections::BTreeSet::new();
+    for encoding in ["br", "gzip", "identity"] {
+        let sent = [("host", HOST), ("accept-encoding", encoding)];
+        let (status, full, _) = get(addr, path, &sent).await;
+        assert_eq!(status, 200, "{encoding}");
+        assert_eq!(header(&full, "vary"), Some("accept-encoding"));
+        let etag = header(&full, "etag").expect("tag").to_owned();
+        let held = [sent[0], sent[1], ("if-none-match", etag.as_str())];
+        let (status, headers, _) = get(addr, path, &held).await;
+        assert_eq!(status, 304, "{encoding}");
+        assert_eq!(header(&headers, "etag"), Some(etag.as_str()));
+        assert_eq!(
+            header(&headers, "vary"),
+            Some("accept-encoding"),
+            "{encoding}: the 304 varies as its 200 does"
+        );
+        tags.insert(etag);
+    }
+    assert_eq!(tags.len(), 3, "each encoding has its own tag");
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_library_another_host_or_a_failed_read_is_never_a_304() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addr, node) = etag_relay(dir.path()).await;
+    let (_, headers, _) = get(addr, "/v1/entries", &[("host", HOST)]).await;
+    let etag = header(&headers, "etag").unwrap_or_default().to_owned();
+    assert_ne!(etag, "", "the library has a tag");
+
+    let other = [
+        ("host", "other.local:8174"),
+        ("if-none-match", etag.as_str()),
+    ];
+    let (status, _, body) = get(addr, "/v1/entries", &other).await;
+    assert_eq!(status, 200, "the links name another host");
+    assert!(body.contains("http://other.local:8174/v1/blob"), "{body}");
+
+    node.library.as_ref().unwrap().lock().unwrap()[0].cached_bytes += 1;
+    let held = [("host", HOST), ("if-none-match", etag.as_str())];
+    let (status, headers, _) = get(addr, "/v1/entries", &held).await;
+    assert_eq!(status, 200, "one field of one row changed");
+    assert_ne!(header(&headers, "etag"), Some(etag.as_str()));
+    server.close().await;
+
+    // A relay whose node is not up refuses the read.
+    let server = Api::<Fake>::new(Options {
+        restart: Some(Arc::new(|| Box::pin(async { Ok(()) }))),
+        ..Options::default()
+    })
+    .bind("127.0.0.1:0".parse().unwrap())
+    .await
+    .expect("bind");
+    let any = [("host", HOST), ("if-none-match", "*")];
+    let (status, headers, body) = get(server.addr(), "/v1/entries", &any).await;
+    assert_eq!(status, 503);
+    assert_eq!(body, "{\"error\":\"The relay node is unavailable\"}");
+    assert_eq!(header(&headers, "etag"), None);
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_routes_carry_no_tag_and_are_never_a_304() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addr, _node) = etag_relay(dir.path()).await;
+    for path in ["/v1/settings", "/v1/identity", "/v1/vault/status"] {
+        let any = [
+            ("host", HOST),
+            ("if-none-match", "*"),
+            ("accept-encoding", "gzip, br"),
+        ];
+        let owner = [any[0], any[1], any[2], ("authorization", "Bearer secret")];
+        let (status, headers, body) = get(addr, path, &owner).await;
+        assert_eq!(status, 200, "{path}");
+        assert_ne!(body, "", "{path}");
+        assert_eq!(header(&headers, "etag"), None, "{path}");
+        assert_eq!(header(&headers, "content-encoding"), None, "{path}");
+        let (status, _, _) = get(addr, path, &any).await;
+        assert_eq!(status, 401, "{path}");
+    }
+    let any = [("host", HOST), ("if-none-match", "*")];
+    let (status, _, _) = request(addr, "POST", "/v1/entries", &any, "").await;
+    assert_eq!(status, 401);
+    server.close().await;
 }

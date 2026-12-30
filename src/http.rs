@@ -27,7 +27,6 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Map, Number, Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -947,19 +946,31 @@ impl<N: Node> Api<N> {
             cors(response.headers_mut());
             return response;
         }
-        if method == Method::GET && path == "/" {
-            let Some((page, _)) = self.web_asset("index.html") else {
+        if matches!(method, Method::GET | Method::HEAD) && path == "/" {
+            let Some((page, etag)) = self.web_asset("index.html") else {
                 return plain(StatusCode::NOT_FOUND, "not found");
             };
-            let mut response = full(page);
+            let unchanged = not_modified(&parts.headers, &etag);
+            let length = page.len();
+            let mut response = if unchanged || method == Method::HEAD {
+                Response::new(empty_body())
+            } else {
+                full(page)
+            };
             let headers = response.headers_mut();
             cors(headers);
             isolation(headers);
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            headers.insert(header::ETAG, etag_value(&etag));
+            if unchanged {
+                *response.status_mut() = StatusCode::NOT_MODIFIED;
+                return response;
+            }
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
             );
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             return response;
         }
         if let Some(ca) = &self.options.tls_ca
@@ -1030,13 +1041,7 @@ impl<N: Node> Api<N> {
                 || path == "/web/player-worker.js")
         {
             let versioned = query(&url, "v").is_some_and(|v| !v.is_empty());
-            return self.web_route(
-                &method,
-                &path,
-                versioned,
-                parts.headers.get(header::ACCEPT_ENCODING),
-                parts.headers.get(header::IF_NONE_MATCH),
-            );
+            return self.web_route(&method, &path, versioned, &parts.headers);
         }
         if matches!(method, Method::GET | Method::HEAD)
             && path == "/v1/blob"
@@ -1210,6 +1215,9 @@ impl<N: Node> Api<N> {
                 (code, body)
             }
         };
+        if payload.0 == StatusCode::OK && path == "/v1/entries" {
+            return library_response(&parts.headers, &payload.1);
+        }
         json_response(payload.0, &payload.1, restricted)
     }
 
@@ -3013,11 +3021,11 @@ impl<N: Node> Api<N> {
         method: &Method,
         path: &str,
         versioned: bool,
-        accept_encoding: Option<&HeaderValue>,
-        if_none_match: Option<&HeaderValue>,
+        request: &HeaderMap,
     ) -> Response<Body> {
         let name = &path[5..];
-        let enc_hdr = accept_encoding
+        let enc_hdr = request
+            .get(header::ACCEPT_ENCODING)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         let accepts = |tok: &str| {
@@ -3059,10 +3067,12 @@ impl<N: Node> Api<N> {
         });
         cors(response.headers_mut());
         isolation(response.headers_mut());
-        response.headers_mut().insert(
-            header::ETAG,
-            HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
-        );
+        response
+            .headers_mut()
+            .insert(header::ETAG, etag_value(&etag));
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static(if versioned {
@@ -3071,12 +3081,11 @@ impl<N: Node> Api<N> {
                 "no-cache"
             }),
         );
-        if if_none_match.and_then(|value| value.to_str().ok()) == Some(etag.as_str()) {
+        if not_modified(request, &etag) {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             return response;
         }
         let headers = response.headers_mut();
-        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(if name.ends_with(".gz") {
@@ -3103,12 +3112,7 @@ impl<N: Node> Api<N> {
         }
         let dir = self.options.web_dir.as_ref()?;
         let bytes = Bytes::from(std::fs::read(dir.join(name)).ok()?);
-        let digest = Sha256::digest(&bytes);
-        let mut hex = String::with_capacity(64);
-        for b in digest {
-            hex.push_str(&format!("{b:02x}"));
-        }
-        let etag = format!("\"{}\"", &hex[..32]);
+        let etag = etag_of(&bytes);
         let pair = (bytes, etag);
         self.web_cache
             .lock()
@@ -3764,6 +3768,55 @@ fn empty_body() -> Body {
 
 fn full(bytes: Bytes) -> Response<Body> {
     Response::new(Full::new(bytes).map_err(|e| match e {}).boxed_unsync())
+}
+
+/// The app's `etagOf`: the start of the bytes' 32-byte BLAKE2b hash. A 16-byte BLAKE2b hash is
+/// another hash, not the start of this one.
+fn etag_of(bytes: &[u8]) -> String {
+    let hash = blake2b_simd::Params::new().hash_length(32).hash(bytes);
+    format!("\"{}\"", &hash.to_hex()[..32])
+}
+
+fn etag_value(etag: &str) -> HeaderValue {
+    HeaderValue::from_str(etag).expect("a quoted hex tag")
+}
+
+/// The app's `notModified`: `If-None-Match` may be `*`, a list, more than one line, or a tag that
+/// a proxy made weak (`W/"…"`). A tag holds no quote inside, so finding the quoted tag anywhere is
+/// a match.
+fn not_modified(request: &HeaderMap, etag: &str) -> bool {
+    let lines: Vec<_> = request
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .map(|line| String::from_utf8_lossy(line.as_bytes()))
+        .collect();
+    let sent = lines.join(", ");
+    sent.trim() == "*" || sent.contains(etag)
+}
+
+/// The whole library on every visit: a browser that holds this exact answer gets 304 and no body.
+/// The links in it name the host the client asked for, so the tag covers the finished bytes.
+fn library_response(request: &HeaderMap, library: &Value) -> Response<Body> {
+    let bytes = Bytes::from(serde_json::to_string(library).unwrap_or_else(|_| "{}".to_owned()));
+    let etag = etag_of(&bytes);
+    let mut response = if not_modified(request, &etag) {
+        error_response(StatusCode::NOT_MODIFIED)
+    } else {
+        let mut response = full(bytes);
+        cors(response.headers_mut());
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        response
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    headers.insert(header::ETAG, etag_value(&etag));
+    response
 }
 
 fn json_response(

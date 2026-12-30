@@ -129,6 +129,8 @@
           "status": 200,
           "headers": {
             "content-type": "application/json",
+            "cache-control": "private, no-cache",
+            "etag": "\"0cead29043d500b0cdd2fe390b630156\"",
             "access-control-allow-origin": "*",
             "access-control-allow-methods": "GET, HEAD, OPTIONS",
             "access-control-allow-headers": "content-type, authorization, range",
@@ -1724,6 +1726,8 @@
           "status": 200,
           "headers": {
             "content-type": "application/json",
+            "cache-control": "private, no-cache",
+            "etag": "\"06306038a221c4e9f8d80473c2bfc760\"",
             "access-control-allow-origin": "*",
             "access-control-allow-methods": "GET, HEAD, OPTIONS",
             "access-control-allow-headers": "content-type, authorization, range",
