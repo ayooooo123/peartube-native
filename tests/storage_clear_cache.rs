@@ -207,6 +207,8 @@ struct DiskHostInner {
     guest: bool,
     store: Corestore,
     now_ms: AtomicU64,
+    /// Runs once, inside the next look at the clock.
+    at_clock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Bytes the fake disk has for this store and free space; 0 for a disk that is never short.
     disk: AtomicU64,
     closing: AtomicBool,
@@ -231,6 +233,7 @@ impl DiskHost {
             guest: false,
             store,
             now_ms: AtomicU64::new(now),
+            at_clock: Mutex::new(None),
             disk: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             compactions: Mutex::new(Vec::new()),
@@ -252,6 +255,11 @@ impl BlobHost for DiskHost {
     }
     fn update(&self) {}
     fn now_ms(&self) -> u64 {
+        // Taken out first: what it runs may look at the clock too.
+        let at_clock = self.0.at_clock.lock().unwrap().take();
+        if let Some(run) = at_clock {
+            run();
+        }
         self.0.now_ms.load(Ordering::Relaxed)
     }
     fn has_vault(&self) -> bool {
@@ -2058,6 +2066,27 @@ async fn the_next_film_takes_its_place_when_both_open_in_one_millisecond() {
     tv.blobs.enforce_cache_ceiling(None).await;
     assert_eq!(tv.on_disk(film), 0, "the closed film makes room");
     assert!(tv.on_disk(next) > 0, "the film that plays");
+    tv.close().await;
+}
+
+/// A cache pass reads the clock once, while it chooses the film that plays. A film opened at that
+/// moment comes too late to be chosen, and must not lose its blocks as it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_film_opened_while_a_cache_pass_chooses_keeps_its_blocks() {
+    const BLOCKS: u64 = 48;
+    let (tv, [starts, plays]) = Tv::open([("starts", BLOCKS), ("plays", BLOCKS)]).await;
+    tv.leave_free(1900 * MIB);
+    let (blobs, runtime) = (tv.blobs.clone(), tokio::runtime::Handle::current());
+    *tv.host.0.at_clock.lock().unwrap() = Some(Box::new(move || {
+        tokio::task::block_in_place(|| runtime.block_on(blobs.blob_core(&starts)))
+            .expect("open the film that starts");
+    }));
+    tv.blobs.enforce_cache_ceiling(None).await;
+    let opened = tv.host.0.at_clock.lock().unwrap().is_none();
+    assert!(opened, "the film was opened during the pass");
+    // Opened any earlier, the other film would have been chosen, and this one cleared.
+    assert_eq!(tv.on_disk(plays), BLOCKS, "the film the pass chose");
+    assert_eq!(tv.on_disk(starts), BLOCKS, "the film that starts");
     tv.close().await;
 }
 
