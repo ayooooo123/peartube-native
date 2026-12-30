@@ -1253,6 +1253,24 @@ mod tests {
     }
 
     #[test]
+    fn a_new_vault_that_does_not_open_never_replaces_the_old_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vm = VaultManager::new(dir.path());
+        let payload = json!({ "masterSeed": "5a".repeat(32), "accessKeys": {} });
+        vm.setup(&payload, VaultMetadata::default(), &"c1".repeat(32), None)
+            .expect("setup");
+        let before = fs::read(vm.vault_file()).expect("vault.enc");
+        let mut next = vm.envelope.clone().expect("envelope");
+        let other = if next.ct.starts_with('0') { "1" } else { "0" };
+        next.ct.replace_range(..1, other);
+        assert!(
+            vm.save_envelope(next).is_err(),
+            "the save says that it failed"
+        );
+        assert_eq!(fs::read(vm.vault_file()).expect("vault.enc"), before);
+    }
+
+    #[test]
     fn vault_manager_slots_lock_unlock_and_sealed_pending() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = derive_identity(PHRASE).expect("derive");

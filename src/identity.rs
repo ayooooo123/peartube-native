@@ -2118,6 +2118,365 @@ mod tests {
         }
     }
 
+    fn channel_of(identity: &Identity<MockChannel>) -> String {
+        identity.id_vault().expect("identity").channel_key.clone()
+    }
+
+    /// Setup could not empty identity.json, and then the account is switched: the old seed is
+    /// readable until the commit.
+    fn switched_after_failed_wipe(dir: &Path) -> (Identity<MockChannel>, SeedSwitch) {
+        let mut identity = half_wiped(dir, "flush", "identity.json");
+        let tx = identity.begin_seed_switch().expect("begin");
+        identity
+            .switch_master_seed(&"6b".repeat(32))
+            .expect("switch");
+        assert_eq!(
+            readable_seed(dir),
+            "5a".repeat(32),
+            "a rollback still needs it"
+        );
+        (identity, tx)
+    }
+
+    #[test]
+    fn a_committed_switch_empties_the_readable_seed_of_the_account_it_left_locked_or_not() {
+        for lock in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (mut identity, tx) = switched_after_failed_wipe(dir.path());
+            if lock {
+                identity.lock_vault();
+            }
+            identity.commit_seed_switch(tx);
+            assert_eq!(readable_seed(dir.path()), "", "locked: {lock}");
+            assert_eq!(seed_on_disk(&identity.vault_status()), json!(false));
+            assert_eq!(
+                seed_in_vault(dir.path(), &keychain()),
+                Some("6b".repeat(32))
+            );
+        }
+    }
+
+    #[test]
+    fn a_rolled_back_switch_opens_the_old_account_whose_seed_is_still_readable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut identity, tx) = switched_after_failed_wipe(dir.path());
+        identity.rollback_seed_switch(tx).expect("rollback");
+        assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
+        assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
+        assert_eq!(
+            seed_in_vault(dir.path(), &keychain()),
+            Some("5a".repeat(32))
+        );
+    }
+
+    #[test]
+    fn a_committed_switch_keeps_a_readable_seed_of_a_third_account_with_its_access_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut identity, tx) = switched_after_failed_wipe(dir.path());
+        let mut access_keys = Map::new();
+        access_keys.insert(format!("{}:1", "ab".repeat(32)), json!("cd".repeat(32)));
+        let third = json!({ "masterSeed": "7c".repeat(32), "accessKeys": access_keys });
+        let file = dir.path().join("identity.json");
+        std::fs::write(&file, third.to_string()).expect("write");
+        identity.commit_seed_switch(tx);
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(&file).expect("read")).expect("json");
+        assert_eq!(kept["masterSeed"], third["masterSeed"]);
+        assert_eq!(kept["accessKeys"], third["accessKeys"]);
+        assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
+    }
+
+    #[test]
+    fn a_committed_switch_stands_when_the_old_readable_seed_cannot_be_emptied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut identity, tx) = switched_after_failed_wipe(dir.path());
+        let tried = Rc::new(RefCell::new(false));
+        let seen = Rc::clone(&tried);
+        write_steps::watch(
+            move |step, path| {
+                if step == "flush" && file_name(path) == "identity.json" {
+                    *seen.borrow_mut() = true;
+                    return Err(std::io::Error::other("bad disk"));
+                }
+                Ok(())
+            },
+            || identity.commit_seed_switch(tx),
+        );
+        assert!(*tried.borrow(), "the commit tried to empty it");
+        assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
+        assert_eq!(
+            seed_in_vault(dir.path(), &keychain()),
+            Some("6b".repeat(32))
+        );
+    }
+
+    #[test]
+    fn a_commit_keeps_the_old_readable_seed_while_the_new_account_is_not_surely_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut identity = half_wiped(dir.path(), "flush", "identity.json");
+        let tx = identity.begin_seed_switch().expect("begin");
+        let switched = write_steps::watch(fail_at("flush folder", "vault.enc"), || {
+            identity.switch_master_seed(&"6b".repeat(32)).map(|_| ())
+        });
+        assert!(switched.is_err(), "the new account is not surely saved");
+        identity.commit_seed_switch(tx);
+        assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
+        assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
+    }
+
+    #[test]
+    fn a_rollback_that_removes_a_vault_opens_the_old_account_again_with_its_access_keys() {
+        for save_identity in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut identity = seeded(dir.path());
+            let channel = channel_of(&identity);
+            let access = json!({ "channel": "ab".repeat(32), "epoch": 1, "key": "cd".repeat(32) });
+            block_on(identity.add_access_key(&access)).expect("access key");
+            let access_keys = identity.access_keys().clone();
+            assert_eq!(access_keys.len(), 1, "control");
+            let tx = identity.begin_seed_switch().expect("begin");
+            identity
+                .switch_master_seed(&"6b".repeat(32))
+                .expect("switch");
+            identity
+                .setup_vault(&passphrase("first passphrase"))
+                .expect("setup");
+            identity.lock_vault();
+            identity.rollback_seed_switch(tx).expect("rollback");
+            assert_eq!(readable_seed(dir.path()), "5a".repeat(32), "control");
+            if save_identity {
+                identity.save_identity().expect("save");
+            } else {
+                identity.ensure_vault_persisted().expect("save");
+            }
+            assert_eq!(
+                readable_seed(dir.path()),
+                "5a".repeat(32),
+                "the save writes the account that is on disk"
+            );
+            let next = Identity::new(context(dir.path())).expect("restart");
+            assert_eq!(channel_of(&next), channel);
+            assert_eq!(next.access_keys(), &access_keys);
+        }
+    }
+
+    #[test]
+    fn a_rollback_that_cannot_flush_the_readable_seed_keeps_both_accounts() {
+        for node_closed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let vault_file = dir.path().join("vault.enc");
+            let pass = passphrase("first passphrase");
+            let mut identity = seeded(dir.path());
+            let channel = channel_of(&identity);
+            let tx = identity.begin_seed_switch().expect("begin");
+            identity
+                .switch_master_seed(&"6b".repeat(32))
+                .expect("switch");
+            identity.setup_vault(&pass).expect("setup");
+            identity.lock_vault();
+            let result = write_steps::watch(fail_at("flush folder", "identity.json"), || {
+                if node_closed {
+                    tx.restore_files()
+                } else {
+                    identity.rollback_seed_switch(tx)
+                }
+            });
+            assert!(result.is_err(), "the rollback says that it is not flushed");
+            assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
+            assert!(
+                vault_file.exists(),
+                "the vault goes only after a flushed identity.json"
+            );
+            if !node_closed {
+                identity.unlock_vault(&pass).expect("unlock");
+                identity.save_identity().expect("save");
+                assert_eq!(
+                    readable_seed(dir.path()),
+                    "5a".repeat(32),
+                    "the only copy of the first account stays"
+                );
+                assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
+            }
+            let mut next = Identity::new(context(dir.path())).expect("restart");
+            next.unlock_vault(&pass).expect("unlock");
+            next.save_identity().expect("save");
+            assert_eq!(seed_in_vault(dir.path(), &pass), Some("6b".repeat(32)));
+            std::fs::remove_file(&vault_file).expect("remove");
+            let first = Identity::new(context(dir.path())).expect("restart");
+            assert_eq!(channel_of(&first), channel);
+        }
+    }
+
+    #[test]
+    fn a_rollback_that_cannot_flush_the_vault_goes_on_with_the_files_it_put_back() {
+        for (lock, node_closed) in [(true, false), (false, false), (true, true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let identity_file = dir.path().join("identity.json");
+            let pass = passphrase("first passphrase");
+            let mut identity = seeded(dir.path());
+            let channel = channel_of(&identity);
+            identity.setup_vault(&pass).expect("setup");
+            std::fs::write(&identity_file, "not { JSON").expect("write");
+            let tx = identity.begin_seed_switch().expect("begin");
+            identity
+                .switch_master_seed(&"6b".repeat(32))
+                .expect("switch");
+            if lock {
+                identity.lock_vault();
+            }
+            let result = write_steps::watch(fail_at("flush folder", "vault.enc"), || {
+                if node_closed {
+                    tx.restore_files()
+                } else {
+                    identity.rollback_seed_switch(tx)
+                }
+            });
+            assert!(result.is_err(), "the rollback says that it is not flushed");
+            assert_eq!(
+                std::fs::read(&identity_file).expect("read"),
+                b"not { JSON",
+                "locked: {lock}, node closed: {node_closed}"
+            );
+            if !node_closed {
+                if lock {
+                    identity.unlock_vault(&pass).expect("unlock");
+                }
+                assert_eq!(channel_of(&identity), channel);
+                identity.save_identity().expect("save");
+            }
+            assert_eq!(seed_in_vault(dir.path(), &pass), Some("5a".repeat(32)));
+        }
+    }
+
+    #[test]
+    fn a_rollback_that_cannot_flush_the_removal_of_a_vault_knows_that_it_is_gone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_file = dir.path().join("vault.enc");
+        let mut identity = seeded(dir.path());
+        let channel = channel_of(&identity);
+        let tx = identity.begin_seed_switch().expect("begin");
+        identity
+            .setup_vault(&passphrase("first passphrase"))
+            .expect("setup");
+        identity.lock_vault();
+        let vault = vault_file.clone();
+        let result = write_steps::watch(
+            move |step, _| {
+                if step == "flush folder" && !vault.exists() {
+                    return Err(std::io::Error::other("bad disk"));
+                }
+                Ok(())
+            },
+            || identity.rollback_seed_switch(tx),
+        );
+        assert!(result.is_err(), "the rollback says that it is not flushed");
+        assert!(!vault_file.exists());
+        assert!(!identity.vault_status().configured);
+        assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
+        assert_eq!(
+            identity.id_vault().map(|vault| &vault.channel_key),
+            Some(&channel),
+            "the old account is open again"
+        );
+    }
+
+    #[test]
+    fn a_direct_switch_that_fails_leaves_the_engine_with_the_account_that_is_on_disk() {
+        for vaulted in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pass = passphrase("first passphrase");
+            let mut identity = seeded(dir.path());
+            let channel = channel_of(&identity);
+            if vaulted {
+                identity.setup_vault(&pass).expect("setup");
+            }
+            let file = if vaulted {
+                "vault.enc"
+            } else {
+                "identity.json"
+            };
+            let on_disk = || {
+                if vaulted {
+                    seed_in_vault(dir.path(), &pass)
+                } else {
+                    Some(readable_seed(dir.path()))
+                }
+            };
+            let other = "6b".repeat(32);
+
+            let early = write_steps::watch(fail_at("flush", file), || {
+                identity.switch_master_seed(&other).map(|_| ())
+            });
+            assert!(early.is_err(), "{file}");
+            assert_eq!(channel_of(&identity), channel, "{file}");
+            assert_eq!(on_disk(), Some("5a".repeat(32)), "{file}");
+
+            let late = write_steps::watch(fail_at("flush folder", file), || {
+                identity.switch_master_seed(&other).map(|_| ())
+            });
+            assert!(late.is_err(), "{file}");
+            assert_eq!(on_disk().as_ref(), Some(&other), "control: it is in place");
+            let next = channel_of(&identity);
+            assert_ne!(next, channel, "{file}: memory follows the disk");
+            assert!(identity.is_dirty(), "{file}");
+            identity.switch_master_seed(&other).expect("a second try");
+            assert!(!identity.is_dirty(), "{file}");
+            if vaulted {
+                identity.lock_vault();
+                identity.unlock_vault(&pass).expect("unlock");
+            }
+            assert_eq!(channel_of(&identity), next, "{file}");
+            let mut restarted = Identity::new(context(dir.path())).expect("restart");
+            if vaulted {
+                restarted.unlock_vault(&pass).expect("unlock");
+            }
+            assert_eq!(channel_of(&restarted), next, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_setup_that_names_a_slot_without_a_wrapped_key_removes_no_slot() {
+        for with_keychain in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut identity = seeded(dir.path());
+            let slot = json!({
+                "id": "B", "kind": "passphrase", "passphrase": "by hand", "iterations": 10_000,
+            });
+            if with_keychain {
+                identity.setup_vault(&keychain()).expect("setup");
+                identity.add_vault_slot(&slot).expect("slot");
+            } else {
+                identity
+                    .setup_vault(&json!({ "vmkHex": "c1".repeat(32), "slot": slot }))
+                    .expect("setup");
+            }
+            let slots = identity.vault_status().slots;
+            let named = json!({
+                "vmkHex": "c1".repeat(32),
+                "slot": { "id": "B", "kind": "keychain" },
+            });
+            let again = identity.setup_vault(&named).expect("again");
+            assert_eq!(
+                seed_in_vault(dir.path(), &passphrase("by hand")),
+                Some("5a".repeat(32)),
+                "with a keychain slot: {with_keychain}"
+            );
+            assert_eq!(again.status.slots, slots);
+        }
+    }
+
+    #[test]
+    fn a_switch_to_the_same_account_or_without_a_vault_keeps_the_readable_seed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut identity = seeded(dir.path());
+        for seed in ["5a".repeat(32), "6b".repeat(32)] {
+            let tx = identity.begin_seed_switch().expect("begin");
+            identity.switch_master_seed(&seed).expect("switch");
+            identity.commit_seed_switch(tx);
+            assert_eq!(readable_seed(dir.path()), seed);
+        }
+    }
+
     /// A vault made during a switch holds the only other copy of the seed.
     #[test]
     fn a_failed_switch_drops_a_new_vault_only_after_the_readable_seed_is_back() {
