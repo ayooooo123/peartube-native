@@ -4613,6 +4613,38 @@ mod tests {
         })
     }
 
+    /// The node signs with its own copy of the open identity. `block_on` polls the claim on this
+    /// thread, where the watcher fails the flush.
+    #[test]
+    fn the_node_follows_a_direct_switch_whose_folder_flush_failed() {
+        use crate::external::store::write_steps;
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = offline(dir.path(), json!({ "masterSeed": "5a".repeat(32) }));
+        let node = runtime.block_on(create_node(options)).expect("node");
+        let other = "6b".repeat(32);
+        let claimed = write_steps::watch(
+            |step, _| match step {
+                "flush folder" => Err(std::io::Error::other("bad disk")),
+                _ => Ok(()),
+            },
+            || {
+                runtime
+                    .block_on(node.claim_with_seed(&other, "Phone"))
+                    .is_ok()
+            },
+        );
+        assert!(!claimed, "the claim says that it is not flushed");
+        let bytes = std::fs::read(dir.path().join("identity.json")).expect("identity.json");
+        let saved: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(saved["masterSeed"], json!(other), "control: it is in place");
+        let open = lock(&node.inner.vault)
+            .as_ref()
+            .map(|vault| vault.master_seed_hex());
+        assert_eq!(open, Some(other));
+        runtime.block_on(node.close()).expect("close");
+    }
+
     /// App #894 (`test/new-channel-after-first-launch.test.js`): "Create channel" after a first
     /// launch opens the phrase's channel as its genesis writer, founds the account too, records
     /// `founded` with the first launch's channel in `formerFounded`, and the next start still
