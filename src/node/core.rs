@@ -487,7 +487,7 @@ impl BlobHost for Host {
     fn free_bytes(&self) -> Option<u64> {
         let shared = self.0.upgrade()?;
         #[cfg(test)]
-        if let Some(bytes) = *shared.test_free_bytes.lock().unwrap() {
+        if let Some(bytes) = *shared.test_free_bytes.lock().expect("read test disk space") {
             return Some(bytes);
         }
         crate::cast::disk::free_disk_bytes(shared.storage.path())
@@ -955,7 +955,11 @@ impl CoreNode {
 
     #[cfg(test)]
     pub(crate) fn set_test_free_bytes(&self, bytes: u64) {
-        *self.inner.test_free_bytes.lock().unwrap() = Some(bytes);
+        *self
+            .inner
+            .test_free_bytes
+            .lock()
+            .expect("set test disk space") = Some(bytes);
     }
 
     /// The node's storage directory (beside `corestore/`).
