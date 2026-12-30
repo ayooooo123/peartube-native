@@ -256,8 +256,8 @@ impl<C: Channel> Drop for Identity<C> {
 }
 
 /// `beginSeedSwitch()`: what a pairing switch replaces, kept until
-/// [`Identity::rollback_seed_switch`] restores it or [`SeedSwitch::commit`] drops it. Every
-/// secret in it is zeroized when it is dropped.
+/// [`Identity::rollback_seed_switch`] restores it or [`Identity::commit_seed_switch`] drops it.
+/// Every secret in it is zeroized when it is dropped.
 pub struct SeedSwitch {
     identity_path: PathBuf,
     vault_path: PathBuf,
@@ -270,9 +270,6 @@ pub struct SeedSwitch {
 }
 
 impl SeedSwitch {
-    /// `commit()`: keep the new seed and wipe the snapshot.
-    pub fn commit(self) {}
-
     /// Puts `vault.enc` and `identity.json` back with no identity loaded: the rollback on
     /// disk for a node that closed while its switch ran, so that it starts on the old vault.
     pub fn restore_files(&self) -> Result<(), IdentityError> {
@@ -1210,6 +1207,11 @@ impl<C: Channel> Identity<C> {
         snapshot.identity_file = read_if_present(&snapshot.identity_path)?;
         snapshot.vault_file = read_if_present(&snapshot.vault_path)?;
         Ok(snapshot)
+    }
+
+    /// `commit()` of a [`SeedSwitch`]: keeps the new seed and wipes the snapshot.
+    pub fn commit_seed_switch(&mut self, snapshot: SeedSwitch) {
+        drop(snapshot);
     }
 
     /// `rollback()` of a [`SeedSwitch`]. When the vault is locked now, it puts the sealed

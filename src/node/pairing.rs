@@ -396,7 +396,7 @@ pub trait PairHost: Send + Sync + 'static {
     fn rollback_seed_switch(&self, tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>>;
     /// Commits a verified candidate seed switch owned by `tx` and publishes deferred Account Sync
     /// updates.
-    fn commit_seed_switch(&self, tx: SeedSwitchTx) -> Result<(), String>;
+    fn commit_seed_switch(&self, tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>>;
     /// Opens and joins the vault's account for `token`; the joined account key, `None` without an
     /// account.
     fn open_account_join(&self, token: u64) -> BoxFuture<'static, Result<Option<String>, String>>;
@@ -1614,8 +1614,8 @@ mod tests {
         ) -> BoxFuture<'static, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        fn commit_seed_switch(&self, _tx: SeedSwitchTx) -> Result<(), String> {
-            Ok(())
+        fn commit_seed_switch(&self, _tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
         }
         fn open_account_join(
             &self,

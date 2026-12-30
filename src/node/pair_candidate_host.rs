@@ -806,7 +806,7 @@ impl CandidateHost {
             self.fail_active(generation, reason, "refreshing", false, rolled_back);
             return deliver_result(false, reason, rolled_back);
         }
-        if let Err(error) = self.ctx.commit_seed_switch(tx) {
+        if let Err(error) = self.ctx.commit_seed_switch(tx).await {
             let reason = cap_pair_candidate_reason(&error);
             self.fail_active(generation, &reason, "refreshing", false, false);
             return deliver_result(false, &reason, false);

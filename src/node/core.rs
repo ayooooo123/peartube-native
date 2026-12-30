@@ -2777,22 +2777,30 @@ impl PairHost for PairHostImpl {
         })
     }
 
-    fn commit_seed_switch(&self, tx: super::pairing::SeedSwitchTx) -> Result<(), String> {
-        let Some(shared) = self.0.upgrade() else {
-            return Err("Node closed".to_owned());
-        };
-        {
-            let mut active = lock(&shared.active_seed_switch);
-            if *active != Some(tx.token) {
-                return Err("stale_seed_switch".to_owned());
+    fn commit_seed_switch(
+        &self,
+        tx: super::pairing::SeedSwitchTx,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+            let mut guard = shared.identity.lock().await;
+            {
+                let mut active = lock(&shared.active_seed_switch);
+                if *active != Some(tx.token) {
+                    return Err("stale_seed_switch".to_owned());
+                }
+                *active = None;
             }
-            *active = None;
-        }
-        tx.snapshot.commit();
-        if let Some(account) = shared.account.get() {
-            account.commit_provisional(tx.token);
-        }
-        Ok(())
+            if let Some(identity) = guard.as_mut() {
+                identity.commit_seed_switch(tx.snapshot);
+            }
+            drop(guard);
+            if let Some(account) = shared.account.get() {
+                account.commit_provisional(tx.token);
+            }
+            Ok(())
+        })
     }
 
     fn open_account_join(
