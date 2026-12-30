@@ -3,14 +3,16 @@
 //! carries the other copy's bytes, so the Library's "Saved here" adds up to the status total.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use peartube_native::node::api::{Announce, SearchOptions, SourceObject, SourceSpec};
 use peartube_native::node::apply::Apply;
+use peartube_native::node::blobs::CopyMember;
 use peartube_native::node::catalog::{Catalog, CatalogBlobs};
 use peartube_native::node::channel::{Channel, Hooks};
 use peartube_native::node::replication::ScopedReplication;
@@ -21,6 +23,7 @@ const FILM_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const FIRST_COPY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const FOLLOWED: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const SECOND_COPY: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const OTHER_DEVICE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn film(blobs: &str) -> Value {
@@ -40,8 +43,13 @@ fn film(blobs: &str) -> Value {
     })
 }
 
-/// Blob cores holding the given bytes of the film.
-struct HeldCopies(HashMap<[u8; 32], u64>);
+/// Blob cores holding the given bytes of the film, the copy groups the catalog reported, and the
+/// announces in the order it met them.
+struct HeldCopies(
+    HashMap<[u8; 32], u64>,
+    Mutex<Vec<Vec<CopyMember>>>,
+    Mutex<Vec<Announce>>,
+);
 
 impl CatalogBlobs for HeldCopies {
     fn owned(&self, _blob: &[u8; 32]) -> bool {
@@ -50,6 +58,10 @@ impl CatalogBlobs for HeldCopies {
 
     fn slot_contains(&self, _blob: &[u8; 32]) -> bool {
         false
+    }
+
+    fn set_alternates(&self, group: Vec<CopyMember>) {
+        self.1.lock().expect("groups").push(group);
     }
 
     fn slot_keys(&self) -> Vec<[u8; 32]> {
@@ -97,8 +109,9 @@ impl CatalogBlobs for HeldCopies {
     fn entry_cached_bytes<'a>(
         &'a self,
         blob: &'a [u8; 32],
-        _entry: &'a Announce,
+        entry: &'a Announce,
     ) -> Pin<Box<dyn Future<Output = u64> + Send + 'a>> {
+        self.2.lock().expect("announces").push(entry.clone());
         let held = self.0.get(blob).copied().unwrap_or(0);
         Box::pin(async move { held })
     }
@@ -126,10 +139,14 @@ impl CatalogBlobs for HeldCopies {
     }
 }
 
-#[tokio::test]
-async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = Corestore::open(dir.path()).expect("corestore");
+/// A catalog over the followed channels saved in `cache`.
+async fn open_catalog(
+    dir: &Path,
+    cache: &Value,
+    followed: &[&str],
+    blobs: Arc<HeldCopies>,
+) -> (Arc<Channel>, Arc<Catalog>) {
+    let store = Corestore::open(dir).expect("corestore");
     let closing = Arc::new(AtomicBool::new(false));
     let replication = ScopedReplication::new(store.clone(), closing.clone());
     let tracker_store = store.namespace("tracker");
@@ -160,29 +177,8 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
     .expect("channel open");
     channel.mark_use_primary();
 
-    // The node played the first publisher's copy, then failed over to the second one.
-    let blobs = Arc::new(HeldCopies(HashMap::from([
-        ([0xbb; 32], 1_000_000),
-        ([0xdd; 32], 3_000_000),
-    ])));
-    let mut alias = film(FIRST_COPY);
-    alias["id"] = json!("imdb:tt0133094");
-    let mut other = film(FIRST_COPY);
-    other["id"] = json!("imdb:tt0133095");
-    other["blob"]["blockOffset"] = json!(62);
-    let cache = json!({
-        "version": 1,
-        "channels": {
-            FOLLOWED: {
-                "syncedAt": 1_700_000_000_000u64,
-                "entries": [["first", film(FIRST_COPY)], ["second", film(SECOND_COPY)],
-                            ["alias", alias], ["other", other]],
-                "discovered": []
-            }
-        }
-    });
-    let cache_file = dir.path().join("catalog-cache.json");
-    std::fs::write(&cache_file, serde_json::to_vec(&cache).expect("serialize"))
+    let cache_file = dir.join("catalog-cache.json");
+    std::fs::write(&cache_file, serde_json::to_vec(cache).expect("serialize"))
         .expect("write cache");
     let sources = Sources::new(
         Arc::new(SourcesDeps {
@@ -202,14 +198,48 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
             max_active: Some(4),
             local_db: None,
         }),
-        &[SourceSpec::Object(SourceObject {
-            uri: None,
-            key: Some(FOLLOWED.to_owned()),
-            kind: Some("channel".to_owned()),
-            alias: Some("Publishers".to_owned()),
-        })],
+        &followed
+            .iter()
+            .map(|key| {
+                SourceSpec::Object(SourceObject {
+                    uri: None,
+                    key: Some((*key).to_owned()),
+                    kind: Some("channel".to_owned()),
+                    alias: Some("Publishers".to_owned()),
+                })
+            })
+            .collect::<Vec<_>>(),
     );
     let catalog = Catalog::new(channel.clone(), sources, blobs, None, None, false);
+    (channel, catalog)
+}
+
+#[tokio::test]
+async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The node played the first publisher's copy, then failed over to the second one.
+    let blobs = Arc::new(HeldCopies(
+        HashMap::from([([0xbb; 32], 1_000_000), ([0xdd; 32], 3_000_000)]),
+        Mutex::default(),
+        Mutex::default(),
+    ));
+    let mut alias = film(FIRST_COPY);
+    alias["id"] = json!("imdb:tt0133094");
+    let mut other = film(FIRST_COPY);
+    other["id"] = json!("imdb:tt0133095");
+    other["blob"]["blockOffset"] = json!(62);
+    let cache = json!({
+        "version": 1,
+        "channels": {
+            FOLLOWED: {
+                "syncedAt": 1_700_000_000_000u64,
+                "entries": [["first", film(FIRST_COPY)], ["second", film(SECOND_COPY)],
+                            ["alias", alias], ["other", other]],
+                "discovered": []
+            }
+        }
+    });
+    let (channel, catalog) = open_catalog(dir.path(), &cache, &[FOLLOWED], blobs).await;
 
     let results = tokio::time::timeout(TIMEOUT, catalog.search(None, SearchOptions::default()))
         .await
@@ -232,6 +262,170 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
     );
     let wire = serde_json::to_value(entry).expect("serialize entry");
     assert_eq!(wire["copyBytes"], json!(1_000_000));
+
+    tokio::time::timeout(TIMEOUT, channel.close())
+        .await
+        .expect("channel close timeout");
+}
+
+/// A public copy of `id` in the blob core `blobs`, at block `offset`. `file` names the bytes.
+fn copy(id: &str, file: u8, blobs: u8, offset: u64) -> Value {
+    let mut entry = film(&hex(blobs));
+    entry["id"] = json!(id);
+    entry["title"] = json!(format!("Title {id}"));
+    entry["sha256"] = json!(hex(file));
+    entry["blob"]["blockOffset"] = json!(offset);
+    entry
+}
+
+fn hex(byte: u8) -> String {
+    format!("{byte:02x}").repeat(32)
+}
+
+/// The groups by a plain scan for each announce: groups in the order of their first copy, eight
+/// copies at most, a second announce of a core takes over its place, private titles in none.
+fn scanned_groups(announces: &[Announce]) -> Vec<Vec<(String, u64)>> {
+    let mut groups: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+    for announce in announces.iter().filter(|a| a.wrapped_key.is_none()) {
+        let member = (announce.blobs.clone(), announce.blob.block_offset);
+        match groups.iter_mut().find(|(sha, _)| *sha == announce.sha256) {
+            Some((_, group)) => {
+                if let Some(slot) = group.iter_mut().find(|(blobs, _)| *blobs == member.0) {
+                    *slot = member;
+                } else if group.len() < 8 {
+                    group.push(member);
+                }
+            }
+            None => groups.push((announce.sha256.clone(), vec![member])),
+        }
+    }
+    groups.retain(|(_, group)| group.len() > 1);
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+/// A followed channel's rows have no fixed order between two starts, so the expected groups and
+/// list come from the order the catalog met them in. Pages and searches are cuts of the list.
+#[tokio::test]
+async fn copy_groups_and_listings_keep_catalog_order() {
+    let mut first = vec![
+        ("a", copy("film:x", 0xa1, 0x01, 0)),
+        ("b", copy("film:alone", 0xa2, 0x02, 0)),
+    ];
+    let keys: Vec<String> = (0..10).map(|index| format!("w{index}")).collect();
+    for (index, key) in keys.iter().enumerate() {
+        first.push((key, copy("film:w", 0xa3, 0x10 + index as u8, 0)));
+    }
+    // Every core of the full group again, now at another offset.
+    let again: Vec<String> = (0..10).map(|index| format!("v{index}")).collect();
+    for (index, key) in again.iter().enumerate() {
+        first.push((key, copy("film:w", 0xa3, 0x10 + index as u8, 62)));
+    }
+    let locked = |blobs| {
+        let mut entry = copy("film:private", 0xa4, blobs, 0);
+        entry["wrappedKey"] = json!("ab".repeat(72));
+        entry["epoch"] = json!(1);
+        entry
+    };
+    first.push(("c", locked(0x21)));
+    first.push(("d", locked(0x22)));
+    // The core of the first copy again, now at another offset.
+    first.push(("e", copy("film:x", 0xa1, 0x01, 62)));
+    // The other device: the same films, one of them held here, and another cut of one title.
+    let second = vec![
+        ("a", copy("film:new", 0xa5, 0x31, 0)),
+        ("b", copy("film:w", 0xa3, 0x32, 0)),
+        ("c", copy("film:x", 0xa1, 0x33, 0)),
+        ("d", copy("film:alone", 0xa6, 0x34, 0)),
+    ];
+    let rows = first.len() + second.len();
+    let cache = json!({
+        "version": 1,
+        "channels": {
+            FOLLOWED: { "syncedAt": 1_700_000_000_000u64, "entries": first, "discovered": [] },
+            OTHER_DEVICE: { "syncedAt": 1_700_000_000_000u64, "entries": second, "discovered": [] }
+        }
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blobs = Arc::new(HeldCopies(
+        HashMap::from([([0x33; 32], 3_000_000)]),
+        Mutex::default(),
+        Mutex::default(),
+    ));
+    let (channel, catalog) =
+        open_catalog(dir.path(), &cache, &[FOLLOWED, OTHER_DEVICE], blobs.clone()).await;
+    let list = async |options: SearchOptions| {
+        tokio::time::timeout(TIMEOUT, catalog.search(None, options))
+            .await
+            .expect("catalog search timeout")
+            .into_iter()
+            .map(|entry| (entry.id, entry.sha256, entry.source))
+            .collect::<Vec<_>>()
+    };
+
+    let all = list(SearchOptions::default()).await;
+    let met = blobs.2.lock().expect("announces").clone();
+    assert_eq!(met.len(), rows);
+    let mut expected: Vec<(String, String, String)> = Vec::new();
+    for announce in &met {
+        if expected
+            .iter()
+            .any(|(id, sha, _)| (id, sha) == (&announce.id, &announce.sha256))
+        {
+            continue;
+        }
+        // Film x is held from the other device, so that copy is listed, in the first one's place.
+        let other = announce.id == "film:x"
+            || [0x31, 0x32, 0x34]
+                .iter()
+                .any(|blobs| announce.blobs == hex(*blobs));
+        let source = if other { OTHER_DEVICE } else { FOLLOWED };
+        expected.push((
+            announce.id.clone(),
+            announce.sha256.clone(),
+            source.to_owned(),
+        ));
+    }
+    assert_eq!(expected.len(), 6);
+    assert_eq!(all, expected);
+    let groups: Vec<Vec<(String, u64)>> = blobs
+        .1
+        .lock()
+        .expect("groups")
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|member| (member.blobs.clone(), member.blob.block_offset))
+                .collect()
+        })
+        .collect();
+    let mut sizes: Vec<_> = groups.iter().map(Vec::len).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [2, 8], "film x and film w");
+    assert_eq!(groups, scanned_groups(&met));
+
+    for (offset, limit) in [(0, 2), (1, 3), (4, 50), (6, 2)] {
+        let page = list(SearchOptions {
+            offset: Some(offset.into()),
+            limit: Some(limit.into()),
+            ..Default::default()
+        })
+        .await;
+        let cut: Vec<_> = all.iter().skip(offset).take(limit).cloned().collect();
+        assert_eq!(page, cut, "offset {offset}, limit {limit}");
+    }
+    let found = list(SearchOptions {
+        query: Some(Some("ALONE".to_owned())),
+        ..Default::default()
+    })
+    .await;
+    let alone: Vec<_> = all
+        .iter()
+        .filter(|(id, _, _)| id == "film:alone")
+        .cloned()
+        .collect();
+    assert_eq!(alone.len(), 2);
+    assert_eq!(found, alone);
 
     tokio::time::timeout(TIMEOUT, channel.close())
         .await

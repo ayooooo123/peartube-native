@@ -687,7 +687,8 @@ impl Catalog {
         // Insertion order, as the JS `Map` keeps it: listings must come back in catalog order.
         let mut files: Vec<(Entry, Announce)> = Vec::new();
         let mut positions: HashMap<String, usize> = HashMap::new();
-        let mut copies: Vec<(String, Vec<super::blobs::CopyMember>)> = Vec::new();
+        let mut copies: Vec<Vec<super::blobs::CopyMember>> = Vec::new();
+        let mut copy_positions: HashMap<String, usize> = HashMap::new();
         // Per title (id/sha256), the bytes held here of each copy: core and offset, bytes.
         let mut held_copies: HashMap<usize, HashMap<_, EntryUsage>> = HashMap::new();
         let range = |a: &Announce| {
@@ -771,15 +772,19 @@ impl Catalog {
                     blobs: announce.blobs.clone(),
                     blob: announce.blob.clone(),
                 };
-                match copies.iter_mut().find(|(k, _)| *k == ck) {
-                    Some((_, group)) => {
+                match copy_positions.get(&ck) {
+                    Some(&index) => {
+                        let group = &mut copies[index];
                         if let Some(slot) = group.iter_mut().find(|m| m.blobs == member.blobs) {
                             *slot = member;
                         } else if group.len() < 8 {
                             group.push(member);
                         }
                     }
-                    None => copies.push((ck, vec![member])),
+                    None => {
+                        copy_positions.insert(ck, copies.len());
+                        copies.push(vec![member]);
+                    }
                 }
             }
             match positions.get(&dedupe).copied() {
@@ -796,7 +801,7 @@ impl Catalog {
             }
         }
 
-        for (_, group) in copies {
+        for group in copies {
             if group.len() > 1 {
                 self.blobs.set_alternates(group);
             }
