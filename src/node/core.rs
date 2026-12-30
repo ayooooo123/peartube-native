@@ -3120,15 +3120,13 @@ impl CatalogBlobs for BlobOps {
     fn cached_meta(&self, blob: &[u8; 32]) -> Option<(u64, u64, u64)> {
         self.blobs().and_then(|blobs| {
             blobs
-                .cached_blobs()
-                .get(blob)
+                .cached(blob)
                 .map(|meta| (meta.length, meta.byte_length, meta.blocks))
         })
     }
 
     fn absent(&self, discovery: &[u8; 32]) -> bool {
-        self.blobs()
-            .is_some_and(|blobs| blobs.absent_disc().contains(discovery))
+        self.blobs().is_some_and(|blobs| blobs.is_absent(discovery))
     }
 
     fn blob_disc(&self, blob: &[u8; 32]) -> [u8; 32] {
@@ -3180,7 +3178,7 @@ impl CatalogBlobs for BlobOps {
             let Some(blobs) = shared.blobs.get() else {
                 return;
             };
-            if blobs.cached_blobs().contains_key(blob) {
+            if blobs.cached(blob).is_some() {
                 return;
             }
             let mut opts = corestore::GetOptions::key(*blob);

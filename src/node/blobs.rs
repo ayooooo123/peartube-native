@@ -2234,6 +2234,14 @@ where
         lock(&self.inner.ledger).owned.get(key).copied()
     }
 
+    pub fn cached(&self, key: &[u8; 32]) -> Option<CachedMeta> {
+        lock(&self.inner.ledger).cached.get(key).cloned()
+    }
+
+    pub fn is_absent(&self, discovery_key: &[u8; 32]) -> bool {
+        lock(&self.inner.ledger).absent.contains(discovery_key)
+    }
+
     pub fn owned_blobs(&self) -> HashMap<[u8; 32], OwnedMeta> {
         lock(&self.inner.ledger).owned.clone()
     }
