@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use corestore::Corestore;
 use hypercore::storage::{InfoOptions, Store};
 use serde_json::Value;
 
@@ -203,11 +204,12 @@ fn media_or_view(name: &str) -> bool {
 /// Read local storage directly: no peers, current account or unlocked vault required.
 /// A missing block or failed read discards the *entire* candidate result.
 pub(super) fn rebuild(
-    store: &Store,
+    cores: &Corestore,
     storage: &Path,
     guest_writer: Option<Key>,
     closing: impl Fn() -> bool,
 ) -> Option<HashSet<Key>> {
+    let store = cores.store();
     // A job can finish after we pass its writer but before we finish the scan.
     let mut copies = HashSet::new();
     add_job_copies(storage, &mut copies)?;
@@ -218,19 +220,32 @@ pub(super) fn rebuild(
         head: true,
         hints: false,
     };
-    for batch in store.cores().ok()?.chunks(256) {
+    let discs = store.cores().ok()?;
+    // This corestore records names in the alias table, not in the core row as the JS one does.
+    let aliases: HashMap<_, _> = store
+        .aliases()
+        .ok()?
+        .into_iter()
+        .filter(|(alias, _)| media_or_view(&alias.name))
+        .map(|(alias, disc)| (disc, alias))
+        .collect();
+    for batch in discs.chunks(256) {
         for info in store.get_infos(batch, options).ok()? {
             if closing() {
                 return None;
             }
             let info = info?;
             let auth = info.auth?;
-            if auth.key_pair.is_none()
-                || info
-                    .core
-                    .alias
-                    .is_some_and(|alias| media_or_view(&alias.name))
-            {
+            let Some(pair) = auth.key_pair else { continue };
+            let alias = info.core.alias.as_ref().or_else(|| {
+                // An alias can point anywhere. Only trust a name that produced this signer.
+                let alias = aliases.get(&info.discovery_key)?;
+                let name = alias.name.as_bytes();
+                let derived =
+                    corestore::derive_key_pair(cores.primary_key(), &alias.namespace, name);
+                (derived.public_key == pair.public_key).then_some(alias)
+            });
+            if alias.is_some_and(|alias| media_or_view(&alias.name)) {
                 continue;
             }
             let Some(head) = info.head else { continue };

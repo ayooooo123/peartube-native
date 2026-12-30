@@ -1070,9 +1070,7 @@ where
             let scan = inner.clone();
             let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
                 let guest = scan.host.guest_store().then(|| scan.channel.local_writer());
-                kept_copies::rebuild(scan.store.store(), &scan.storage, guest, || {
-                    scan.host.closing()
-                })
+                kept_copies::rebuild(&scan.store, &scan.storage, guest, || scan.host.closing())
             })
             .await
             else {
@@ -1117,9 +1115,7 @@ where
                 .host
                 .guest_store()
                 .then(|| inner.channel.local_writer());
-            kept_copies::rebuild(inner.store.store(), &inner.storage, guest, || {
-                inner.host.closing()
-            })
+            kept_copies::rebuild(&inner.store, &inner.storage, guest, || inner.host.closing())
         })
         .await
         else {
