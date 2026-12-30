@@ -44,6 +44,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::cast::media::{SETTLING_MS, evict_plan, trim_every};
 use crate::cast::{DEFAULT_STREAM_BYTES_PER_SEC, STREAM_FLOOR_BYTES};
+use crate::external::store::{StateReadError, load_json_state, write_json_state};
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
 use crate::node::api::{
@@ -385,14 +386,24 @@ struct PinRecord {
 
 #[derive(Default)]
 struct PinState {
+    read_error: Option<StateReadError>,
+    retry_read_at: Option<tokio::time::Instant>,
+    damaged: Vec<Value>,
     by_key: HashMap<String, PinRecord>,
     by_blob: HashMap<[u8; 32], HashSet<String>>,
     queue: Vec<String>,
+    waiting: Vec<String>,
     jobs: HashMap<String, tokio::task::JoinHandle<()>>,
     retry_scheduled: bool,
+    #[cfg(test)]
+    starts: HashMap<String, usize>,
 }
 
 impl PinState {
+    fn complete(&self) -> bool {
+        self.read_error.is_none() && self.damaged.is_empty()
+    }
+
     fn index(&mut self, key: &str, blob_key: [u8; 32]) {
         self.by_blob
             .entry(blob_key)
@@ -922,7 +933,7 @@ where
             blobs.ensure_block_counter(&session).await;
         }
         blobs.load_lru();
-        blobs.load_pins();
+        blobs.load_pins(&mut lock(&blobs.inner.pins));
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
         Ok(blobs)
@@ -1082,7 +1093,10 @@ where
         }
     }
 
-    async fn settle_kept(&self) -> bool {
+    async fn settle_kept(&self, manual: bool) -> bool {
+        if !self.check_downloads(manual).unwrap_or(false) {
+            return false;
+        }
         if lock(&self.inner.kept).known {
             return true;
         }
@@ -1121,41 +1135,87 @@ where
         true
     }
 
-    fn load_pins(&self) {
-        let path = self.inner.storage.join("pins.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(list) = serde_json::from_str::<Vec<PinRecord>>(&text) else {
-            return;
-        };
-        let mut pins = lock(&self.inner.pins);
-        for record in list {
-            if record.key.is_empty() || !is_hex64(&record.blobs) {
-                continue;
+    fn load_pins(&self, pins: &mut PinState) {
+        let rows = load_json_state(&self.inner.storage.join("pins.json"), Vec::new, |bytes| {
+            serde_json::from_slice::<Vec<Value>>(bytes).map_err(|err| err.to_string())
+        });
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => {
+                pins.retry_read_at = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+                pins.read_error = Some(err);
+                return;
             }
-            let Some(blob_key) = parse_hex32(&record.blobs) else {
-                continue;
-            };
-            pins.index(&record.key, blob_key);
-            pins.by_key.insert(record.key.clone(), record);
+        };
+        pins.read_error = None;
+        pins.retry_read_at = None;
+        for row in rows {
+            if let Ok(record) = PinRecord::deserialize(&row)
+                && !record.key.is_empty()
+                && record.blob.block_offset < 1 << 53
+                && record.blob.block_length < 1 << 53
+                && let Some(blob_key) = parse_hex32(&record.blobs)
+            {
+                pins.index(&record.key, blob_key);
+                pins.by_key.insert(record.key.clone(), record);
+            } else {
+                // Losing even one damaged row would authorize cleanup after a restart.
+                pins.damaged.push(row);
+            }
         }
+    }
+
+    /// A read error blocks edits. Individual broken rows allow edits but not deletion of blocks.
+    fn check_downloads(&self, manual: bool) -> Result<bool, CodedError> {
+        let mut pins = lock(&self.inner.pins);
+        let retry = matches!(pins.read_error, Some(StateReadError::Unreadable { .. }));
+        if retry {
+            // Frequent automatic trims wait a minute. A user action can recover immediately.
+            if !manual
+                && pins
+                    .retry_read_at
+                    .is_some_and(|at| tokio::time::Instant::now() < at)
+            {
+                return Ok(false);
+            }
+            self.load_pins(&mut pins);
+        }
+        if pins.read_error.is_some() {
+            return Err(CodedError {
+                message: "The list of downloads cannot be read. Nothing was changed.".into(),
+                code: None,
+                status: 503,
+            });
+        }
+        let complete = pins.complete();
+        drop(pins);
+        if retry {
+            let blobs = self.clone();
+            tokio::spawn(async move { blobs.resume_pins().await });
+        }
+        Ok(complete)
     }
 
     fn commit_pin(&self, key: &str, next_record: Option<PinRecord>) -> Result<(), std::io::Error> {
         let mut pins = lock(&self.inner.pins);
-        let mut next_values: Vec<&PinRecord> = pins
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Row<'a> {
+            Download(&'a PinRecord),
+            Damaged(&'a Value),
+        }
+        let rows: Vec<_> = pins
             .by_key
             .iter()
             .filter(|(k, _)| k.as_str() != key)
-            .map(|(_, v)| v)
+            .map(|(_, v)| Row::Download(v))
+            .chain(next_record.as_ref().map(Row::Download))
+            .chain(pins.damaged.iter().map(Row::Damaged))
             .collect();
-        if let Some(ref record) = next_record {
-            next_values.push(record);
-        }
-        let payload = serde_json::to_vec(&next_values).map_err(std::io::Error::other)?;
-        let path = self.inner.storage.join("pins.json");
-        write_private_atomic(&path, &payload)?;
+        let mut payload = serde_json::to_vec(&rows).map_err(std::io::Error::other)?;
+        payload.push(b'\n');
+        write_json_state(&self.inner.storage.join("pins.json"), &payload)
+            .map_err(|err| std::io::Error::other(err.message()))?;
         if let Some(prev) = pins.by_key.remove(key)
             && let Some(prev_blob) = parse_hex32(&prev.blobs)
         {
@@ -1220,75 +1280,75 @@ where
             if pins.jobs.contains_key(key) || pins.queue.iter().any(|k| k == key) {
                 return;
             }
+            pins.waiting.retain(|k| k != key);
             pins.queue.push(key.to_owned());
         }
         self.pump_pins();
     }
 
-    fn retry_pin_later(&self, key: String) {
-        if self.inner.host.closing() {
+    fn finish_pin_download(&self, key: String, done: bool) {
+        let mut pins = lock(&self.inner.pins);
+        // A cancelled job must not retire a newer request for the same key.
+        if pins
+            .jobs
+            .get(&key)
+            .is_none_or(|job| job.id() != tokio::task::id())
+        {
             return;
         }
-        let schedule = {
-            let mut pins = lock(&self.inner.pins);
-            if !pins.by_key.contains_key(&key) {
-                return;
-            }
-            if !pins.queue.contains(&key) {
-                pins.queue.push(key);
-            }
-            if pins.retry_scheduled {
-                false
-            } else {
-                pins.retry_scheduled = true;
-                true
-            }
-        };
-        if !schedule {
+        pins.jobs.remove(&key);
+        if done || !pins.by_key.contains_key(&key) || self.inner.host.closing() {
             return;
         }
+        // Completions pump the ready queue immediately. Only the timer can promote failures.
+        pins.waiting.push(key);
+        if pins.retry_scheduled {
+            return;
+        }
+        pins.retry_scheduled = true;
         let blobs = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(PIN_RETRY_DELAY).await;
-            lock(&blobs.inner.pins).retry_scheduled = false;
+            {
+                let mut pins = lock(&blobs.inner.pins);
+                pins.retry_scheduled = false;
+                let PinState { queue, waiting, .. } = &mut *pins;
+                queue.append(waiting);
+            }
             blobs.pump_pins();
         });
     }
 
     fn pump_pins(&self) {
         while !self.inner.host.closing() {
-            let next = {
-                let mut pins = lock(&self.inner.pins);
-                if pins.jobs.len() >= PIN_CONCURRENCY || pins.queue.is_empty() {
-                    break;
-                }
-                let key = pins.queue.remove(0);
-                pins.by_key.get(&key).cloned().map(|rec| (key, rec))
-            };
-            let Some((key, record)) = next else {
+            // Claim the slot and publish its handle under the same lock as completion.
+            let mut pins = lock(&self.inner.pins);
+            if pins.jobs.len() >= PIN_CONCURRENCY || pins.queue.is_empty() {
+                break;
+            }
+            let key = pins.queue.remove(0);
+            let Some(record) = pins.by_key.get(&key).cloned() else {
                 continue;
             };
             let Some(blob_key) = parse_hex32(&record.blobs) else {
                 continue;
             };
-            if self.is_owned_blob(&blob_key) {
-                continue;
-            }
             let blobs = self.clone();
-            let job_key = key.clone();
             let handle = tokio::spawn(async move {
                 let done = blobs.run_pin_download(&record, blob_key).await;
-                lock(&blobs.inner.pins).jobs.remove(&job_key);
-                if !done && !blobs.inner.host.closing() {
-                    blobs.retry_pin_later(job_key);
-                }
+                blobs.finish_pin_download(record.key, done);
                 blobs.pump_pins();
             });
-            lock(&self.inner.pins).jobs.insert(key, handle);
+            pins.jobs.insert(key, handle);
         }
     }
 
     async fn run_pin_download(&self, record: &PinRecord, blob_key: [u8; 32]) -> bool {
+        #[cfg(test)]
+        {
+            let mut pins = lock(&self.inner.pins);
+            *pins.starts.entry(record.key.clone()).or_default() += 1;
+        }
         let start = record.blob.block_offset;
         let len = record.blob.block_length;
         if len == 0 {
@@ -1297,9 +1357,12 @@ where
         let Some(end) = start.checked_add(len) else {
             return true;
         };
-        let owned = self.is_owned_blob(&blob_key);
-        let holds = self.holds_all(&blob_key);
-        self.inner.swarm.want(blob_key, owned, holds);
+        if self.is_owned_blob(&blob_key) {
+            return true;
+        }
+        self.inner
+            .swarm
+            .want(blob_key, false, self.holds_all(&blob_key));
         let Ok(core) = self.blob_core(&blob_key).await else {
             return false;
         };
@@ -1328,7 +1391,8 @@ where
         let mut events = core.events();
         let bag = RequestBag::new();
         let download = core.download_with_bag(start, Some(end), true, bag.clone());
-        let deadline = tokio::time::sleep(Duration::from_millis(PIN_STALL_MS));
+        let stall = Duration::from_millis(PIN_STALL_MS);
+        let deadline = tokio::time::sleep(stall);
         tokio::pin!(deadline, download);
         let ok = loop {
             tokio::select! {
@@ -1339,6 +1403,12 @@ where
                         || self.cache_floor_bytes().is_some_and(|room| room < BLOB_BLOCK_SIZE)
                     {
                         break false;
+                    }
+                    // A lagged receiver may have missed a committed block.
+                    if matches!(event, Ok(CoreEvent::Download { .. })
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
+                    {
+                        deadline.as_mut().reset(tokio::time::Instant::now() + stall);
                     }
                 }
             }
@@ -1366,6 +1436,7 @@ where
         let handle = {
             let mut pins = lock(&self.inner.pins);
             pins.queue.retain(|k| k != key);
+            pins.waiting.retain(|k| k != key);
             pins.jobs.remove(key)
         };
         if let Some(handle) = handle {
@@ -1378,6 +1449,7 @@ where
         let handles: Vec<tokio::task::JoinHandle<()>> = {
             let mut pins = lock(&self.inner.pins);
             pins.queue.clear();
+            pins.waiting.clear();
             pins.jobs.drain().map(|(_, h)| h).collect()
         };
         for handle in handles {
@@ -1390,6 +1462,7 @@ where
         if key.is_empty() {
             return Err(CodedError::new("key required"));
         }
+        self.check_downloads(true)?;
         if !on {
             let prev = lock(&self.inner.pins).by_key.get(key).cloned();
             let Some(prev) = prev else {
@@ -2542,7 +2615,7 @@ where
                         drop(current);
                         blobs.touch_cached(Some(key));
                         blobs.meter(key, byte_length, from);
-                        blobs.grew(byte_length);
+                        blobs.grew(&listener, byte_length);
                     }
                     CoreEvent::Append { .. } => {
                         let blocks = listener.count_local(0, listener.length());
@@ -2600,7 +2673,17 @@ where
         Some(counter)
     }
 
-    fn grew(&self, byte_length: u64) {
+    fn grew(&self, session: &Session, byte_length: u64) {
+        // The HTTP server owns its request bag and has no before-wait callback. Check each
+        // download, independently of the cap's growth step, and stop only that partial core.
+        if self.media_download_blocked() {
+            if let Some(streams) = lock(&self.inner.streams).clone()
+                && session.count_local(0, session.length()) < session.length()
+            {
+                streams.abort_streams(Some(*session.key()), None);
+            }
+            return;
+        }
         let (max, step, reached) = {
             let mut ceilings = lock(&self.inner.ceilings);
             ceilings.growth += if byte_length > 0 {
@@ -3255,7 +3338,7 @@ where
     ) -> u64 {
         if blob.block_length <= 16
             || self.is_owned_blob(key)
-            || !self.settle_kept().await
+            || !self.settle_kept(false).await
             || self.is_held(key)
         {
             return 0;
@@ -3370,6 +3453,19 @@ where
             .reclaimed_bytes
     }
 
+    pub(crate) fn downloads_incomplete(&self) -> bool {
+        !lock(&self.inner.pins).complete()
+    }
+
+    /// No eviction is possible until downloads are known. Healthy reads never stat the disk.
+    pub(crate) fn media_download_blocked(&self) -> bool {
+        if !self.downloads_incomplete() || !self.disk_below_reserve() {
+            return false;
+        }
+        self.stop_warming();
+        true
+    }
+
     fn disk_below_reserve(&self) -> bool {
         self.inner
             .host
@@ -3387,7 +3483,9 @@ where
     pub async fn cache_room_bytes(&self) -> u64 {
         let floor = self.cache_floor_bytes().unwrap_or(u64::MAX);
         let limit = self.cache_max_bytes();
-        if floor == 0 || limit == 0 {
+        // An incomplete list counts downloads as cache, but cleanup cannot free them.
+        // Use the in-memory state on the playback path and always keep the disk reserve.
+        if floor == 0 || limit == 0 || self.downloads_incomplete() {
             return floor;
         }
         floor.min(limit.saturating_sub(self.cached_total_bytes().await))
@@ -3471,7 +3569,7 @@ where
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
             || self.is_owned_blob(key)
-            || !self.settle_kept().await
+            || !self.settle_kept(false).await
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
@@ -3615,7 +3713,7 @@ where
         let _pass = self.inner.ceiling_pass.lock().await;
         let _ = self.hydrate_cached_lru().await;
         let _ = self.adopt_orphan_cores(false).await;
-        let known = self.settle_kept().await;
+        let known = self.settle_kept(false).await;
         let budget = self.cache_max_bytes();
         let mut total = self.cached_total_bytes().await;
         if !known {
@@ -3964,7 +4062,7 @@ where
         key: Option<&str>,
         keep_blobs_hex: Option<[u8; 32]>,
     ) -> Result<CacheCleared, BlobsError> {
-        if !self.settle_kept().await {
+        if !self.settle_kept(true).await {
             return Err(BlobsError::KeptUnknown);
         }
         if let Some(key) = key {
@@ -4920,6 +5018,8 @@ where
         let mut warm = lock(&self.inner.warm);
         if let Some((_, entry)) = warm.ranges.iter_mut().find(|(t, _)| t == &tag) {
             *entry = bags;
+        } else {
+            destroy_bags(&bags);
         }
     }
 
@@ -4927,10 +5027,14 @@ where
     pub fn set_player_active(&self, active: bool) {
         self.inner.player_active.store(active, Ordering::Release);
         if active {
-            let ranges = std::mem::take(&mut lock(&self.inner.warm).ranges);
-            for (_, bags) in ranges {
-                destroy_bags(&bags);
-            }
+            self.stop_warming();
+        }
+    }
+
+    fn stop_warming(&self) {
+        let ranges = std::mem::take(&mut lock(&self.inner.warm).ranges);
+        for (_, bags) in ranges {
+            destroy_bags(&bags);
         }
     }
 
@@ -5106,7 +5210,9 @@ where
     /// Resolves a media session for `key`, skipping alternate-copy peer waits and overlay
     /// refreshes whenever the requested `blob` range (or whole core) is already stored locally.
     pub async fn resolve_media_blob(&self, key: [u8; 32], blob: Option<BlobId>) -> Option<Session> {
-        self.resolve_http_blob(key, blob).await.map(|r| r.session)
+        self.resolve_http_blob(key, blob, false)
+            .await
+            .map(|r| r.session)
     }
 
     /// `streamProgress()`: per core, the furthest byte a live HTTP or media-session stream read.
@@ -5295,10 +5401,15 @@ where
     }
 
     async fn resolve_http(&self, key: [u8; 32]) -> Option<Resolved> {
-        self.resolve_http_blob(key, None).await
+        self.resolve_http_blob(key, None, true).await
     }
 
-    async fn resolve_http_blob(&self, key: [u8; 32], blob: Option<BlobId>) -> Option<Resolved> {
+    async fn resolve_http_blob(
+        &self,
+        key: [u8; 32],
+        blob: Option<BlobId>,
+        http: bool,
+    ) -> Option<Resolved> {
         let encrypted = lock(&self.inner.ledger).encrypted.contains_key(&key);
         let encryption_key = self.resolve_blob_encryption_key(&key);
         if encrypted && encryption_key.is_none() {
@@ -5329,7 +5440,20 @@ where
             if !blob_local && core.core().peer_count() == 0 {
                 self.inner.swarm.refresh_overlay(None);
             }
-            let mut serve_key = if !blob_local && encryption_key.is_none() {
+            // HTTP registers the requested key, not the failover key. The growth stop must
+            // be able to reach that exact stream. Only the in-app reader can guard a gap.
+            let guarded_http = http && self.downloads_incomplete();
+            if guarded_http
+                && self.media_download_blocked()
+                && (core.length() == 0 || core.count_local(0, core.length()) < core.length())
+            {
+                return None;
+            }
+            let mut serve_key = if !blob_local
+                && encryption_key.is_none()
+                && !guarded_http
+                && !self.media_download_blocked()
+            {
                 self.pick_copy(key).await.unwrap_or(key)
             } else {
                 key
@@ -5597,6 +5721,234 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
         }),
         synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
     }
+}
+
+#[cfg(test)]
+async fn connected_pin_reader(
+    blocks: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::node::core::CoreNode>,
+    Corestore,
+    Session,
+    Arc<Session>,
+) {
+    let dir = tempfile::tempdir().expect("create pin storage");
+    let node = crate::node::core::create_node(json!({
+        "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true, "streamServer": false
+    }))
+    .await
+    .expect("open pinning node");
+    let source = Corestore::open(&dir.path().join("source")).expect("open source store");
+    let writer = source
+        .get(StoreGetOptions::name("film"))
+        .await
+        .expect("open film writer");
+    writer
+        .append(&vec![vec![8; 4096]; blocks])
+        .await
+        .expect("seed film blocks");
+    let blobs = node.blobs();
+    let reader = blobs
+        .blob_core(writer.key())
+        .await
+        .expect("open film reader");
+    let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+    let info = |is_initiator| protomux::StreamInfo {
+        is_initiator,
+        handshake_hash: Some([7; 64]),
+        remote_public_key: None,
+    };
+    let a = protomux::Mux::new(ar, aw, info(true));
+    let b = protomux::Mux::new(br, bw, info(false));
+    writer.core().replicate(&a);
+    reader.core().replicate(&b);
+    tokio::time::timeout(Duration::from_secs(5), reader.get(0, Default::default()))
+        .await
+        .expect("first block arrives within five seconds")
+        .expect("read first film block")
+        .expect("first film block exists");
+    assert!(reader.core().peer_count() > 0);
+    node.set_test_free_bytes(4 << 30);
+    (dir, node, source, writer, reader)
+}
+
+#[cfg(test)]
+async fn wait_for_pin(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pin state changed");
+}
+
+#[cfg(test)]
+async fn advance_pin_clock(elapsed: Duration) {
+    // Let spawned timers register before the jump; keep real time for I/O and its timeouts.
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(elapsed).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_pins_wait_without_blocking_new_or_explicit_downloads() {
+    let (_dir, node, source, writer, reader) = connected_pin_reader(6).await;
+    let blobs = node.blobs();
+    let start = |key: &str, index| {
+        let record: PinRecord = serde_json::from_value(json!({
+            "key": key, "blobs": hex(writer.key()),
+            "blob": {"blockOffset": index, "blockLength": 1, "byteLength": 4096}
+        }))
+        .expect("decode single-block pin");
+        blobs
+            .commit_pin(key, Some(record))
+            .expect("save single-block pin");
+        blobs.queue_pin_download(key);
+    };
+    let starts = |key: &str| {
+        lock(&blobs.inner.pins)
+            .starts
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    };
+    let idle = || wait_for_pin(|| lock(&blobs.inner.pins).jobs.is_empty());
+    node.set_test_free_bytes(1 << 30);
+    start("delayed", 1);
+    // Bound the observation even on the broken engine, which immediately starts the job again.
+    wait_for_pin(|| starts("delayed") >= 2 || lock(&blobs.inner.pins).jobs.is_empty()).await;
+    assert_eq!(starts("delayed"), 1);
+    assert!(!reader.has(1));
+
+    start("removed", 2);
+    start("explicit", 3);
+    idle().await;
+    blobs
+        .pin("removed", false)
+        .await
+        .expect("unpin waiting download");
+    node.set_test_free_bytes(4 << 30);
+    start("new", 4);
+    blobs.queue_pin_download("explicit");
+    idle().await;
+    assert!(reader.has(4) && reader.has(3));
+    assert!(!reader.has(1) && !reader.has(2));
+
+    advance_pin_clock(PIN_RETRY_DELAY).await;
+    wait_for_pin(|| starts("delayed") >= 2).await;
+    idle().await;
+    assert!(reader.has(1));
+    assert!(!reader.has(2));
+    assert_eq!(starts("removed"), 1);
+    assert_eq!(starts("explicit"), 2);
+    assert_eq!(starts("new"), 1);
+
+    node.set_test_free_bytes(1 << 30);
+    start("cancelled", 5);
+    idle().await;
+    blobs.stop_all_pin_downloads();
+    node.set_test_free_bytes(4 << 30);
+    advance_pin_clock(PIN_RETRY_DELAY).await;
+    wait_for_pin(|| !lock(&blobs.inner.pins).retry_scheduled).await;
+    idle().await;
+    assert_eq!(starts("cancelled"), 1);
+    assert!(!reader.has(5));
+    node.close().await.expect("close pinning node");
+    source.close().await;
+}
+
+#[cfg(test)]
+async fn pin_stall_case(progress: bool) {
+    let (_dir, node, source, writer, reader) = connected_pin_reader(1).await;
+    let blobs = node.blobs();
+    let record = serde_json::from_value(json!({
+        "key": "film", "blobs": hex(writer.key()),
+        "blob": {"blockOffset": 1, "blockLength": 2, "byteLength": 8192}
+    }))
+    .expect("decode two-block pin");
+    blobs
+        .commit_pin("film", Some(record))
+        .expect("save two-block pin");
+    blobs.queue_pin_download("film");
+    let starts = || {
+        lock(&blobs.inner.pins)
+            .starts
+            .get("film")
+            .copied()
+            .unwrap_or_default()
+    };
+    let waiting = || {
+        lock(&blobs.inner.pins)
+            .waiting
+            .iter()
+            .any(|key| key == "film")
+    };
+    wait_for_pin(|| starts() == 1).await;
+    if progress {
+        // The writer extends a live range after 70 s, then finishes it at 140 s.
+        advance_pin_clock(Duration::from_secs(70)).await;
+        let mut events = reader.events();
+        writer
+            .append(&[vec![9; 4096]])
+            .await
+            .expect("publish first pinned block");
+        // has(1) is visible before the pin receives its wakeup. Wait for the broadcast.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let CoreEvent::Download { index: 1, .. } =
+                    events.recv().await.expect("receive reader event")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("first block downloaded");
+        advance_pin_clock(Duration::from_secs(70)).await;
+        writer
+            .append(&[vec![10; 4096]])
+            .await
+            .expect("publish final pinned block");
+        wait_for_pin(|| lock(&blobs.inner.pins).jobs.is_empty()).await;
+        assert!(reader.has(2) && !waiting());
+        assert_eq!(starts(), 1);
+    } else {
+        advance_pin_clock(Duration::from_secs(110)).await;
+        assert!(lock(&blobs.inner.pins).jobs.contains_key("film"));
+        advance_pin_clock(Duration::from_secs(10)).await;
+        wait_for_pin(waiting).await;
+        assert!(lock(&blobs.inner.pins).jobs.is_empty());
+        advance_pin_clock(PIN_RETRY_DELAY - Duration::from_secs(10)).await;
+        assert!(waiting());
+        assert_eq!(starts(), 1);
+        advance_pin_clock(Duration::from_secs(10)).await;
+        wait_for_pin(|| starts() == 2).await;
+        assert!(!waiting());
+        blobs.stop_all_pin_downloads();
+    }
+    node.close().await.expect("close pinning node");
+    source.close().await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pin_progress_keeps_a_long_download_running() {
+    tokio::time::timeout(Duration::from_secs(180), pin_stall_case(true))
+        .await
+        .expect("progressing pin completes before timeout");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_pin_waits_for_the_retry_timer() {
+    tokio::time::timeout(Duration::from_secs(220), pin_stall_case(false))
+        .await
+        .expect("stalled pin retries before timeout");
 }
 
 #[cfg(test)]

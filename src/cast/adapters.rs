@@ -136,6 +136,9 @@ impl NodePeer {
 }
 
 impl CastPeer for NodePeer {
+    fn media_download_blocked(&self) -> bool {
+        self.node.blobs().media_download_blocked()
+    }
     fn cache_room_bytes(&self) -> BoxFuture<'_, u64> {
         Box::pin(self.node.blobs().cache_room_bytes())
     }

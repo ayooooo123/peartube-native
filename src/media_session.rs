@@ -137,6 +137,24 @@ pub const MEDIA_CHUNK_BYTES: usize = 60 * 1024;
 const SNIFF_BYTES: u64 = 256;
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(1500);
 
+pub(crate) const NO_MEDIA_SPACE: &str = "Not enough free space to download more media";
+
+/// ByteStream yields one block at a time. On a tight disk locate the next one locally,
+/// without requesting a seek proof or assuming the film's blocks have a uniform size.
+pub(crate) async fn needs_block(core: &hypercore::Core, blob: BlobId, offset: u64) -> bool {
+    if offset == 0 {
+        return !core.has(blob.block_offset);
+    }
+    let Some(pos) = blob.byte_offset.checked_add(offset) else {
+        return true;
+    };
+    !matches!(core.seek(pos, false).await, Ok(Some((index, _))) if core.has(index))
+}
+
+fn space_error() -> bare_rpc::RemoteError {
+    bare_rpc::RemoteError::with_code(NO_MEDIA_SPACE, "507", 507)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -483,7 +501,7 @@ impl MediaSessionManager {
         let core = session.core();
         let active_key = *session.key();
         let probe = req.purpose == "probe";
-        let head = if req.purpose == "download" {
+        let head = if req.purpose == "download" && !node.blobs().media_download_blocked() {
             sniff_head_bytes(&session, blob, true).await
         } else if !probe && core.has(blob.block_offset) {
             // Keep mediaOpen's mime/ext parity with JS src/media-session.js when block 0 is local.
@@ -565,10 +583,19 @@ impl MediaSessionManager {
                         end <= core.length()
                             && core.count_local(rec.blob.block_offset, end) >= rec.blob.block_length
                     }));
+        let node = lock(&self.node).clone();
+        let guarded = node
+            .as_ref()
+            .filter(|node| !local_blob && node.blobs().downloads_incomplete());
+        let blocked = || guarded.is_some_and(|node| node.blobs().media_download_blocked());
+        if req.offset > 0 && blocked() && needs_block(&core, rec.blob, req.offset).await {
+            abort_read(out, space_error()).await;
+            return;
+        }
         let opts = StreamOptions {
             start: req.offset,
             length: Some(length),
-            window_bytes: if rec.probe || local_blob {
+            window_bytes: if rec.probe || local_blob || guarded.is_some() {
                 0
             } else {
                 rec.window_bytes
@@ -578,7 +605,7 @@ impl MediaSessionManager {
 
         // A read that waits on the network gets a stall watch from its first network wait, the
         // seeks of a non-uniform blob included; a fully local blob needs none.
-        let net = lock(&self.node).as_ref().map(|node| node.net());
+        let net = node.as_ref().map(|node| node.net());
         let stall = match net {
             Some(net) if !local_blob => Some(StallTask::start(
                 &self.stall,
@@ -621,6 +648,14 @@ impl MediaSessionManager {
 
         let mut served = 0u64;
         loop {
+            if stream.remaining() > 0
+                && blocked()
+                && needs_block(&core, rec.blob, req.offset + served).await
+            {
+                bag.destroy(NO_MEDIA_SPACE);
+                abort_read(out, space_error()).await;
+                return;
+            }
             let next = tokio::select! {
                 biased;
                 () = until_suspended(&mut suspended) => {
@@ -1009,6 +1044,200 @@ mod tests {
                 _ => None,
             })
             .await
+        }
+    }
+
+    // The peer stays reachable: only the disk guard can keep block 1 off this node.
+    async fn reserve_reader(
+        pins: &str,
+    ) -> (tempfile::TempDir, Arc<CoreNode>, hypercore::Core, Session) {
+        let dir = tempfile::tempdir().expect("create playback storage");
+        std::fs::write(dir.path().join("pins.json"), pins).expect("seed downloads list");
+        let node = crate::node::core::create_node(serde_json::json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true,
+            "streamServer": false
+        }))
+        .await
+        .expect("open playback node");
+        node.set_test_free_bytes(4 << 30);
+        let source =
+            corestore::Corestore::open(&dir.path().join("source")).expect("open source store");
+        let writer = source
+            .get(corestore::GetOptions::name("film"))
+            .await
+            .expect("open film writer");
+        writer
+            .append(&[vec![7; BLOCK_BYTES], vec![8; BLOCK_BYTES]])
+            .await
+            .expect("publish both film blocks");
+        let reader = node
+            .blobs()
+            .blob_core(writer.key())
+            .await
+            .expect("open film reader");
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let info = |is_initiator| protomux::StreamInfo {
+            is_initiator,
+            handshake_hash: Some([7; 64]),
+            remote_public_key: None,
+        };
+        let a = protomux::Mux::new(ar, aw, info(true));
+        let b = protomux::Mux::new(br, bw, info(false));
+        writer.core().replicate(&a);
+        reader.core().replicate(&b);
+        tokio::time::timeout(Duration::from_secs(10), reader.get(0, Default::default()))
+            .await
+            .expect("first block arrives within 10 seconds")
+            .expect("read first film block")
+            .expect("first film block exists");
+        assert!(!reader.has(1));
+        (dir, node, reader.core().clone(), writer)
+    }
+
+    #[tokio::test]
+    async fn downloads_reserve_media_stops_at_the_gap_and_keeps_local_playback() {
+        for broken in [true, false] {
+            let (_dir, node, reader, _writer) =
+                reserve_reader(if broken { "[" } else { "[]" }).await;
+            let media = Arc::new(MediaSessionManager::new());
+            media.set_node(Some(node.clone()));
+            let request = || MediaOpenReq {
+                kind: "p2p".into(),
+                key: String::new(),
+                blobs: hex_lower(reader.key()),
+                blob_spec: vec![0, 2, 0, 0xfe, 0, 0, 2, 0].into(),
+                purpose: "play".into(),
+            };
+            assert_eq!(
+                media
+                    .open(request())
+                    .await
+                    .expect("open partial film")
+                    .handle,
+                HANDLE
+            );
+            node.set_test_free_bytes(1 << 30);
+            let mut player = Player::connect(&media);
+            let read = player.read_all(1).await;
+            if broken {
+                assert!(read.is_err());
+                assert_eq!(
+                    read.expect_err("missing block must stop playback").code,
+                    "507"
+                );
+                assert!(!reader.has(1));
+                media.set_node(None);
+                let retry = Arc::new(MediaSessionManager::new());
+                retry.set_node(Some(node.clone()));
+                retry.open(request()).await.expect("reopen partial film");
+                let mut player = Player::connect(&retry);
+                assert_eq!(
+                    player
+                        .read_all(2)
+                        .await
+                        .expect_err("reopen must obey disk reserve")
+                        .code,
+                    "507"
+                );
+                assert!(!reader.has(1));
+                node.set_test_free_bytes(4 << 30);
+                reader
+                    .get(1, Default::default())
+                    .await
+                    .expect("fetch missing block with space available")
+                    .expect("second film block exists");
+                node.set_test_free_bytes(1 << 30);
+                assert_eq!(
+                    player.read_all(3).await.expect("play fully local film"),
+                    2 * BLOCK_BYTES as u64
+                );
+                retry.set_node(None);
+            } else {
+                assert_eq!(
+                    read.expect("play with healthy downloads list"),
+                    2 * BLOCK_BYTES as u64
+                );
+                media.set_node(None);
+            }
+            node.close().await.expect("close playback node");
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_reserve_cast_stops_at_the_gap_and_keeps_local_playback() {
+        use crate::cast::adapters::NodePeer;
+        use crate::cast::media::{Media, windowed_response};
+        use http_body_util::BodyExt;
+        for broken in [true, false] {
+            let (_dir, node, reader, _writer) =
+                reserve_reader(if broken { "[" } else { "[]" }).await;
+            let media = Arc::new(Media::new(
+                "stream".into(),
+                serde_json::json!({}),
+                String::new(),
+                Some(reader.clone()),
+                hex_lower(reader.key()),
+                Some(BlobId {
+                    block_offset: 0,
+                    block_length: 2,
+                    byte_offset: 0,
+                    byte_length: 2 * BLOCK_BYTES as u64,
+                }),
+                Some(Arc::new(NodePeer::new(node.clone()))),
+            ));
+            let response = || windowed_response(media.clone(), None, false).into_body();
+            let mut body = response();
+            node.set_test_free_bytes(1 << 30);
+            assert_eq!(
+                body.frame()
+                    .await
+                    .expect("first cast frame exists")
+                    .expect("read cached cast frame")
+                    .into_data()
+                    .expect("first cast frame contains data")
+                    .len(),
+                BLOCK_BYTES
+            );
+            let next = body
+                .frame()
+                .await
+                .expect("cast returns a second frame or a disk error");
+            if broken {
+                assert!(next.is_err());
+                assert!(
+                    next.expect_err("missing block must stop cast")
+                        .to_string()
+                        .contains("507")
+                );
+                assert!(response().collect().await.is_err());
+                assert!(!reader.has(1));
+                assert_eq!(media.window_range(), None);
+                node.set_test_free_bytes(4 << 30);
+                reader
+                    .get(1, Default::default())
+                    .await
+                    .expect("fetch missing block with space available")
+                    .expect("second film block exists");
+                node.set_test_free_bytes(1 << 30);
+                assert_eq!(
+                    response()
+                        .collect()
+                        .await
+                        .expect("cast fully local film")
+                        .to_bytes()
+                        .len(),
+                    2 * BLOCK_BYTES
+                );
+            } else {
+                assert_eq!(
+                    next.expect("read second cast frame")
+                        .into_data()
+                        .expect("second cast frame contains data")
+                        .len(),
+                    BLOCK_BYTES
+                );
+            }
+            node.close().await.expect("close playback node");
         }
     }
 

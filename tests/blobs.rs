@@ -368,7 +368,19 @@ struct Harness {
 }
 
 async fn harness(primary: [u8; 32], writer: [u8; 32], clock: u64) -> Harness {
+    harness_with_pins(primary, writer, clock, None).await
+}
+
+async fn harness_with_pins(
+    primary: [u8; 32],
+    writer: [u8; 32],
+    clock: u64,
+    pins: Option<&str>,
+) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
+    if let Some(pins) = pins {
+        std::fs::write(dir.path().join("pins.json"), pins).unwrap();
+    }
     let store = Corestore::open_with_primary_key(dir.path(), primary).expect("corestore");
     let channel = TestChannel::new(primary, writer);
     let swarm = TestSwarm::default();
@@ -1746,6 +1758,77 @@ async fn http_range(
         + 4;
     let body = raw.split_off(end);
     (String::from_utf8(raw).expect("header text"), body)
+}
+
+#[tokio::test]
+async fn downloads_reserve_http_aborts_growth_and_refuses_partial_reopen() {
+    use tokio::io::AsyncReadExt;
+    for cap in [0.0, 1e15] {
+        let h = harness_with_pins([0x41; 32], [0x42; 32], 1, Some("[")).await;
+        h.blobs.set_cache_max_bytes(cap);
+        let (_dir, _store, writer) = film_writer(3).await;
+        let key = *writer.key();
+        let viewer = h.blobs.blob_core(&key).await.unwrap();
+        fetch(&writer, &viewer, &[0]).await;
+        counted(&h, &key, 1).await;
+        // Leave the last block unavailable. Only cancellation can end the open response.
+        writer.clear(2, 3).await.unwrap();
+        let addr = h
+            .blobs
+            .start_server("127.0.0.1:0".parse().unwrap(), 96 << 20)
+            .await
+            .unwrap();
+        let entry: Announce = serde_json::from_value(json!({
+            "type": "announce", "id": "clip:reserve", "title": "Reserve",
+            "size": 12288, "sha256": hex(&[0; 32]), "blobs": hex(&key),
+            "blob": { "blockOffset": 0, "blockLength": 3, "byteOffset": 0, "byteLength": 12288 }
+        }))
+        .unwrap();
+        let url = h.blobs.stream_url(&entry);
+        let query = url.split_once("/?").unwrap().1;
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(
+                format!("GET /?{query} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut first = vec![0; 4096];
+        tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        h.host.set_free_bytes(Some(1 << 30));
+        let link = connect(&writer, &viewer);
+        counted(&h, &key, 2).await;
+        let mut rest = Vec::new();
+        let ended =
+            tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok());
+        h.blobs.stop_server().await;
+        let (head, _) = http_range(&h, &key, 3, 0, 4095).await;
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(viewer.count_local(0, 3), 2);
+        link.0.destroy();
+        link.1.destroy();
+        h.store.close().await;
+    }
+}
+
+#[tokio::test]
+async fn downloads_reserve_http_fully_local_film_still_plays() {
+    let h = harness_with_pins([0x43; 32], [0x44; 32], 1, Some("[")).await;
+    let (_dir, _store, writer) = film_writer(2).await;
+    let key = *writer.key();
+    let viewer = h.blobs.blob_core(&key).await.unwrap();
+    fetch(&writer, &viewer, &[0, 1]).await;
+    counted(&h, &key, 2).await;
+    h.host.set_free_bytes(Some(1 << 30));
+    let (head, body) = http_range(&h, &key, 2, 0, 8191).await;
+    assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+    assert!(body == [data(4096), data(4096)].concat());
+    h.store.close().await;
 }
 
 #[tokio::test]
