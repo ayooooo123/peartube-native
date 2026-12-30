@@ -207,6 +207,8 @@ struct DiskHostInner {
     guest: bool,
     store: Corestore,
     now_ms: AtomicU64,
+    /// Runs once, inside the next look at the clock.
+    at_clock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Bytes the fake disk has for this store and free space; 0 for a disk that is never short.
     disk: AtomicU64,
     closing: AtomicBool,
@@ -231,6 +233,7 @@ impl DiskHost {
             guest: false,
             store,
             now_ms: AtomicU64::new(now),
+            at_clock: Mutex::new(None),
             disk: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             compactions: Mutex::new(Vec::new()),
@@ -252,6 +255,11 @@ impl BlobHost for DiskHost {
     }
     fn update(&self) {}
     fn now_ms(&self) -> u64 {
+        // Taken out first: what it runs may look at the clock too.
+        let at_clock = self.0.at_clock.lock().unwrap().take();
+        if let Some(run) = at_clock {
+            run();
+        }
         self.0.now_ms.load(Ordering::Relaxed)
     }
     fn has_vault(&self) -> bool {
@@ -1964,7 +1972,7 @@ async fn a_trim_stops_when_its_player_closes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cache_limit_forgets_the_place_of_a_player_that_closed() {
     const BLOCKS: u64 = 192;
-    let (tv, [film, other]) = Tv::open([("film", BLOCKS), ("other", 24)]).await;
+    let (tv, [other, film]) = Tv::open([("other", 24), ("film", BLOCKS)]).await;
     let player = Player::of([plays(1, film, BLOCKS, BLOCKS)]);
     // Read from the disk: a film that is open here is not cleared.
     let (store, disc) = (tv.store.clone(), tv.blobs.blob_disc(&other));
@@ -2041,6 +2049,46 @@ async fn a_closed_film_is_kept_for_a_second_play() {
     tv.blobs.enforce_cache_ceiling(None).await;
     assert_eq!(tv.on_disk(film), 0, "the closed film makes room");
     assert!(tv.on_disk(next) > 0, "the film that plays");
+    tv.close().await;
+}
+
+/// The film opened last is the one that plays, also when both were opened in one millisecond.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_film_takes_its_place_when_both_open_in_one_millisecond() {
+    const BLOCKS: u64 = 48;
+    // The test clock stands still here, so both films have the same time.
+    let (tv, [film, next]) = Tv::open([("film", BLOCKS), ("next", BLOCKS)]).await;
+    let player = tv.play_and_close(film, BLOCKS);
+    tv.blobs.blob_core(&next).await.expect("open the next film");
+    let plays_next = plays(2, next, BLOCKS, BLOCKS);
+    player.films.lock().unwrap().push(plays_next);
+    tv.leave_free(1900 * MIB);
+    tv.blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(tv.on_disk(film), 0, "the closed film makes room");
+    assert!(tv.on_disk(next) > 0, "the film that plays");
+    tv.close().await;
+}
+
+/// A cache pass reads the clock once, while it chooses the film that plays. A film opened at that
+/// moment comes too late to be chosen, and must not lose its blocks as it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_film_opened_while_a_cache_pass_chooses_keeps_its_blocks() {
+    const BLOCKS: u64 = 48;
+    let (tv, [starts, plays]) = Tv::open([("starts", BLOCKS), ("plays", BLOCKS)]).await;
+    tv.leave_free(1900 * MIB);
+    // The first pass of a start looks for unlisted films, and that reads the clock earlier.
+    tv.blobs.adopt_orphan_cores(false).await;
+    let (blobs, runtime) = (tv.blobs.clone(), tokio::runtime::Handle::current());
+    *tv.host.0.at_clock.lock().unwrap() = Some(Box::new(move || {
+        tokio::task::block_in_place(|| runtime.block_on(blobs.blob_core(&starts)))
+            .expect("open the film that starts");
+    }));
+    tv.blobs.enforce_cache_ceiling(None).await;
+    let opened = tv.host.0.at_clock.lock().unwrap().is_none();
+    assert!(opened, "the film was opened during the pass");
+    // Opened any earlier, the other film would have been chosen, and this one cleared.
+    assert_eq!(tv.on_disk(plays), BLOCKS, "the film the pass chose");
+    assert_eq!(tv.on_disk(starts), BLOCKS, "the film that starts");
     tv.close().await;
 }
 
