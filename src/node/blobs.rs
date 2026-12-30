@@ -2316,7 +2316,10 @@ where
         }
     }
 
+    /// Order 0 is a film not touched in this run: only its time counts. Touches start at 2, so a
+    /// pass that begins before the first one still sees it.
     fn load_lru(&self) {
+        lock(&self.inner.ledger).next_use_seq = 1;
         let path = self.inner.storage.join("cache-lru.json");
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
@@ -2331,9 +2334,7 @@ where
                 continue;
             }
             let Some(key) = parse_hex32(&k) else { continue };
-            ledger.next_use_seq += 1;
-            let seq = ledger.next_use_seq;
-            ledger.last_used.insert(key, (at, seq));
+            ledger.last_used.insert(key, (at, 0));
         }
     }
 
@@ -3853,7 +3854,7 @@ where
                 .iter()
                 .filter(|(key, _)| cores.map.contains_key(*key) && !closed.contains(*key))
                 // Two films can be opened in one millisecond: the order of their opens decides.
-                .max_by_key(|(_, (_, seq))| *seq)
+                .max_by_key(|(_, (at, seq))| (*seq, *at))
                 .map(|(key, (at, _))| (*key, *at))
         };
         let now = self.inner.host.now_ms();
