@@ -1440,6 +1440,8 @@ fn sync_dir_with_quarantine(dir: &Path, quarantine_path: &Path) -> Result<(), St
 /// closed. The app tolerates filesystems that cannot fsync a directory; those errnos are ignored.
 pub(crate) fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
     let file = fs::File::open(dir)?;
+    #[cfg(test)]
+    write_steps::done("flush folder", dir)?;
     match file.sync_all() {
         Ok(()) => Ok(()),
         Err(e) if dir_sync_unsupported(&e) => Ok(()),
@@ -1647,10 +1649,7 @@ pub(crate) fn write_json_state_mode(
         fs::rename(&tmp, path)?;
         #[cfg(test)]
         write_steps::done("rename", path)?;
-        sync_parent_dir(parent)?;
-        #[cfg(test)]
-        write_steps::done("flush folder", path)?;
-        Ok(())
+        sync_parent_dir(parent)
     })();
 
     if let Err(e) = write {
@@ -1674,7 +1673,8 @@ pub(crate) mod write_steps {
         static WATCHER: RefCell<Option<Watcher>> = const { RefCell::new(None) };
     }
 
-    /// Runs `run` while `watcher` sees each finished step and the state file that it is for.
+    /// Runs `run` while `watcher` sees each finished step and the state file that it is for. A
+    /// "flush folder" comes with the folder, just before the call.
     pub(crate) fn watch<T>(
         watcher: impl FnMut(&str, &Path) -> std::io::Result<()> + 'static,
         run: impl FnOnce() -> T,
