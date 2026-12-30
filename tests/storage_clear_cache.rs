@@ -355,6 +355,7 @@ enum SavedList {
     UnnamedLog,
     UnnamedHole,
     UnnamedLargePrefix,
+    ForgedName,
     BadJobs,
     QuarantinedJobs,
     ReplacedJobs,
@@ -422,6 +423,11 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     ) {
         log.set_user_data("referrer", None).await.unwrap();
         assert!(log.user_data("referrer").unwrap().is_none());
+    }
+    if list == SavedList::ForgedName {
+        store
+            .set_alias(*store.namespace_key(), "blobs-7", *log.key())
+            .unwrap();
     }
     if matches!(list, SavedList::SparseLog | SavedList::UnnamedHole) {
         log.clear(0, 1).await.unwrap();
@@ -533,7 +539,7 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         );
     } else if !matches!(
         list,
-        SavedList::Intact | SavedList::Empty | SavedList::Unreadable
+        SavedList::Intact | SavedList::Empty | SavedList::Unreadable | SavedList::ForgedName
     ) {
         assert_eq!(held, [3, 3, 3]);
         if ceiling {
@@ -880,6 +886,149 @@ async fn saved_list_former_log_lost_its_referrer() {
         saved_list_cleanup(SavedList::UnnamedHole, ceiling).await;
         saved_list_cleanup(SavedList::UnnamedLargePrefix, ceiling).await;
     }
+}
+
+/// A name can point at any core. One that did not make this log must not hide what the log saved.
+#[tokio::test]
+async fn saved_list_forged_media_name_does_not_hide_a_log() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::ForgedName, ceiling).await;
+    }
+}
+
+/// An account as the phone makes it. Its first start streams a film and lists a saved one, and the
+/// saved list stays empty. Returns the options of the next start and both films.
+async fn first_account_start(dir: &Path) -> (Value, Arc<CoreNode>, [[u8; 32]; 2]) {
+    const PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let identity = peartube_native::mnemonic::derive_identity(PHRASE).unwrap();
+    let next = json!({
+        "storage": dir, "bootstrap": [], "join": false, "lan": false, "worklet": true,
+        "streamServer": false, "tracker": identity.channel_key.as_str()
+    });
+    let mut first = next.clone();
+    first["mnemonic"] = json!(PHRASE);
+    first["found"] = json!(true);
+    let node = create_node(first).await.unwrap();
+    node.claim_with_mnemonic(PHRASE, "Phone").await.unwrap();
+    node.account_claim_device("Phone").await.unwrap();
+
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let blocks = vec![payload_block(1, BLOCK); 3];
+    let streamed = replicate_readonly_core(&writer, node.store(), "streamed", &blocks).await;
+    let saved = replicate_readonly_core(&writer, node.store(), "saved", &blocks).await;
+    writer.close().await;
+    for key in [streamed, saved] {
+        node.blob_core(&hex_encode(&key)).await.unwrap();
+    }
+    let size = 3 * BLOCK;
+    node.append(json!({
+        "type":"announce","id":"imdb:tt9900001","title":"Saved","size":size,
+        "sha256":"ab".repeat(32),"blobs":hex_encode(&saved),
+        "blob":{"blockOffset":0,"blockLength":3,"byteOffset":0,"byteLength":size}
+    }))
+    .await
+    .unwrap();
+    (next, node, [streamed, saved])
+}
+
+/// Blocks of the streamed and the saved film that stay after a cleanup of the second start.
+async fn cleanup_after_restart(ceiling: bool, lost_log: bool) -> [u64; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let (next, node, films) = first_account_start(dir.path()).await;
+    node.close().await.unwrap();
+    drop(node);
+    let list = std::fs::read(dir.path().join("kept-copies.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&list).unwrap(), json!([]));
+    if lost_log {
+        let store = open_disk_store(dir.path());
+        let log = store
+            .get(StoreGetOptions::name("former-channel"))
+            .await
+            .unwrap();
+        log.append(&[vec![0u8; 8]]).await.unwrap();
+        log.close();
+        store.close().await;
+    }
+    let node = create_node(next).await.unwrap();
+    if ceiling {
+        node.set_cache_max_bytes(1.0).await;
+        node.enforce_cache_ceiling(None).await.unwrap();
+    } else {
+        let cleared = node.clear_cache(None, None).await;
+        println!("Clear cache: {:?}", cleared.map(|c| c.cleared_bytes));
+    }
+    let mut held = [0; 2];
+    for (count, key) in held.iter_mut().zip(films) {
+        let core = node.store().get(StoreGetOptions::key(key)).await.unwrap();
+        *count = core.count_local(0, 3);
+        core.close();
+    }
+    node.close().await.unwrap();
+    held
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_clear_cache_frees_streams_after_a_restart() {
+    assert_eq!(cleanup_after_restart(false, false).await, [0, 3]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_ceiling_frees_streams_after_a_restart() {
+    assert_eq!(cleanup_after_restart(true, false).await, [0, 3]);
+}
+
+/// The log of an earlier channel that lost the channel's name can have listed any film.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_with_a_log_that_lost_its_channel_clears_nothing() {
+    for ceiling in [true, false] {
+        assert_eq!(cleanup_after_restart(ceiling, true).await, [3, 3]);
+    }
+}
+
+/// Holds the streamed film as a save does, then releases it as the cancel of that save does.
+async fn cancelled_save_is_released(node: &CoreNode, storage: &Path, film: &[u8; 32]) -> bool {
+    let hex = hex_encode(film);
+    // An unknown list is written to its second copy only.
+    let listed = || {
+        ["kept-copies.json", "kept-copies.json.bak"]
+            .iter()
+            .any(|name| std::fs::read_to_string(storage.join(name)).is_ok_and(|l| l.contains(&hex)))
+    };
+    node.hold_copy(&hex).await.unwrap();
+    assert!(listed(), "the save holds its film");
+    node.release_copy(&hex);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while listed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_releases_a_cancelled_save_on_its_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, node, [streamed, _]) = first_account_start(dir.path()).await;
+    let released = cancelled_save_is_released(&node, dir.path(), &streamed).await;
+    node.close().await.unwrap();
+    assert!(released, "the cancelled save keeps its film");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_releases_a_cancelled_save_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (next, node, [streamed, _]) = first_account_start(dir.path()).await;
+    node.close().await.unwrap();
+    drop(node);
+    let node = create_node(next).await.unwrap();
+    // The first pass of a start checks the empty list.
+    node.enforce_cache_ceiling(None).await.unwrap();
+    let released = cancelled_save_is_released(&node, dir.path(), &streamed).await;
+    node.close().await.unwrap();
+    assert!(released, "the cancelled save keeps its film");
 }
 
 #[tokio::test]
