@@ -3852,7 +3852,8 @@ where
                 .last_used
                 .iter()
                 .filter(|(key, _)| cores.map.contains_key(*key) && !closed.contains(*key))
-                .max_by_key(|(_, (at, seq))| (*at, u64::MAX - *seq))
+                // Two films can be opened in one millisecond: the order of their opens decides.
+                .max_by_key(|(_, (_, seq))| *seq)
                 .map(|(key, (at, _))| (*key, *at))
         };
         let now = self.inner.host.now_ms();
