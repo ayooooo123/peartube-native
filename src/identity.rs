@@ -270,11 +270,19 @@ impl SeedSwitch {
     /// `commit()`: keep the new seed and wipe the snapshot.
     pub fn commit(self) {}
 
-    /// Puts `vault.enc`, then `identity.json`, back with no identity loaded: the rollback on
+    /// Puts `vault.enc` and `identity.json` back with no identity loaded: the rollback on
     /// disk for a node that closed while its switch ran, so that it starts on the old vault.
-    pub fn restore_files(self) -> Result<(), IdentityError> {
-        restore_file(&self.vault_path, self.vault_file.as_deref())?;
-        restore_file(&self.identity_path, self.identity_file.as_deref())
+    pub fn restore_files(&self) -> Result<(), IdentityError> {
+        if self.vault_file.is_some() {
+            restore_file(&self.vault_path, self.vault_file.as_deref())?;
+        }
+        restore_file(&self.identity_path, self.identity_file.as_deref())?;
+        // A vault made during the switch holds the only other copy of the seed: it goes after
+        // identity.json is back.
+        if self.vault_file.is_none() {
+            restore_file(&self.vault_path, None)?;
+        }
+        Ok(())
     }
 }
 
@@ -294,35 +302,18 @@ fn locked_error() -> IdentityError {
     IdentityError::new("vault_locked")
 }
 
-/// Writes `bytes` to `path` through `.tmp` and a rename, mode `0600`.
-fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut handle = options.open(&tmp)?;
-    handle.write_all(bytes)?;
-    drop(handle);
-    fs::rename(&tmp, path)
-}
-
 /// Puts a file back as a snapshot saw it: its bytes, or no file.
 fn restore_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), IdentityError> {
-    let restored = match bytes {
-        Some(bytes) => write_file_0600(path, bytes),
+    match bytes {
+        Some(bytes) => crate::external::store::write_json_state(path, bytes)
+            .map_err(|error| IdentityError::new(error.message())),
         None => match fs::remove_file(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(IdentityError::new(e.to_string()))
+            }
+            _ => Ok(()),
         },
-    };
-    restored.map_err(|e| IdentityError::new(e.to_string()))
+    }
 }
 
 /// A file's bytes, or `None` when there is no file.
@@ -827,9 +818,9 @@ impl<C: Channel> Identity<C> {
                 "Unlock the existing vault before changing it",
             ));
         }
-        if self.vault.is_none() {
-            self.ensure_vault();
-        }
+        let had_identity = self.vault.is_some();
+        let was_dirty = self.dirty;
+        self.ensure_vault();
         let slot = resolve_setup_slot(opts);
         let payload = json!({
             "masterSeed": self.current_seed_hex,
@@ -856,7 +847,17 @@ impl<C: Channel> Identity<C> {
         let vmk_hex = js_string_or_empty(opts.get("vmkHex"));
         let res = self
             .vault_mgr
-            .setup(&payload, meta, &vmk_hex, Some(&slot))?;
+            .setup(&payload, meta, &vmk_hex, Some(&slot))
+            .inspect_err(|_| {
+                // A guest stays a guest: the identity made for this vault goes with it.
+                if !had_identity {
+                    if let Some(mut made) = self.vault.take() {
+                        made.zeroize();
+                    }
+                    self.current_seed_hex.zeroize();
+                    self.dirty = was_dirty;
+                }
+            })?;
         self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
         self.dirty = false;
         self.channel.update();
@@ -1180,9 +1181,10 @@ impl<C: Channel> Identity<C> {
         self.current_seed_hex.zeroize();
         self.current_seed_hex.clear();
         if self.vault_mgr.is_locked() {
-            restore_file(self.vault_mgr.vault_file(), snapshot.vault_file.as_deref())?;
+            let restored = snapshot.restore_files();
             self.vault_mgr = VaultManager::new(&self.storage);
             self.access_keys.clear();
+            restored?;
         } else {
             self.current_seed_hex = std::mem::take(&mut snapshot.seed_hex);
             if !self.current_seed_hex.is_empty() {
@@ -1191,8 +1193,8 @@ impl<C: Channel> Identity<C> {
             if self.vault_mgr.is_configured() {
                 self.save_identity()?;
             }
+            restore_file(&self.file, snapshot.identity_file.as_deref())?;
         }
-        restore_file(&self.file, snapshot.identity_file.as_deref())?;
         self.dirty = false;
         self.channel.update();
         Ok(())

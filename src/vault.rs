@@ -584,6 +584,11 @@ fn unwrap_from_slot(slot: &VaultSlot, creds: &Value) -> Option<[u8; 32]> {
     None
 }
 
+/// Compares two vault keys in constant time.
+fn same_key(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
 fn write_atomic_0600(path: &Path, text: &str) -> Result<(), VaultError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| VaultError::new(e.to_string()))?;
@@ -698,9 +703,22 @@ impl VaultManager {
         let mut text =
             serde_json::to_string_pretty(&next).map_err(|e| VaultError::new(e.to_string()))?;
         text.push('\n');
-        write_atomic_0600(&self.vault_file, &text)?;
+        crate::external::store::write_json_state(&self.vault_file, text.as_bytes())
+            .map_err(|error| VaultError::new(error.message()))?;
         self.envelope = Some(next);
         Ok(())
+    }
+
+    /// Saves the vault that setup made and proves that the file itself opens: the caller empties
+    /// the readable seed next.
+    fn save_and_reopen(&mut self, next: VaultEnvelope, key: &[u8; 32]) -> Result<(), VaultError> {
+        self.save_envelope(next)?;
+        self.load_envelope();
+        self.envelope
+            .as_ref()
+            .and_then(|env| decrypt_vault_payload(&env.nonce, &env.ct, key))
+            .map(|_| ())
+            .ok_or_else(|| VaultError::new("The new vault.enc does not open, so setup stopped"))
     }
 
     fn set_vmk(&mut self, key: [u8; 32]) {
@@ -762,6 +780,9 @@ impl VaultManager {
         }
     }
 
+    /// Makes the vault. One that is there keeps its key, which other sealed files and unlock slots
+    /// need: a setup with the same key (a retry) saves the payload and adds a new slot, any other
+    /// setup fails.
     pub fn setup(
         &mut self,
         payload: &Value,
@@ -769,6 +790,11 @@ impl VaultManager {
         vmk_hex: &str,
         slot: Option<&Value>,
     ) -> Result<VaultSetupResult, VaultError> {
+        if self.envelope.is_none() && self.vault_file.exists() {
+            return Err(VaultError::new(
+                "The saved vault.enc cannot be read, so it was not replaced",
+            ));
+        }
         let clean_vmk = vmk_hex.trim().to_lowercase();
         let mut key_buf: [u8; 32] = if clean_vmk.is_empty() {
             rand::random()
@@ -776,13 +802,30 @@ impl VaultManager {
             parse_hex32(&clean_vmk)
                 .ok_or_else(|| VaultError::new("Vault master key must be 64 hex characters"))?
         };
+        let before = self.envelope.clone();
         let result = (|| {
+            if before.is_some() && !self.vmk.is_some_and(|current| same_key(&current, &key_buf)) {
+                return Err(VaultError::new(
+                    "This device already has a vault, so nothing was changed",
+                ));
+            }
             let (nonce, ct) =
                 encrypt_vault_payload(&with_extras(payload, &self.payload_extras), &key_buf, None)?;
-            let slots = match slot {
-                Some(s) => vec![build_slot_record(&key_buf, s)?],
-                None => Vec::new(),
-            };
+            let mut slots = before
+                .as_ref()
+                .map(|env| env.slots.clone())
+                .unwrap_or_default();
+            if let Some(opts) = slot {
+                let record = build_slot_record(&key_buf, opts)?;
+                // A slot without a wrapped key only names the holder of the vault key: a retry
+                // does not name it twice.
+                let named = slots
+                    .iter()
+                    .any(|s| s.kind == record.kind && s.wrapped_vmk.is_none());
+                if record.wrapped_vmk.is_some() || !named {
+                    slots.push(record);
+                }
+            }
             let next = VaultEnvelope {
                 v: VAULT_VERSION,
                 alg: "xsalsa20-poly1305".to_owned(),
@@ -794,7 +837,14 @@ impl VaultManager {
                 ct,
                 slots,
             };
-            self.save_envelope(next)?;
+            if let Err(error) = self.save_and_reopen(next, &key_buf) {
+                // The seed is still readable, and the next start must not find half a vault.
+                if before.is_none() {
+                    fs::remove_file(&self.vault_file).ok();
+                }
+                self.envelope = before;
+                return Err(error);
+            }
             self.set_vmk(key_buf);
             Ok(VaultSetupResult {
                 vmk_hex: hex_encode(&key_buf),
