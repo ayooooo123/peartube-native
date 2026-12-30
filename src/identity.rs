@@ -1296,7 +1296,10 @@ fn is_safe_integer(number: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external::store::write_steps;
+    use std::cell::RefCell;
     use std::path::Path;
+    use std::rc::Rc;
 
     #[derive(Clone)]
     struct MockChannel;
@@ -1581,5 +1584,301 @@ mod tests {
         let rotation = block_on(identity.rotate_epoch()).expect("an unlocked vault rotates");
         let error = block_on(rotation.append()).expect_err("append failure must surface");
         assert_eq!(error.message(), "append failed");
+    }
+
+    /// An account whose seed is readable in identity.json, as every device has it before a vault.
+    fn seeded(dir: &Path) -> Identity<MockChannel> {
+        let mut ctx = context(dir);
+        ctx.master_seed = Some("5a".repeat(32));
+        let mut identity = Identity::new(ctx).expect("identity");
+        identity.save_identity().expect("save");
+        assert_eq!(readable_seed(dir), "5a".repeat(32), "control");
+        identity
+    }
+
+    fn readable_seed(dir: &Path) -> String {
+        let bytes = std::fs::read(dir.join("identity.json")).expect("identity.json");
+        let saved: Value = serde_json::from_slice(&bytes).expect("json");
+        saved["masterSeed"].as_str().expect("masterSeed").to_owned()
+    }
+
+    /// The seed that a fresh start reads from vault.enc with these credentials.
+    fn seed_in_vault(dir: &Path, creds: &Value) -> Option<String> {
+        let payload = VaultManager::new(dir).unlock(creds).ok()?;
+        Some(payload["masterSeed"].as_str()?.to_owned())
+    }
+
+    fn passphrase(text: &str) -> Value {
+        json!({ "passphrase": text, "iterations": 10_000 })
+    }
+
+    fn file_name(path: &Path) -> String {
+        path.file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn setup_empties_the_readable_seed_only_after_the_vault_is_on_disk_and_opens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut identity = seeded(dir.path());
+        let keychain = json!({ "vmkHex": "c1".repeat(32), "slotKind": "keychain" });
+        let steps = Rc::new(RefCell::new(Vec::new()));
+        let (log, root, creds) = (Rc::clone(&steps), dir.path().to_owned(), keychain.clone());
+        write_steps::watch(
+            move |step, path| {
+                let file = file_name(path);
+                if file == "identity.json" && step == "write" {
+                    let opens = seed_in_vault(&root, &creds) == Some("5a".repeat(32));
+                    log.borrow_mut().push(format!("vault opens: {opens}"));
+                }
+                log.borrow_mut().push(format!("{step} {file}"));
+                Ok(())
+            },
+            || identity.setup_vault(&keychain),
+        )
+        .expect("setup");
+        assert_eq!(
+            *steps.borrow(),
+            [
+                "write vault.enc",
+                "flush vault.enc",
+                "rename vault.enc",
+                "flush folder vault.enc",
+                "vault opens: true",
+                "write identity.json",
+                "flush identity.json",
+                "rename identity.json",
+                "flush folder identity.json",
+            ]
+        );
+        assert_eq!(readable_seed(dir.path()), "");
+    }
+
+    /// What a power cut leaves of a file that was renamed before its bytes were on disk.
+    #[test]
+    fn a_setup_whose_vault_is_empty_after_the_save_keeps_the_readable_seed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut identity = seeded(dir.path());
+        let result = write_steps::watch(
+            |step, path| match (step, file_name(path).as_str()) {
+                ("rename", "vault.enc") => std::fs::write(path, ""),
+                _ => Ok(()),
+            },
+            || identity.setup_vault(&passphrase("first passphrase")),
+        );
+        assert_eq!(
+            readable_seed(dir.path()),
+            "5a".repeat(32),
+            "the only good copy of the seed stays"
+        );
+        assert!(result.is_err(), "setup says that it failed");
+        assert!(!identity.is_vault_configured());
+        assert!(!dir.path().join("vault.enc").exists());
+        identity
+            .setup_vault(&passphrase("first passphrase"))
+            .expect("a retry works");
+        assert_eq!(
+            seed_in_vault(dir.path(), &passphrase("first passphrase")),
+            Some("5a".repeat(32))
+        );
+    }
+
+    #[test]
+    fn a_failed_flush_keeps_the_seed_readable_and_the_old_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_file = dir.path().join("vault.enc");
+        let mut identity = seeded(dir.path());
+        let no_flush = |step: &str, _: &Path| match step {
+            "write" => Err(std::io::Error::other("fsync failed")),
+            _ => Ok(()),
+        };
+        let first = write_steps::watch(no_flush, || {
+            identity.setup_vault(&passphrase("first passphrase"))
+        });
+        assert!(first.is_err(), "the first setup says that it failed");
+        assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
+        assert!(!vault_file.exists());
+
+        identity
+            .setup_vault(&passphrase("first passphrase"))
+            .expect("setup");
+        let before = std::fs::read(&vault_file).expect("vault.enc");
+        let slot = json!({ "kind": "passphrase", "passphrase": "second", "iterations": 10_000 });
+        let second = write_steps::watch(no_flush, || identity.add_vault_slot(&slot));
+        assert!(second.is_err(), "the later save says that it failed");
+        assert_eq!(std::fs::read(&vault_file).expect("vault.enc"), before);
+    }
+
+    #[test]
+    fn a_second_setup_without_the_key_or_with_another_one_changes_nothing() {
+        for second in [
+            passphrase("second passphrase"),
+            json!({ "vmkHex": "d2".repeat(32), "slotKind": "keychain" }),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let vault_file = dir.path().join("vault.enc");
+            let mut identity = seeded(dir.path());
+            let first = identity
+                .setup_vault(&passphrase("first passphrase"))
+                .expect("setup");
+            let before = std::fs::read(&vault_file).expect("vault.enc");
+            let result = identity.setup_vault(&second);
+            assert_eq!(
+                std::fs::read(&vault_file).expect("vault.enc"),
+                before,
+                "vault.enc keeps its bytes"
+            );
+            let error = result.expect_err("a second setup is refused");
+            assert!(error.message().contains("already has a vault"), "{error}");
+            // Files sealed with this key open again after a lock and an unlock.
+            identity.lock_vault();
+            identity
+                .unlock_vault(&passphrase("first passphrase"))
+                .expect("unlock");
+            assert_eq!(identity.reopen_vault_key(), Some(first.vmk_hex));
+        }
+    }
+
+    #[test]
+    fn a_second_setup_with_the_same_key_keeps_the_vault_and_adds_only_a_new_slot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut identity = seeded(dir.path());
+        let keychain = json!({ "vmkHex": "c1".repeat(32), "slotKind": "keychain" });
+        let first = identity.setup_vault(&keychain).expect("setup");
+        let slot = json!({ "kind": "passphrase", "passphrase": "by hand", "iterations": 10_000 });
+        identity.add_vault_slot(&slot).expect("slot");
+
+        // The answer to the first call was lost, and the app sends the same call again.
+        let again = identity.setup_vault(&keychain).expect("a retry");
+        let kinds: Vec<&str> = again.status.slots.iter().map(|s| s.kind.as_str()).collect();
+        assert_eq!(kinds, ["keychain", "passphrase"]);
+        assert_eq!(again.status.slots[0].id, first.status.slots[0].id);
+
+        let mut added = passphrase("added later");
+        added["vmkHex"] = keychain["vmkHex"].clone();
+        let added = identity.setup_vault(&added).expect("a new slot");
+        assert_eq!(added.status.slots.len(), 3);
+        for creds in [keychain, passphrase("by hand"), passphrase("added later")] {
+            assert_eq!(
+                seed_in_vault(dir.path(), &creds),
+                Some("5a".repeat(32)),
+                "{creds}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_keeps_a_vault_file_that_it_cannot_read() {
+        for text in [
+            "",
+            "{ \"v\": 1, \"nonce\": \"cut off he",
+            r#"{"v":2,"nonce":"","ct":""}"#,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let vault_file = dir.path().join("vault.enc");
+            let mut identity = seeded(dir.path());
+            std::fs::write(&vault_file, text).expect("write");
+            let result = identity.setup_vault(&passphrase("first passphrase"));
+            assert_eq!(std::fs::read_to_string(&vault_file).expect("read"), text);
+            let error = result.expect_err("setup is refused");
+            assert!(error.message().contains("cannot be read"), "{error}");
+            assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
+        }
+    }
+
+    #[test]
+    fn a_refused_or_failed_setup_leaves_a_guest_without_an_identity() {
+        for (opts, no_rename) in [
+            (json!({ "passphrase": "abc" }), false),
+            (json!({ "slotKind": "retina" }), false),
+            (json!({ "vmkHex": "not a key" }), false),
+            (passphrase("first passphrase"), true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut ctx = context(dir.path());
+            ctx.guest = true;
+            let mut identity = Identity::new(ctx).expect("identity");
+            let result = write_steps::watch(
+                move |step, _| match step {
+                    "flush" if no_rename => Err(std::io::Error::other("rename failed")),
+                    _ => Ok(()),
+                },
+                || identity.setup_vault(&opts),
+            );
+            assert!(result.is_err(), "{opts}");
+            assert!(identity.is_guest(), "{opts}");
+            assert!(identity.id_vault().is_none(), "{opts}");
+            assert!(!identity.is_dirty(), "{opts}");
+            identity.save_identity().expect("a later save");
+            assert_eq!(readable_seed(dir.path()), "", "{opts}: writes no identity");
+        }
+    }
+
+    /// A vault made during a switch holds the only other copy of the seed.
+    #[test]
+    fn a_failed_switch_drops_a_new_vault_only_after_the_readable_seed_is_back() {
+        for node_closed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let vault_file = dir.path().join("vault.enc");
+            let mut identity = seeded(dir.path());
+            let snapshot = identity.begin_seed_switch().expect("begin");
+            identity
+                .setup_vault(&passphrase("first passphrase"))
+                .expect("setup");
+            identity.lock_vault();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (log, vault) = (Rc::clone(&seen), vault_file.clone());
+            write_steps::watch(
+                move |step, path| {
+                    if step == "flush folder" {
+                        log.borrow_mut().push((file_name(path), vault.exists()));
+                    }
+                    Ok(())
+                },
+                || {
+                    if node_closed {
+                        snapshot.restore_files()
+                    } else {
+                        identity.rollback_seed_switch(snapshot)
+                    }
+                },
+            )
+            .expect("rollback");
+            assert_eq!(*seen.borrow(), [("identity.json".to_owned(), true)]);
+            assert!(!vault_file.exists());
+            assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
+        }
+    }
+
+    #[test]
+    fn a_failed_switch_flushes_the_old_vault_that_it_puts_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_file = dir.path().join("vault.enc");
+        let mut identity = seeded(dir.path());
+        identity
+            .setup_vault(&passphrase("first passphrase"))
+            .expect("setup");
+        let before = std::fs::read(&vault_file).expect("vault.enc");
+        let snapshot = identity.begin_seed_switch().expect("begin");
+        identity
+            .switch_master_seed(&"6b".repeat(32))
+            .expect("switch");
+        identity.lock_vault();
+        let flushed = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&flushed);
+        write_steps::watch(
+            move |step, path| {
+                if step == "flush" {
+                    log.borrow_mut().push(file_name(path));
+                }
+                Ok(())
+            },
+            || identity.rollback_seed_switch(snapshot),
+        )
+        .expect("rollback");
+        assert_eq!(*flushed.borrow(), ["vault.enc", "identity.json"]);
+        assert_eq!(std::fs::read(&vault_file).expect("vault.enc"), before);
     }
 }

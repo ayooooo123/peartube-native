@@ -1630,7 +1630,11 @@ pub(crate) fn write_json_state_mode(
         }
         let mut handle = options.open(&tmp)?;
         handle.write_all(bytes)?;
+        #[cfg(test)]
+        write_steps::done("write", path)?;
         handle.sync_all()?;
+        #[cfg(test)]
+        write_steps::done("flush", path)?;
         drop(handle);
         #[cfg(unix)]
         if let Some(mode) = mode {
@@ -1641,7 +1645,12 @@ pub(crate) fn write_json_state_mode(
             ))?;
         }
         fs::rename(&tmp, path)?;
-        sync_parent_dir(parent)
+        #[cfg(test)]
+        write_steps::done("rename", path)?;
+        sync_parent_dir(parent)?;
+        #[cfg(test)]
+        write_steps::done("flush folder", path)?;
+        Ok(())
     })();
 
     if let Err(e) = write {
@@ -1650,6 +1659,38 @@ pub(crate) fn write_json_state_mode(
     }
     recover_path(path);
     Ok(())
+}
+
+/// Shows a test each step of [`write_json_state`] on its thread. The test can look at the disk
+/// between two steps, spoil a file, or fail the step.
+#[cfg(test)]
+pub(crate) mod write_steps {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Watcher = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
+
+    thread_local! {
+        static WATCHER: RefCell<Option<Watcher>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `run` while `watcher` sees each finished step and the state file that it is for.
+    pub(crate) fn watch<T>(
+        watcher: impl FnMut(&str, &Path) -> std::io::Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        WATCHER.with(|slot| *slot.borrow_mut() = Some(Box::new(watcher)));
+        let out = run();
+        WATCHER.with(|slot| *slot.borrow_mut() = None);
+        out
+    }
+
+    pub(super) fn done(step: &str, path: &Path) -> std::io::Result<()> {
+        WATCHER.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(watcher) => watcher(step, path),
+            None => Ok(()),
+        })
+    }
 }
 
 fn serialize_config(cfg: &ExternalConfig) -> Result<String, ExternalError> {
