@@ -2017,7 +2017,11 @@ mod tests {
             let primary_gone = !writers
                 .iter()
                 .any(|w| w.get("key").and_then(Value::as_str) == Some(primary_hex.as_str()));
-            if promoted && primary_gone {
+            // A refuses only once its own view has the revoke, which can land after B's.
+            let primary_told = ch_a
+                .view_has_key_timeout(format!("revoked/{primary_hex}").as_bytes())
+                .await;
+            if promoted && primary_gone && primary_told {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2042,6 +2046,11 @@ mod tests {
             ch_b.view_has_key_timeout(format!("revoked/{primary_hex}").as_bytes())
                 .await,
             "primary must be recorded under revoked/"
+        );
+        assert!(
+            ch_a.view_has_key_timeout(format!("revoked/{primary_hex}").as_bytes())
+                .await,
+            "the revoked device must learn of its removal"
         );
 
         // Negative control: now that A is revoked, A must NOT bypass the last-owner guard even

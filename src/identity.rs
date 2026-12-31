@@ -2395,6 +2395,30 @@ mod tests {
     }
 
     #[test]
+    fn an_added_slot_without_a_wrapped_key_removes_no_slot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut identity = seeded(dir.path());
+        let slot = json!({
+            "id": "B", "kind": "passphrase", "passphrase": "by hand", "iterations": 10_000,
+        });
+        identity
+            .setup_vault(&json!({ "slot": slot }))
+            .expect("setup");
+        let slots = identity.vault_status().slots;
+        let added = identity.add_vault_slot(&json!({ "id": "B", "kind": "keychain" }));
+        identity.lock_vault();
+        let unlocked = identity.unlock_vault(&passphrase("by hand")).map(drop);
+        assert_eq!(unlocked.err(), None, "after a lock");
+        assert_eq!(
+            seed_in_vault(dir.path(), &passphrase("by hand")),
+            Some("5a".repeat(32)),
+            "after a restart"
+        );
+        assert_eq!(identity.vault_status().slots, slots);
+        assert_eq!(added.expect("answer"), slots[0], "the slot that is there");
+    }
+
+    #[test]
     fn a_switch_to_the_same_account_or_without_a_vault_keeps_the_readable_seed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut identity = seeded(dir.path());
