@@ -357,6 +357,8 @@ enum SavedList {
     UnnamedLargePrefix,
     ForgedName,
     BadJobs,
+    CutJobName,
+    NamelessJob,
     QuarantinedJobs,
     ReplacedJobs,
     DroppedName,
@@ -546,6 +548,13 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     }
     if list == SavedList::BadJobs {
         std::fs::write(dir.path().join("jobs.json"), "{").unwrap();
+    } else if matches!(list, SavedList::CutJobName | SavedList::NamelessJob) {
+        let job = if list == SavedList::CutJobName {
+            json!({"status":"running","existing":{"blobs":hex_encode(&pending)[..63]}})
+        } else {
+            json!({"status":"running","existing":null,"announce":{"size":size}})
+        };
+        std::fs::write(dir.path().join("jobs.json"), json!([job]).to_string()).unwrap();
     } else if list == SavedList::ReplacedJobs {
         std::fs::write(dir.path().join("jobs.json"), "[]").unwrap();
     } else if !streaming_only
@@ -1220,6 +1229,15 @@ async fn saved_list_missing_job_history_blocks_both_cleanup_paths() {
         saved_list_cleanup(SavedList::BadJobs, ceiling).await;
         saved_list_cleanup(SavedList::QuarantinedJobs, ceiling).await;
         saved_list_cleanup(SavedList::ReplacedJobs, ceiling).await;
+    }
+}
+
+/// An unfinished save whose record does not name its file: nobody knows what must stay.
+#[tokio::test]
+async fn saved_list_job_without_a_whole_name_blocks_both_cleanup_paths() {
+    for ceiling in [false, true] {
+        saved_list_cleanup(SavedList::CutJobName, ceiling).await;
+        saved_list_cleanup(SavedList::NamelessJob, ceiling).await;
     }
 }
 

@@ -175,8 +175,10 @@ pub(super) fn add_job_copies(storage: &Path, copies: &mut HashSet<Key>) -> Optio
             continue;
         }
         for field in ["announce", "existing"] {
-            if let Some(key) = job[field]["blobs"].as_str().and_then(parse_hex32) {
-                copies.insert(key);
+            let record = &job[field];
+            if !record.is_null() {
+                // A record without a whole name hides which file the save holds.
+                copies.insert(record["blobs"].as_str().and_then(parse_hex32)?);
             }
         }
     }
