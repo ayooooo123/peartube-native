@@ -1286,6 +1286,67 @@ mod tests {
         film.node.close().await.expect("close node");
     }
 
+    /// Clear Cache, a vault lock or a shutdown closes a film under its reader. A clean end there
+    /// would make a film with bytes missing look finished.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_film_closed_while_its_reader_waits_ends_with_an_error() {
+        for all in [false, true] {
+            let film = Film::open(2).await;
+            let rec = lock(&film.media.sessions)
+                .get(&HANDLE)
+                .cloned()
+                .expect("open film");
+            // No peer has the second block, so the read waits for it for ever.
+            rec.session
+                .clear(1, 2)
+                .await
+                .expect("drop the second block");
+            let mut player = Player::connect(&film.media);
+            player.request(1, READ);
+            player.gate.add_permits(1);
+            let mut got = 0;
+            player
+                .frame(|msg| match msg {
+                    Message::Stream { id: 1, data, .. } => {
+                        got += data.map_or(0, |data| data.len());
+                        (got >= BLOCK_BYTES).then_some(())
+                    }
+                    _ => None,
+                })
+                .await;
+            let early = tokio::time::timeout(Duration::from_millis(100), player.events.recv());
+            assert_eq!(early.await, Ok(Some("opened")));
+            let early = tokio::time::timeout(Duration::from_millis(100), player.events.recv());
+            assert!(early.await.is_err(), "the read waits for the second block");
+
+            if all {
+                film.media.abort_all(None, None);
+            } else {
+                assert!(film.media.close(HANDLE));
+            }
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                player.frame(|msg| match msg {
+                    Message::Stream {
+                        id: 1,
+                        flags,
+                        error,
+                        data,
+                    } => {
+                        got += data.map_or(0, |data| data.len());
+                        (flags & (STREAM_END | STREAM_ERROR) != 0).then_some(error)
+                    }
+                    _ => None,
+                }),
+            )
+            .await
+            .expect("the read ends when the film is closed");
+            assert!(error.is_some(), "a clean end after {got} bytes");
+            assert_eq!(got, BLOCK_BYTES);
+            film.node.close().await.expect("close node");
+        }
+    }
+
     /// JS `suspend()` ends the reads and keeps the handles: a player that comes back from the
     /// home screen reads on with the handle it has.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
