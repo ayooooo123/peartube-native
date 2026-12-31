@@ -1996,15 +1996,15 @@ mod tests {
         );
     }
 
-    /// A host with no vault, for a blind mirror of one account.
-    struct BlindHost(Arc<Network>);
+    /// A host with an unlocked vault, or with none for a blind mirror of one account.
+    struct TestHost(Arc<Network>, Option<VaultIdentity>);
 
-    impl AccountHost for BlindHost {
+    impl AccountHost for TestHost {
         fn closing(&self) -> bool {
             false
         }
         fn vault(&self) -> Option<VaultIdentity> {
-            None
+            self.1.clone()
         }
         fn is_vault_locked(&self) -> bool {
             false
@@ -2083,11 +2083,112 @@ mod tests {
                 account_key: "ab".repeat(32),
                 account_auth_key: Some([7; 32]),
             },
-            Arc::new(BlindHost(network.clone())),
+            Arc::new(TestHost(network.clone(), None)),
         )
         .await
         .expect("account");
         (blackhole, network, acc)
+    }
+
+    /// The account of an unlocked vault, founded here, on a network that reaches nobody.
+    async fn own_account(
+        dir: &std::path::Path,
+    ) -> (tokio::net::UdpSocket, Arc<Network>, Arc<AccountSync>) {
+        let (blackhole, network, blind) = blind_account(dir).await;
+        blind.close().await;
+        let vault = crate::mnemonic::derive_identity_from_seed([0x5a; 32]);
+        let acc = AccountSync::create(
+            AccountOptions {
+                storage: dir.join("own"),
+                wal: false,
+                join: false,
+                tracker: String::new(),
+                found: false,
+                blind_mirror_account: false,
+                account_key: String::new(),
+                account_auth_key: None,
+            },
+            Arc::new(TestHost(network.clone(), Some(vault))),
+        )
+        .await
+        .expect("account");
+        (blackhole, network, acc)
+    }
+
+    async fn save_place(acc: &AccountSync, position_ms: u64) -> Result<(), String> {
+        let place = json!({
+            "key": "imdb:tt0894001",
+            "id": "imdb:tt0894001",
+            "positionMs": position_ms,
+            "durationMs": 100_000,
+            "updatedAt": 1_700_000_000_000u64 + position_ms,
+        });
+        acc.put("watch:imdb:tt0894001", place).await.map(drop)
+    }
+
+    /// A write that waits in its last check when a device link begins or the app pauses reaches
+    /// no log. That check needs the writer set, which the test holds.
+    #[tokio::test]
+    async fn a_write_that_a_link_or_a_pause_overtakes_is_refused() {
+        use super::super::api::Swarm as _;
+        for pause in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (_blackhole, network, acc) = own_account(dir.path()).await;
+            save_place(&acc, 1_000)
+                .await
+                .expect("control: a write lands");
+            let bee = lock(&acc.state).bee.clone().expect("open");
+            let length = bee.local.length();
+
+            let writers = bee.writers.lock().await;
+            let writer = Arc::clone(&acc);
+            let writing = tokio::spawn(async move { save_place(&writer, 2_000).await });
+            tokio::time::sleep(APPLIED_TIMEOUT * 4).await;
+            assert!(!writing.is_finished(), "control: the write waits");
+            if pause {
+                let swarm = super::super::network::NetworkSwarm {
+                    network: network.clone(),
+                };
+                swarm.suspend().await.expect("suspend");
+            } else {
+                acc.enter_provisional(1);
+            }
+            drop(writers);
+
+            let written = writing.await.expect("write task");
+            assert!(written.is_err(), "pause: {pause}, {written:?}");
+            assert_eq!(bee.local.length(), length, "pause: {pause}");
+            acc.close().await;
+            network.close().await;
+        }
+    }
+
+    /// While the app is paused the account is not shown and announces nothing. The resume
+    /// announces what changed meanwhile.
+    #[tokio::test]
+    async fn a_pause_holds_account_changes_back_until_the_resume() {
+        use super::super::api::Swarm as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let (_blackhole, network, acc) = own_account(dir.path()).await;
+        assert!(acc.status().await.open, "control: it is shown");
+        let swarm = super::super::network::NetworkSwarm {
+            network: network.clone(),
+        };
+        swarm.suspend().await.expect("suspend");
+        let mut changes = acc.onchange();
+        let before = *changes.borrow_and_update();
+        acc.notify_change();
+        assert_eq!(*changes.borrow(), before, "a pause announces nothing");
+        assert!(!acc.status().await.open, "a pause shows no account");
+
+        swarm.resume().await.expect("resume");
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the resume announces it")
+            .expect("changes");
+        assert!(acc.status().await.open);
+        acc.close().await;
+        network.close().await;
     }
 
     /// A connection that `acc` serves to a device played by hand, which answers the account auth

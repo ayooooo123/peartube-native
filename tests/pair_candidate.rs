@@ -2140,140 +2140,127 @@ async fn guest_cannot_grant_writer_roles_while_linked_owner_can() {
     owner.close().await.expect("close owner");
 }
 
-/// Failed candidate verification must roll back Account Sync as well as identity files:
-/// closed for a former guest, and restored to the preceding account for a previously linked node.
+/// What the app sees and may do while the account of its device link is checked.
+#[derive(Debug, PartialEq)]
+struct DuringLink {
+    account_open: bool,
+    account_key: String,
+    read_refused: bool,
+    write_refused: bool,
+    files_unchanged: bool,
+}
+
+fn identity_files(dir: &Path) -> [Option<Vec<u8>>; 2] {
+    ["identity.json", "vault.enc"].map(|name| std::fs::read(dir.join(name)).ok())
+}
+
+fn watched(position_ms: u64) -> Value {
+    json!({
+        "key": "imdb:tt0894001",
+        "id": "imdb:tt0894001",
+        "positionMs": position_ms,
+        "durationMs": 100_000,
+        "updatedAt": 1_700_000_000_000u64 + position_ms,
+    })
+}
+
+/// A link check that looks at the account and at the identity files, then refuses the link.
+fn look_then_refuse(
+    tv: &Arc<CoreNode>,
+    dir: &Path,
+) -> (VerifyLink, Arc<Mutex<Option<DuringLink>>>) {
+    let seen = Arc::new(Mutex::new(None));
+    let tv = Arc::downgrade(tv);
+    let dir = dir.to_owned();
+    let files = identity_files(&dir);
+    let out = Arc::clone(&seen);
+    let check = verify_link(move || {
+        let (tv, dir, files, out) = (tv.clone(), dir.clone(), files.clone(), Arc::clone(&out));
+        async move {
+            let tv = tv.upgrade().expect("the TV runs");
+            let status = tv.account_sync_status().await;
+            let read = tv.account_state().await;
+            let write =
+                tokio::time::timeout(CALL, tv.account_put("watch:imdb:tt0894001", watched(2_000)))
+                    .await;
+            *out.lock().expect("seen") = Some(DuringLink {
+                account_open: status.open,
+                account_key: status.account_key,
+                read_refused: read.is_err(),
+                write_refused: matches!(write, Ok(Err(_))),
+                files_unchanged: identity_files(&dir) == files,
+            });
+            Err("reject_candidate".to_owned())
+        }
+    });
+    (check, seen)
+}
+
+/// While a device link checks its account, nothing is saved and no caller sees, reads or writes
+/// that account. A refused link leaves a guest a guest, and a linked device in its account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failed_link_rolls_back_account_sync_for_guest_and_linked_node() {
+async fn a_link_check_saves_and_shows_nothing_and_a_refusal_goes_back() {
     let udx = libudx::UdxRuntime::new().expect("udx");
     let bootstrap = testnet(&udx).await;
     let phone_dir = tempfile::tempdir().expect("phone dir");
     let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
-    let phone_id = derive_identity(PHRASE_PHONE).expect("phone phrase");
+    let old_key = derive_identity(PHRASE_TV_OLD)
+        .expect("old tv phrase")
+        .account_key
+        .clone();
 
-    // Case 1: former guest -> candidate Account Sync opens during verify_link, then closes on rollback.
-    let guest_dir = tempfile::tempdir().expect("guest dir");
-    let tv_guest = guest(guest_dir.path(), &bootstrap).await;
-    assert!(!tv_guest.account_sync_status().await.open);
-    let saw_candidate_account = Arc::new(AtomicBool::new(false));
-    let guest_check = {
-        let tv = Arc::downgrade(&tv_guest);
-        let expected_acc = phone_id.account_key.clone();
-        let saw = Arc::clone(&saw_candidate_account);
-        verify_link(move || {
-            let tv = tv.clone();
-            let expected_acc = expected_acc.clone();
-            let saw = Arc::clone(&saw);
-            async move {
-                if let Some(tv) = tv.upgrade() {
-                    let st = tv.account_sync_status().await;
-                    if st.open && st.account_key == expected_acc {
-                        saw.store(true, Ordering::Release);
-                    }
-                }
-                Err("reject_guest_candidate".to_owned())
-            }
-        })
-    };
-    let started = tv_guest
-        .pair_start(PairStartOptions {
-            verify_link: Some(guest_check),
-            ..candidate("Rollback Guest TV")
-        })
+    for account in ["", old_key.as_str()] {
+        let dir = tempfile::tempdir().expect("tv dir");
+        let tv = if account.is_empty() {
+            guest(dir.path(), &bootstrap).await
+        } else {
+            seeded(dir.path(), PHRASE_TV_OLD, &bootstrap).await
+        };
+        assert_eq!(tv.account_sync_status().await.account_key, account);
+        let before = identity_files(dir.path());
+        let (check, seen) = look_then_refuse(&tv, dir.path());
+        let started = tv
+            .pair_start(PairStartOptions {
+                verify_link: Some(check),
+                ..candidate("Refused TV")
+            })
+            .await
+            .expect("start");
+        let accepted = within(
+            "the phone's accept",
+            phone.pair_accept(accept(qr_of(&started))),
+        )
         .await
-        .expect("start guest");
-    let accepted = within(
-        "phone accept guest",
-        phone.pair_accept(accept(qr_of(&started))),
-    )
-    .await
-    .expect("accept guest");
-    let approved = within(
-        "phone approve guest",
-        phone.pair_approve(&accepted.request_id),
-    )
-    .await
-    .expect("approve guest");
-    assert_eq!(approved.linked, Some(false));
-    assert_eq!(approved.rolled_back, Some(true));
-    assert!(
-        saw_candidate_account.load(Ordering::Acquire),
-        "verify_link should observe the candidate Account Sync session open before failing"
-    );
-    let after_guest = tv_guest.account_sync_status().await;
-    assert!(
-        !after_guest.open,
-        "former guest Account Sync must be closed after rollback: {after_guest:?}"
-    );
-    assert!(
-        after_guest.account_key.is_empty(),
-        "former guest must not expose candidate account_key after rollback: {after_guest:?}"
-    );
-    tv_guest.close().await.expect("close guest");
-
-    // Case 2: previously linked node -> Account Sync returns to its preceding account after rollback.
-    let linked_dir = tempfile::tempdir().expect("linked dir");
-    let tv_linked = seeded(linked_dir.path(), PHRASE_TV_OLD, &bootstrap).await;
-    let old_id = derive_identity(PHRASE_TV_OLD).expect("old tv phrase");
-    let before_linked = tv_linked.account_sync_status().await;
-    assert!(before_linked.open, "seeded TV opens its own Account Sync");
-    assert_eq!(before_linked.account_key, old_id.account_key);
-
-    let saw_linked_candidate = Arc::new(AtomicBool::new(false));
-    let linked_check = {
-        let tv = Arc::downgrade(&tv_linked);
-        let expected_acc = phone_id.account_key.clone();
-        let saw = Arc::clone(&saw_linked_candidate);
-        verify_link(move || {
-            let tv = tv.clone();
-            let expected_acc = expected_acc.clone();
-            let saw = Arc::clone(&saw);
-            async move {
-                if let Some(tv) = tv.upgrade() {
-                    let st = tv.account_sync_status().await;
-                    if st.open && st.account_key == expected_acc {
-                        saw.store(true, Ordering::Release);
-                    }
-                }
-                Err("reject_relink_candidate".to_owned())
-            }
-        })
-    };
-    let started = tv_linked
-        .pair_start(PairStartOptions {
-            verify_link: Some(linked_check),
-            ..candidate("Rollback Linked TV")
-        })
+        .expect("accept");
+        let approved = within(
+            "the phone's approve",
+            phone.pair_approve(&accepted.request_id),
+        )
         .await
-        .expect("start linked");
-    let accepted = within(
-        "phone accept linked",
-        phone.pair_accept(accept(qr_of(&started))),
-    )
-    .await
-    .expect("accept linked");
-    let approved = within(
-        "phone approve linked",
-        phone.pair_approve(&accepted.request_id),
-    )
-    .await
-    .expect("approve linked");
-    assert_eq!(approved.linked, Some(false));
-    assert_eq!(approved.rolled_back, Some(true));
-    assert!(
-        saw_linked_candidate.load(Ordering::Acquire),
-        "verify_link should observe candidate Account Sync before rollback"
-    );
-    let after_linked = tv_linked.account_sync_status().await;
-    assert!(
-        after_linked.open,
-        "previously linked node must reopen its prior Account Sync after rollback: {after_linked:?}"
-    );
-    assert_eq!(
-        after_linked.account_key, old_id.account_key,
-        "Account Sync must return to the preceding account, not the candidate"
-    );
+        .expect("approve");
+        assert_eq!(approved.linked, Some(false));
+        assert_eq!(approved.rolled_back, Some(true));
+        assert_eq!(approved.reason.as_deref(), Some("reject_candidate"));
+        assert_eq!(
+            seen.lock().expect("seen").take(),
+            Some(DuringLink {
+                account_open: false,
+                account_key: String::new(),
+                read_refused: true,
+                write_refused: true,
+                files_unchanged: true,
+            }),
+            "during the check, account before it: {account:?}"
+        );
 
-    tv_linked.close().await.expect("close linked");
+        let after = tv.account_sync_status().await;
+        assert_eq!(after.open, !account.is_empty(), "{after:?}");
+        assert_eq!(after.account_key, account);
+        assert_eq!(identity_files(dir.path()), before);
+        let write = tv.account_put("watch:imdb:tt0894001", watched(3_000)).await;
+        assert_eq!(write.is_ok(), !account.is_empty(), "{write:?}");
+        tv.close().await.expect("close TV");
+    }
     phone.close().await.expect("close phone");
 }
 
