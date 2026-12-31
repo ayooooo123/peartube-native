@@ -434,6 +434,23 @@ fn json_u64(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+/// Puts `record` in `slots` and returns the slot that is there for it. A slot without a wrapped
+/// key only names the holder of the vault key: it takes no other slot's place, and a retry does
+/// not name it twice.
+fn place_slot(slots: &mut Vec<VaultSlot>, record: VaultSlot) -> PublicVaultSlot {
+    if record.wrapped_vmk.is_some() {
+        slots.retain(|s| s.id != record.id);
+    } else if let Some(kept) = slots
+        .iter()
+        .find(|s| s.id == record.id || (s.kind == record.kind && s.wrapped_vmk.is_none()))
+    {
+        return PublicVaultSlot::from(kept);
+    }
+    let public = PublicVaultSlot::from(&record);
+    slots.push(record);
+    public
+}
+
 fn build_slot_record(vmk: &[u8; 32], opts: &Value) -> Result<VaultSlot, VaultError> {
     let raw_kind = opts
         .get("kind")
@@ -852,17 +869,7 @@ impl VaultManager {
                 .map(|env| env.slots.clone())
                 .unwrap_or_default();
             if let Some(record) = record {
-                // A slot without a wrapped key only names the holder of the vault key: it takes no
-                // other slot's place, and a retry does not name it twice.
-                let named = slots.iter().any(|s| {
-                    s.id == record.id || (s.kind == record.kind && s.wrapped_vmk.is_none())
-                });
-                if wrapped {
-                    slots.retain(|s| s.id != record.id);
-                }
-                if wrapped || !named {
-                    slots.push(record);
-                }
+                place_slot(&mut slots, record);
             }
             let next = VaultEnvelope {
                 v: VAULT_VERSION,
@@ -967,9 +974,7 @@ impl VaultManager {
             return Err(VaultError::new("Vault is locked"));
         };
         let record = build_slot_record(&vmk, slot_opts)?;
-        let public = PublicVaultSlot::from(&record);
-        next.slots.retain(|s| s.id != record.id);
-        next.slots.push(record);
+        let public = place_slot(&mut next.slots, record);
         self.save_envelope(next)?;
         Ok(public)
     }
