@@ -275,7 +275,8 @@ fn not_a_log(name: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && matches!(view, "view/system" | "view/view")
+        // The app up to 0.4.37 named them without `view/`.
+        && matches!(view, "view/system" | "view/view" | "system" | "view")
 }
 
 /// Read local storage directly: no peers, current account or unlocked vault required.
@@ -283,7 +284,6 @@ fn not_a_log(name: &str) -> bool {
 pub(super) fn rebuild(
     cores: &Corestore,
     storage: &Path,
-    guest_writer: Option<Key>,
     closing: impl Fn() -> bool,
 ) -> Option<HashSet<Key>> {
     let store = cores.store();
@@ -297,6 +297,12 @@ pub(super) fn rebuild(
         head: true,
         hints: false,
     };
+    // Autobee names no channel on a log that it opened without a key: the log of a guest, and the
+    // one app 0.4.42 and older made. That this store derives the signer proves who wrote it.
+    let signers = ["channel:guest", "tracker"].map(|name| {
+        let space = corestore::namespace_of(&corestore::DEFAULT_NAMESPACE, name.as_bytes());
+        corestore::derive_key_pair(cores.primary_key(), &space, b"local").public_key
+    });
     let discs = store.cores().ok()?;
     // This corestore records names in the alias table, not in the core row as the JS one does.
     let aliases: HashMap<_, _> = store
@@ -342,10 +348,8 @@ pub(super) fn rebuild(
                 continue;
             }
             let core = store.resume_core(&info.discovery_key).ok()??;
-            if core.get_user_data("referrer").ok()?.is_none() {
-                if Some(auth.key) == guest_writer {
-                    continue;
-                }
+            if core.get_user_data("referrer").ok()?.is_none() && !signers.contains(&pair.public_key)
+            {
                 return None;
             }
             let writer = hex_encode(&auth.key);

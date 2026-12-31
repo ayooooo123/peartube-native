@@ -363,6 +363,11 @@ enum SavedList {
     NamedHole,
     OldLibrary,
     OldLibraryNoFile,
+    GuestLog,
+    GuestLogOfAccount,
+    TrackerLog,
+    OtherLocal,
+    Nameless,
 }
 
 async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
@@ -382,10 +387,28 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     let cache = replicate_readonly_core(&writer, &store, "streamed", &blocks).await;
     writer.close().await;
 
-    let log = store
-        .get(StoreGetOptions::name("former-channel"))
-        .await
-        .unwrap();
+    // The names under which Autobee keeps a log that it opened without a channel key.
+    let (space, name) = match list {
+        SavedList::GuestLog | SavedList::GuestLogOfAccount => {
+            (store.namespace("channel:guest"), "local")
+        }
+        SavedList::TrackerLog => (store.namespace("tracker"), "local"),
+        SavedList::OtherLocal => (store.namespace("other"), "local"),
+        _ => (store.clone(), "former-channel"),
+    };
+    let opts = if list == SavedList::Nameless {
+        StoreGetOptions {
+            key_pair: Some(hypercore::crypto::KeyPair::generate()),
+            ..StoreGetOptions::default()
+        }
+    } else {
+        StoreGetOptions::name(name)
+    };
+    let log = space.get(opts).await.unwrap();
+    let channel = DummyChannel {
+        writer: *log.key(),
+        ..DummyChannel::default()
+    };
     log.set_user_data("referrer", Some(&[9; 32])).await.unwrap();
     let size = 3 * BLOCK;
     let announce = json!({
@@ -413,6 +436,7 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             | SavedList::GuestEmpty
             | SavedList::GuestUnreadableBackup
             | SavedList::BackupOnly
+            | SavedList::GuestLog
     );
     let streaming_only = matches!(list, SavedList::GuestEmpty | SavedList::NoSaves);
     let old_library = matches!(list, SavedList::OldLibrary | SavedList::OldLibraryNoFile);
@@ -423,6 +447,8 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             "search-snap-3",
             "hiverelay-beacon-blobs",
             "hiverelay-beacon-0123456789abcdef",
+            &format!("autobee/{}/view", "a".repeat(52)),
+            &format!("autobee/{}/system", "a".repeat(52)),
         ] {
             let core = store.get(StoreGetOptions::name(name)).await.unwrap();
             core.append(&[b"x".to_vec()]).await.unwrap();
@@ -442,7 +468,7 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         batch.put(key.into_bytes(), b"{".to_vec());
         batch.flush().await.unwrap();
     }
-    if !guest && !streaming_only && !old_library {
+    if (!guest || list == SavedList::GuestLog) && !streaming_only && !old_library {
         if list == SavedList::UnnamedLargePrefix {
             log.append(&[vec![255u8; BLOCK]]).await.unwrap();
         }
@@ -450,7 +476,14 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     }
     if matches!(
         list,
-        SavedList::UnnamedLog | SavedList::UnnamedHole | SavedList::UnnamedLargePrefix
+        SavedList::UnnamedLog
+            | SavedList::UnnamedHole
+            | SavedList::UnnamedLargePrefix
+            | SavedList::GuestLog
+            | SavedList::GuestLogOfAccount
+            | SavedList::TrackerLog
+            | SavedList::OtherLocal
+            | SavedList::Nameless
     ) {
         log.set_user_data("referrer", None).await.unwrap();
         assert!(log.user_data("referrer").unwrap().is_none());
@@ -483,7 +516,11 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         )
         .unwrap(),
         SavedList::Empty | SavedList::GuestEmpty => std::fs::write(&path, "[]").unwrap(),
-        SavedList::DroppedName | SavedList::NamedHole => {
+        SavedList::GuestLog | SavedList::GuestLogOfAccount => {
+            std::fs::write(&path, "[]").unwrap();
+            std::fs::write(dir.path().join("kept-copies.json.bak"), "[]").unwrap();
+        }
+        SavedList::DroppedName | SavedList::NamedHole | SavedList::TrackerLog => {
             std::fs::write(&path, json!(["ab".repeat(32)]).to_string()).unwrap()
         }
         SavedList::GuestUnreadableBackup => {
@@ -540,7 +577,7 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store.clone(),
-        DummyChannel::default(),
+        channel,
         DummySwarm,
         host,
         true,
@@ -582,6 +619,9 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             | SavedList::ForgedName
             | SavedList::DroppedName
             | SavedList::OldLibrary
+            | SavedList::GuestLog
+            | SavedList::GuestLogOfAccount
+            | SavedList::TrackerLog
     ) {
         assert_eq!(held, [3, 3, 3]);
         if ceiling {
@@ -640,6 +680,30 @@ async fn saved_list_old_library_entry_without_a_file_stops_cleanup() {
     }
 }
 
+#[tokio::test]
+async fn saved_list_keeps_what_a_guest_log_names() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::GuestLog, ceiling).await;
+        saved_list_cleanup(SavedList::GuestLogOfAccount, ceiling).await;
+    }
+}
+
+/// The log of app 0.4.42 and older, which has no channel name.
+#[tokio::test]
+async fn saved_list_keeps_what_an_old_tracker_log_names() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::TrackerLog, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_an_unknown_local_log_stops_cleanup() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::Nameless, ceiling).await;
+        saved_list_cleanup(SavedList::OtherLocal, ceiling).await;
+    }
+}
+
 /// The logs are read once per start, the save jobs before every cleanup.
 #[tokio::test]
 async fn saved_list_reads_the_save_jobs_again_after_the_check_of_the_logs() {
@@ -672,9 +736,6 @@ async fn saved_list_reads_the_save_jobs_again_after_the_check_of_the_logs() {
     assert_eq!(local_blocks(&store, film, 1).await, 1);
     let saving = json!([{"status":"running","existing":{"blobs":hex_encode(&film)}}]);
     std::fs::write(&jobs, saving.to_string()).unwrap();
-    blobs.set_cache_max_bytes(1.0);
-    blobs.enforce_cache_ceiling(None).await;
-    assert_eq!(local_blocks(&store, other, 1).await, 1, "it waits a minute");
     blobs.clear_cache(None, None).await.unwrap();
     assert_eq!(local_blocks(&store, other, 1).await, 0);
     assert_eq!(
@@ -1366,6 +1427,7 @@ async fn boot_lru_hydration_counts_and_clears_unindexed_cached_core_and_reclaims
 #[tokio::test]
 async fn orphan_readonly_media_core_adopted_and_reclaimed_while_small_and_writable_cores_preserved()
 {
+    use autobee::encoding::{Oplog, OplogMessageV4, encode_oplog};
     let dir = tempfile::tempdir().expect("tempdir");
     let writer_dir = tempfile::tempdir().expect("writer dir");
     let writer_store = Corestore::open(writer_dir.path()).expect("writer store");
@@ -1382,14 +1444,36 @@ async fn orphan_readonly_media_core_adopted_and_reclaimed_while_small_and_writab
     let small_core =
         replicate_readonly_core(&writer_store, &store, "small-index", &small_blocks).await;
 
-    // 3. Writable unnamed core authored locally (2 x 512 KiB = 1 MiB) missing from sparse catalog.
+    // 3. Own channel log with large entries (2 x 512 KiB = 1 MiB) missing from sparse catalog. A writable core
+    // without a name or a channel stops every cleanup.
     let kp = hypercore::crypto::KeyPair::generate();
     let w_opts = StoreGetOptions {
         key_pair: Some(kp),
         ..StoreGetOptions::default()
     };
     let writable_session = store.get(w_opts).await.expect("writable unnamed");
-    let writable_blocks: Vec<Vec<u8>> = (0..2u8).map(|i| payload_block(i + 90, BLOCK)).collect();
+    writable_session
+        .set_user_data("referrer", Some(&[9; 32]))
+        .await
+        .expect("channel name");
+    let writable_blocks: Vec<_> = (0..2u8)
+        .map(|i| {
+            encode_oplog(&mut Oplog::V4(OplogMessageV4 {
+                timestamp: 0,
+                links: vec![],
+                batch: None,
+                views: None,
+                trusted: None,
+                witness: None,
+                approvals: None,
+                optimistic: false,
+                value: Some(payload_block(i + 90, BLOCK).into()),
+                hash: None,
+                weight_hint: None,
+                drift: None,
+            }))
+        })
+        .collect();
     writable_session
         .append(&writable_blocks)
         .await

@@ -1069,8 +1069,7 @@ where
             let _scan = inner.rebuilding_kept.lock().await;
             let scan = inner.clone();
             let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
-                let guest = scan.host.guest_store().then(|| scan.channel.local_writer());
-                kept_copies::rebuild(&scan.store, &scan.storage, guest, || scan.host.closing())
+                kept_copies::rebuild(&scan.store, &scan.storage, || scan.host.closing())
             })
             .await
             else {
@@ -1097,6 +1096,8 @@ where
         if !self.check_downloads(manual).unwrap_or(false) {
             return false;
         }
+        // Read after the wait for a check that runs: it may be the one that refuses.
+        let _scan = self.inner.rebuilding_kept.lock().await;
         let retry_at = lock(&self.inner.kept).retry_at;
         if !manual && retry_at.is_some_and(|at| tokio::time::Instant::now() < at) {
             return false;
@@ -1107,8 +1108,8 @@ where
         known
     }
 
+    /// Only under `rebuilding_kept`.
     async fn check_kept(&self) -> bool {
-        let _scan = self.inner.rebuilding_kept.lock().await;
         if lock(&self.inner.kept).checked {
             // The logs are read once per start; an unfinished save can come at any time.
             let mut held = HashSet::new();
@@ -1130,11 +1131,7 @@ where
         }
         let inner = self.inner.clone();
         let Ok(Some(mut found)) = tokio::task::spawn_blocking(move || {
-            let guest = inner
-                .host
-                .guest_store()
-                .then(|| inner.channel.local_writer());
-            kept_copies::rebuild(&inner.store, &inner.storage, guest, || inner.host.closing())
+            kept_copies::rebuild(&inner.store, &inner.storage, || inner.host.closing())
         })
         .await
         else {
@@ -6037,6 +6034,33 @@ async fn the_first_pass_spares_a_film_opened_while_it_runs() {
     let pass = lock(&blobs.inner.ledger).next_use_seq;
     let (freed, _) = blobs.clear_blob_hex_guarded(&film, None, false, pass).await;
     assert!(freed > 0, "a film opened before the pass goes");
+    node.close().await.expect("close node");
+}
+
+/// A check that waited for the one before it obeys the minute that a refusal starts.
+#[cfg(test)]
+#[tokio::test]
+async fn a_queued_automatic_check_waits_a_minute_after_a_refusal() {
+    let (dir, node, _source, _writer, _reader) = connected_pin_reader(1).await;
+    let blobs = node.blobs();
+    let jobs = dir.path().join("jobs.json");
+    std::fs::write(&jobs, "{").unwrap();
+    lock(&blobs.inner.kept).retry_at = None;
+    // The queue behind this lock: a check, the repair of the save list, a second check.
+    let running = blobs.inner.rebuilding_kept.lock().await;
+    let repair = async {
+        let _turn = blobs.inner.rebuilding_kept.lock().await;
+        std::fs::write(&jobs, "[]").unwrap();
+    };
+    let (first, (), second, ()) = tokio::join!(
+        blobs.settle_kept(false),
+        repair,
+        blobs.settle_kept(false),
+        async move { drop(running) }
+    );
+    assert!(!first, "the save list is damaged");
+    assert!(!second, "the queued check waits a minute");
+    assert!(blobs.settle_kept(true).await, "a person does not wait");
     node.close().await.expect("close node");
 }
 
