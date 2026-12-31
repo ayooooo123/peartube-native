@@ -2853,6 +2853,84 @@ async fn a_core_closed_before_its_counter_listens_is_released() {
     }
 }
 
+/// Opens a film with no local block while the cache holds only old films and less than one block of room, lets the
+/// cleanup run, and opens it again. `over_on_disk`: what the database folder takes beyond the films in it.
+async fn open_new_film_in_a_full_cache(over_on_disk: u64) -> (bool, bool, u64) {
+    const FILMS: [&str; 2] = ["old-a", "old-b"];
+    let primary = [0x51; 32];
+    let h = harness(primary, [0x52; 32], 1_000_000).await;
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer_store =
+        Corestore::open_with_primary_key(writer_dir.path(), primary).expect("writer store");
+    for name in FILMS {
+        let old = replicate_core(&writer_store, &h.store, name, &vec![data(BLOCK); 4]).await;
+        h.blobs.blob_core(&old).await.expect("old film");
+        assert_eq!(h.blobs.local_blocks(&old), 4);
+    }
+    writer_store.close().await;
+    // Nobody has watched the old films for a while.
+    h.host.tick(60 * 60 * 1000);
+
+    let total = h.blobs.cached_total_bytes().await;
+    assert_eq!(total, (FILMS.len() * 4 * BLOCK) as u64);
+    h.host
+        .0
+        .db_bytes
+        .store(total + over_on_disk, Ordering::Release);
+    h.blobs.set_cache_max_bytes((total + 4096) as f64);
+    assert_eq!(h.blobs.cache_room_bytes().await, 4096);
+
+    let (_dir, _store, film) = film_writer(1).await;
+    let first = h.blobs.resolve_media(*film.key()).await.is_some();
+    let freed = h.blobs.enforce_cache_ceiling(None).await.evicted;
+    let second = h.blobs.resolve_media(*film.key()).await.is_some();
+    (first, second, freed)
+}
+
+#[tokio::test]
+async fn a_new_film_opens_after_the_cleanup_of_a_full_cache() {
+    let (first, second, freed) = open_new_film_in_a_full_cache(0).await;
+    assert!(!first, "less than one block of room refuses the film");
+    assert!(freed > 0, "the cleanup frees an old film");
+    assert!(second, "the film opens after the cleanup");
+}
+
+// The database folder is over the limit although the films in it are not: the cleanup already frees room then.
+#[tokio::test]
+async fn a_new_film_opens_after_the_cleanup_when_the_database_is_over_the_limit() {
+    let (first, second, freed) = open_new_film_in_a_full_cache(5 * 1024 * 1024).await;
+    assert!(!first, "less than one block of room refuses the film");
+    assert!(freed > 0, "the cleanup frees an old film");
+    assert!(second, "the film opens after the cleanup");
+}
+
+// Without a cap the disk alone refuses a film: one byte short of a block above the reserve, and with a block it opens.
+#[tokio::test]
+async fn a_disk_with_less_than_one_block_above_the_reserve_starts_the_cleanup() {
+    const RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+    let primary = [0x53; 32];
+    let h = harness(primary, [0x54; 32], 1_000_000).await;
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer_store =
+        Corestore::open_with_primary_key(writer_dir.path(), primary).expect("writer store");
+    let old = replicate_core(&writer_store, &h.store, "old", &[data(BLOCK)]).await;
+    writer_store.close().await;
+    h.blobs.blob_core(&old).await.expect("old film");
+    h.host.tick(60 * 60 * 1000);
+    let (_dir, _store, film) = film_writer(1).await;
+
+    h.host.set_free_bytes(Some(RESERVE + 512 * 1024));
+    assert_eq!(h.blobs.enforce_cache_ceiling(None).await.evicted, 0);
+    let opened = h.blobs.resolve_media(*film.key()).await;
+    opened.expect("one block of room opens the film").close();
+
+    h.host.set_free_bytes(Some(RESERVE + 512 * 1024 - 1));
+    let (_dir, _store, next) = film_writer(1).await;
+    assert!(h.blobs.resolve_media(*next.key()).await.is_none());
+    let freed = h.blobs.enforce_cache_ceiling(None).await.evicted;
+    assert!(freed > 0, "the cleanup frees the old film");
+}
+
 #[tokio::test]
 async fn disk_reserve_evicts_cached_cores_even_with_zero_cache_budget() {
     let primary = [0x41; 32];

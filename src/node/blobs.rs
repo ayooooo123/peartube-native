@@ -1069,10 +1069,7 @@ where
             let _scan = inner.rebuilding_kept.lock().await;
             let scan = inner.clone();
             let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
-                let guest = scan.host.guest_store().then(|| scan.channel.local_writer());
-                kept_copies::rebuild(scan.store.store(), &scan.storage, guest, || {
-                    scan.host.closing()
-                })
+                kept_copies::rebuild(&scan.store, &scan.storage, || scan.host.closing())
             })
             .await
             else {
@@ -1093,33 +1090,48 @@ where
         }
     }
 
+    /// True once every saved file is known. A user action checks at once; automatic cleanup waits a
+    /// minute after a refusal.
     async fn settle_kept(&self, manual: bool) -> bool {
         if !self.check_downloads(manual).unwrap_or(false) {
             return false;
         }
-        if lock(&self.inner.kept).known {
+        // Read after the wait for a check that runs: it may be the one that refuses.
+        let _scan = self.inner.rebuilding_kept.lock().await;
+        let retry_at = lock(&self.inner.kept).retry_at;
+        if !manual && retry_at.is_some_and(|at| tokio::time::Instant::now() < at) {
+            return false;
+        }
+        let known = self.check_kept().await;
+        lock(&self.inner.kept).retry_at =
+            (!known).then(|| tokio::time::Instant::now() + Duration::from_secs(60));
+        known
+    }
+
+    /// Only under `rebuilding_kept`.
+    async fn check_kept(&self) -> bool {
+        if lock(&self.inner.kept).checked {
+            // The logs are read once per start; an unfinished save can come at any time.
+            let mut held = HashSet::new();
+            if kept_copies::add_job_copies(&self.inner.storage, &mut held).is_none() {
+                return false;
+            }
+            held.retain(|key| !self.is_kept(key) && !self.is_owned_blob(key));
+            if !held.is_empty() {
+                lock(&self.inner.kept).settle(&self.inner.storage, held);
+            }
             return true;
         }
-        let _scan = self.inner.rebuilding_kept.lock().await;
         {
             let kept = lock(&self.inner.kept);
-            if kept.known {
-                return true;
-            }
-            // A guest can cross-check a clean [] but cannot reconstruct a lost list.
-            if self.inner.host.guest_store() && !kept.reads_empty {
+            // A guest can cross-check a list that reads whole but cannot reconstruct a lost one.
+            if self.inner.host.guest_store() && !kept.known && !kept.reads_empty {
                 return false;
             }
         }
         let inner = self.inner.clone();
         let Ok(Some(mut found)) = tokio::task::spawn_blocking(move || {
-            let guest = inner
-                .host
-                .guest_store()
-                .then(|| inner.channel.local_writer());
-            kept_copies::rebuild(inner.store.store(), &inner.storage, guest, || {
-                inner.host.closing()
-            })
+            kept_copies::rebuild(&inner.store, &inner.storage, || inner.host.closing())
         })
         .await
         else {
@@ -3467,11 +3479,10 @@ where
         true
     }
 
+    /// A new film is refused with less than one block of room, so cleanup starts at that line too.
     fn disk_below_reserve(&self) -> bool {
-        self.inner
-            .host
-            .free_bytes()
-            .is_some_and(|free| free < CACHE_DISK_RESERVE)
+        self.cache_floor_bytes()
+            .is_some_and(|room| room < BLOB_BLOCK_SIZE)
     }
 
     fn cache_floor_bytes(&self) -> Option<u64> {
@@ -3725,7 +3736,7 @@ where
         }
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
         let free = self.inner.host.free_bytes().unwrap_or(u64::MAX);
-        if budget == 0 && free >= CACHE_DISK_RESERVE {
+        if budget == 0 && !self.disk_below_reserve() {
             return CacheCeiling {
                 evicted: 0,
                 cached_bytes: total,
@@ -3734,9 +3745,10 @@ where
         // Inside the reserve this is less than the cache holds, also when the cache is under budget.
         let disk_limit = total
             .saturating_add(free)
-            .saturating_sub(CACHE_DISK_RESERVE);
+            .saturating_sub(CACHE_DISK_RESERVE + BLOB_BLOCK_SIZE);
+        // Room for one block has to stay, as on the disk: without it a new film is refused.
         let limit = if budget > 0 {
-            budget.min(disk_limit)
+            budget.saturating_sub(BLOB_BLOCK_SIZE).min(disk_limit)
         } else {
             disk_limit
         };
@@ -6022,6 +6034,33 @@ async fn the_first_pass_spares_a_film_opened_while_it_runs() {
     let pass = lock(&blobs.inner.ledger).next_use_seq;
     let (freed, _) = blobs.clear_blob_hex_guarded(&film, None, false, pass).await;
     assert!(freed > 0, "a film opened before the pass goes");
+    node.close().await.expect("close node");
+}
+
+/// A check that waited for the one before it obeys the minute that a refusal starts.
+#[cfg(test)]
+#[tokio::test]
+async fn a_queued_automatic_check_waits_a_minute_after_a_refusal() {
+    let (dir, node, _source, _writer, _reader) = connected_pin_reader(1).await;
+    let blobs = node.blobs();
+    let jobs = dir.path().join("jobs.json");
+    std::fs::write(&jobs, "{").unwrap();
+    lock(&blobs.inner.kept).retry_at = None;
+    // The queue behind this lock: a check, the repair of the save list, a second check.
+    let running = blobs.inner.rebuilding_kept.lock().await;
+    let repair = async {
+        let _turn = blobs.inner.rebuilding_kept.lock().await;
+        std::fs::write(&jobs, "[]").unwrap();
+    };
+    let (first, (), second, ()) = tokio::join!(
+        blobs.settle_kept(false),
+        repair,
+        blobs.settle_kept(false),
+        async move { drop(running) }
+    );
+    assert!(!first, "the save list is damaged");
+    assert!(!second, "the queued check waits a minute");
+    assert!(blobs.settle_kept(true).await, "a person does not wait");
     node.close().await.expect("close node");
 }
 

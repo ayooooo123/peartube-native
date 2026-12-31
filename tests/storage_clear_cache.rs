@@ -355,9 +355,21 @@ enum SavedList {
     UnnamedLog,
     UnnamedHole,
     UnnamedLargePrefix,
+    ForgedName,
     BadJobs,
+    CutJobName,
+    NamelessJob,
     QuarantinedJobs,
     ReplacedJobs,
+    DroppedName,
+    NamedHole,
+    OldLibrary,
+    OldLibraryNoFile,
+    GuestLog,
+    GuestLogOfAccount,
+    TrackerLog,
+    OtherLocal,
+    Nameless,
 }
 
 async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
@@ -377,10 +389,28 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     let cache = replicate_readonly_core(&writer, &store, "streamed", &blocks).await;
     writer.close().await;
 
-    let log = store
-        .get(StoreGetOptions::name("former-channel"))
-        .await
-        .unwrap();
+    // The names under which Autobee keeps a log that it opened without a channel key.
+    let (space, name) = match list {
+        SavedList::GuestLog | SavedList::GuestLogOfAccount => {
+            (store.namespace("channel:guest"), "local")
+        }
+        SavedList::TrackerLog => (store.namespace("tracker"), "local"),
+        SavedList::OtherLocal => (store.namespace("other"), "local"),
+        _ => (store.clone(), "former-channel"),
+    };
+    let opts = if list == SavedList::Nameless {
+        StoreGetOptions {
+            key_pair: Some(hypercore::crypto::KeyPair::generate()),
+            ..StoreGetOptions::default()
+        }
+    } else {
+        StoreGetOptions::name(name)
+    };
+    let log = space.get(opts).await.unwrap();
+    let channel = DummyChannel {
+        writer: *log.key(),
+        ..DummyChannel::default()
+    };
     log.set_user_data("referrer", Some(&[9; 32])).await.unwrap();
     let size = 3 * BLOCK;
     let announce = json!({
@@ -408,9 +438,39 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             | SavedList::GuestEmpty
             | SavedList::GuestUnreadableBackup
             | SavedList::BackupOnly
+            | SavedList::GuestLog
     );
     let streaming_only = matches!(list, SavedList::GuestEmpty | SavedList::NoSaves);
-    if !guest && !streaming_only {
+    let old_library = matches!(list, SavedList::OldLibrary | SavedList::OldLibraryNoFile);
+    if list == SavedList::NoSaves {
+        // Artwork, search data and relay announcements are no channel logs.
+        for name in [
+            "shard-0-1",
+            "search-snap-3",
+            "hiverelay-beacon-blobs",
+            "hiverelay-beacon-0123456789abcdef",
+            &format!("autobee/{}/view", "a".repeat(52)),
+            &format!("autobee/{}/system", "a".repeat(52)),
+        ] {
+            let core = store.get(StoreGetOptions::name(name)).await.unwrap();
+            core.append(&[b"x".to_vec()]).await.unwrap();
+            core.close();
+        }
+    }
+    if old_library {
+        let bee = hyperbee::Bee::open(&store.namespace("channel"), None)
+            .await
+            .unwrap();
+        let mut batch = bee.batch();
+        // The value of an old release may not decode today; the key names the file too.
+        let key = match list {
+            SavedList::OldLibrary => format!("entry/film:one/{}:0", hex_encode(&saved)),
+            _ => "entry/film:one".to_owned(),
+        };
+        batch.put(key.into_bytes(), b"{".to_vec());
+        batch.flush().await.unwrap();
+    }
+    if (!guest || list == SavedList::GuestLog) && !streaming_only && !old_library {
         if list == SavedList::UnnamedLargePrefix {
             log.append(&[vec![255u8; BLOCK]]).await.unwrap();
         }
@@ -418,12 +478,27 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     }
     if matches!(
         list,
-        SavedList::UnnamedLog | SavedList::UnnamedHole | SavedList::UnnamedLargePrefix
+        SavedList::UnnamedLog
+            | SavedList::UnnamedHole
+            | SavedList::UnnamedLargePrefix
+            | SavedList::GuestLog
+            | SavedList::GuestLogOfAccount
+            | SavedList::TrackerLog
+            | SavedList::OtherLocal
+            | SavedList::Nameless
     ) {
         log.set_user_data("referrer", None).await.unwrap();
         assert!(log.user_data("referrer").unwrap().is_none());
     }
-    if matches!(list, SavedList::SparseLog | SavedList::UnnamedHole) {
+    if list == SavedList::ForgedName {
+        store
+            .set_alias(*store.namespace_key(), "blobs-7", *log.key())
+            .unwrap();
+    }
+    if matches!(
+        list,
+        SavedList::SparseLog | SavedList::UnnamedHole | SavedList::NamedHole
+    ) {
         log.clear(0, 1).await.unwrap();
         assert_eq!(log.length(), 1);
         assert!(log.get_local(0).unwrap().is_none());
@@ -443,6 +518,13 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         )
         .unwrap(),
         SavedList::Empty | SavedList::GuestEmpty => std::fs::write(&path, "[]").unwrap(),
+        SavedList::GuestLog | SavedList::GuestLogOfAccount => {
+            std::fs::write(&path, "[]").unwrap();
+            std::fs::write(dir.path().join("kept-copies.json.bak"), "[]").unwrap();
+        }
+        SavedList::DroppedName | SavedList::NamedHole | SavedList::TrackerLog => {
+            std::fs::write(&path, json!(["ab".repeat(32)]).to_string()).unwrap()
+        }
         SavedList::GuestUnreadableBackup => {
             std::fs::write(&path, "[]").unwrap();
             std::fs::write(dir.path().join("kept-copies.json.bak"), "{").unwrap();
@@ -466,6 +548,13 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     }
     if list == SavedList::BadJobs {
         std::fs::write(dir.path().join("jobs.json"), "{").unwrap();
+    } else if matches!(list, SavedList::CutJobName | SavedList::NamelessJob) {
+        let job = if list == SavedList::CutJobName {
+            json!({"status":"running","existing":{"blobs":hex_encode(&pending)[..63]}})
+        } else {
+            json!({"status":"running","existing":null,"announce":{"size":size}})
+        };
+        std::fs::write(dir.path().join("jobs.json"), json!([job]).to_string()).unwrap();
     } else if list == SavedList::ReplacedJobs {
         std::fs::write(dir.path().join("jobs.json"), "[]").unwrap();
     } else if !streaming_only
@@ -497,7 +586,7 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
     let blobs = Blobs::open(
         dir.path().to_path_buf(),
         store.clone(),
-        DummyChannel::default(),
+        channel,
         DummySwarm,
         host,
         true,
@@ -533,7 +622,15 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         );
     } else if !matches!(
         list,
-        SavedList::Intact | SavedList::Empty | SavedList::Unreadable
+        SavedList::Intact
+            | SavedList::Empty
+            | SavedList::Unreadable
+            | SavedList::ForgedName
+            | SavedList::DroppedName
+            | SavedList::OldLibrary
+            | SavedList::GuestLog
+            | SavedList::GuestLogOfAccount
+            | SavedList::TrackerLog
     ) {
         assert_eq!(held, [3, 3, 3]);
         if ceiling {
@@ -546,6 +643,12 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
         } else if list == SavedList::GuestUnreadableBackup {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+        } else if list == SavedList::NamedHole {
+            assert!(
+                !std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains(&hex_encode(&saved))
+            );
         } else {
             assert!(!path.exists());
         }
@@ -554,6 +657,101 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         assert_eq!(freed.unwrap(), size as u64);
         assert!(blobs.is_kept(&saved) && blobs.is_kept(&pending));
     }
+    store.close().await;
+}
+
+/// An earlier release could write a list that names some saved files and not others.
+#[tokio::test]
+async fn saved_list_with_a_dropped_name_is_compared_with_the_logs() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::DroppedName, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_with_names_does_not_stand_in_for_a_log_with_a_hole() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::NamedHole, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_keeps_what_the_old_library_names() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::OldLibrary, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_old_library_entry_without_a_file_stops_cleanup() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::OldLibraryNoFile, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_keeps_what_a_guest_log_names() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::GuestLog, ceiling).await;
+        saved_list_cleanup(SavedList::GuestLogOfAccount, ceiling).await;
+    }
+}
+
+/// The log of app 0.4.42 and older, which has no channel name.
+#[tokio::test]
+async fn saved_list_keeps_what_an_old_tracker_log_names() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::TrackerLog, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_an_unknown_local_log_stops_cleanup() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::Nameless, ceiling).await;
+        saved_list_cleanup(SavedList::OtherLocal, ceiling).await;
+    }
+}
+
+/// The logs are read once per start, the save jobs before every cleanup.
+#[tokio::test]
+async fn saved_list_reads_the_save_jobs_again_after_the_check_of_the_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let store = open_disk_store(dir.path());
+    let blocks = [payload_block(1, BLOCK)];
+    let film = replicate_readonly_core(&writer, &store, "film", &blocks).await;
+    let other = replicate_readonly_core(&writer, &store, "other", &blocks).await;
+    writer.close().await;
+    let blobs = Blobs::open(
+        dir.path().to_owned(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        DiskHost::with_saved_list(dir.path().to_owned(), store.clone(), 2_000_000),
+        true,
+    )
+    .await
+    .unwrap();
+    blobs.enforce_cache_ceiling(None).await;
+    for key in [film, other] {
+        blobs.blob_core(&key).await.unwrap();
+    }
+
+    let jobs = dir.path().join("jobs.json");
+    std::fs::write(&jobs, "{").unwrap();
+    assert!(blobs.clear_cache(None, None).await.is_err());
+    assert_eq!(local_blocks(&store, film, 1).await, 1);
+    let saving = json!([{"status":"running","existing":{"blobs":hex_encode(&film)}}]);
+    std::fs::write(&jobs, saving.to_string()).unwrap();
+    blobs.clear_cache(None, None).await.unwrap();
+    assert_eq!(local_blocks(&store, other, 1).await, 0);
+    assert_eq!(
+        local_blocks(&store, film, 1).await,
+        1,
+        "the save keeps its file"
+    );
     store.close().await;
 }
 
@@ -882,12 +1080,164 @@ async fn saved_list_former_log_lost_its_referrer() {
     }
 }
 
+/// A name can point at any core. One that did not make this log must not hide what the log saved.
+#[tokio::test]
+async fn saved_list_forged_media_name_does_not_hide_a_log() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::ForgedName, ceiling).await;
+    }
+}
+
+/// An account as the phone makes it. Its first start streams a film and lists a saved one, and the
+/// saved list stays empty. Returns the options of the next start and both films.
+async fn first_account_start(dir: &Path) -> (Value, Arc<CoreNode>, [[u8; 32]; 2]) {
+    const PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let identity = peartube_native::mnemonic::derive_identity(PHRASE).unwrap();
+    let next = json!({
+        "storage": dir, "bootstrap": [], "join": false, "lan": false, "worklet": true,
+        "streamServer": false, "tracker": identity.channel_key.as_str()
+    });
+    let mut first = next.clone();
+    first["mnemonic"] = json!(PHRASE);
+    first["found"] = json!(true);
+    let node = create_node(first).await.unwrap();
+    node.claim_with_mnemonic(PHRASE, "Phone").await.unwrap();
+    node.account_claim_device("Phone").await.unwrap();
+
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let blocks = vec![payload_block(1, BLOCK); 3];
+    let streamed = replicate_readonly_core(&writer, node.store(), "streamed", &blocks).await;
+    let saved = replicate_readonly_core(&writer, node.store(), "saved", &blocks).await;
+    writer.close().await;
+    for key in [streamed, saved] {
+        node.blob_core(&hex_encode(&key)).await.unwrap();
+    }
+    let size = 3 * BLOCK;
+    node.append(json!({
+        "type":"announce","id":"imdb:tt9900001","title":"Saved","size":size,
+        "sha256":"ab".repeat(32),"blobs":hex_encode(&saved),
+        "blob":{"blockOffset":0,"blockLength":3,"byteOffset":0,"byteLength":size}
+    }))
+    .await
+    .unwrap();
+    (next, node, [streamed, saved])
+}
+
+/// Blocks of the streamed and the saved film that stay after a cleanup of the second start.
+async fn cleanup_after_restart(ceiling: bool, lost_log: bool) -> [u64; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let (next, node, films) = first_account_start(dir.path()).await;
+    node.close().await.unwrap();
+    drop(node);
+    let list = std::fs::read(dir.path().join("kept-copies.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&list).unwrap(), json!([]));
+    if lost_log {
+        let store = open_disk_store(dir.path());
+        let log = store
+            .get(StoreGetOptions::name("former-channel"))
+            .await
+            .unwrap();
+        log.append(&[vec![0u8; 8]]).await.unwrap();
+        log.close();
+        store.close().await;
+    }
+    let node = create_node(next).await.unwrap();
+    if ceiling {
+        node.set_cache_max_bytes(1.0).await;
+        node.enforce_cache_ceiling(None).await.unwrap();
+    } else {
+        let cleared = node.clear_cache(None, None).await;
+        println!("Clear cache: {:?}", cleared.map(|c| c.cleared_bytes));
+    }
+    let mut held = [0; 2];
+    for (count, key) in held.iter_mut().zip(films) {
+        let core = node.store().get(StoreGetOptions::key(key)).await.unwrap();
+        *count = core.count_local(0, 3);
+        core.close();
+    }
+    node.close().await.unwrap();
+    held
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_clear_cache_frees_streams_after_a_restart() {
+    assert_eq!(cleanup_after_restart(false, false).await, [0, 3]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_ceiling_frees_streams_after_a_restart() {
+    assert_eq!(cleanup_after_restart(true, false).await, [0, 3]);
+}
+
+/// The log of an earlier channel that lost the channel's name can have listed any film.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_with_a_log_that_lost_its_channel_clears_nothing() {
+    for ceiling in [true, false] {
+        assert_eq!(cleanup_after_restart(ceiling, true).await, [3, 3]);
+    }
+}
+
+/// Holds the streamed film as a save does, then releases it as the cancel of that save does.
+async fn cancelled_save_is_released(node: &CoreNode, storage: &Path, film: &[u8; 32]) -> bool {
+    let hex = hex_encode(film);
+    // An unknown list is written to its second copy only.
+    let listed = || {
+        ["kept-copies.json", "kept-copies.json.bak"]
+            .iter()
+            .any(|name| std::fs::read_to_string(storage.join(name)).is_ok_and(|l| l.contains(&hex)))
+    };
+    node.hold_copy(&hex).await.unwrap();
+    assert!(listed(), "the save holds its film");
+    node.release_copy(&hex);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while listed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_releases_a_cancelled_save_on_its_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, node, [streamed, _]) = first_account_start(dir.path()).await;
+    let released = cancelled_save_is_released(&node, dir.path(), &streamed).await;
+    node.close().await.unwrap();
+    assert!(released, "the cancelled save keeps its film");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_releases_a_cancelled_save_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (next, node, [streamed, _]) = first_account_start(dir.path()).await;
+    node.close().await.unwrap();
+    drop(node);
+    let node = create_node(next).await.unwrap();
+    // The first pass of a start checks the empty list.
+    node.enforce_cache_ceiling(None).await.unwrap();
+    let released = cancelled_save_is_released(&node, dir.path(), &streamed).await;
+    node.close().await.unwrap();
+    assert!(released, "the cancelled save keeps its film");
+}
+
 #[tokio::test]
 async fn saved_list_missing_job_history_blocks_both_cleanup_paths() {
     for ceiling in [true, false] {
         saved_list_cleanup(SavedList::BadJobs, ceiling).await;
         saved_list_cleanup(SavedList::QuarantinedJobs, ceiling).await;
         saved_list_cleanup(SavedList::ReplacedJobs, ceiling).await;
+    }
+}
+
+/// An unfinished save whose record does not name its file: nobody knows what must stay.
+#[tokio::test]
+async fn saved_list_job_without_a_whole_name_blocks_both_cleanup_paths() {
+    for ceiling in [false, true] {
+        saved_list_cleanup(SavedList::CutJobName, ceiling).await;
+        saved_list_cleanup(SavedList::NamelessJob, ceiling).await;
     }
 }
 
@@ -1095,6 +1445,7 @@ async fn boot_lru_hydration_counts_and_clears_unindexed_cached_core_and_reclaims
 #[tokio::test]
 async fn orphan_readonly_media_core_adopted_and_reclaimed_while_small_and_writable_cores_preserved()
 {
+    use autobee::encoding::{Oplog, OplogMessageV4, encode_oplog};
     let dir = tempfile::tempdir().expect("tempdir");
     let writer_dir = tempfile::tempdir().expect("writer dir");
     let writer_store = Corestore::open(writer_dir.path()).expect("writer store");
@@ -1111,14 +1462,36 @@ async fn orphan_readonly_media_core_adopted_and_reclaimed_while_small_and_writab
     let small_core =
         replicate_readonly_core(&writer_store, &store, "small-index", &small_blocks).await;
 
-    // 3. Writable unnamed core authored locally (2 x 512 KiB = 1 MiB) missing from sparse catalog.
+    // 3. Own channel log with large entries (2 x 512 KiB = 1 MiB) missing from sparse catalog. A writable core
+    // without a name or a channel stops every cleanup.
     let kp = hypercore::crypto::KeyPair::generate();
     let w_opts = StoreGetOptions {
         key_pair: Some(kp),
         ..StoreGetOptions::default()
     };
     let writable_session = store.get(w_opts).await.expect("writable unnamed");
-    let writable_blocks: Vec<Vec<u8>> = (0..2u8).map(|i| payload_block(i + 90, BLOCK)).collect();
+    writable_session
+        .set_user_data("referrer", Some(&[9; 32]))
+        .await
+        .expect("channel name");
+    let writable_blocks: Vec<_> = (0..2u8)
+        .map(|i| {
+            encode_oplog(&mut Oplog::V4(OplogMessageV4 {
+                timestamp: 0,
+                links: vec![],
+                batch: None,
+                views: None,
+                trusted: None,
+                witness: None,
+                approvals: None,
+                optimistic: false,
+                value: Some(payload_block(i + 90, BLOCK).into()),
+                hash: None,
+                weight_hint: None,
+                drift: None,
+            }))
+        })
+        .collect();
     writable_session
         .append(&writable_blocks)
         .await
