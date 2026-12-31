@@ -1084,7 +1084,8 @@ impl AccountSync {
         }
     }
 
-    async fn close_unlocked(&self) {
+    /// Returns whether a session was open: its end raises the generation once.
+    async fn close_unlocked(&self) -> bool {
         let (topic, served, writer_cores, bee, wakeup, store) = {
             let mut st = lock(&self.state);
             let topic = st.current_topic.take();
@@ -1103,7 +1104,8 @@ impl AccountSync {
             st.blind_mirror = false;
             (topic, served, writer_cores, bee, wakeup, store)
         };
-        if store.is_some() {
+        let was_open = store.is_some();
+        if was_open {
             let mut epoch = lock(&self.epoch);
             epoch.generation = epoch.generation.wrapping_add(1);
         }
@@ -1134,12 +1136,13 @@ impl AccountSync {
         if let Some(store) = store {
             store.close().await;
         }
+        was_open
     }
 
     /// Makes the open session that of the current identity. During a device link (`link`: its
     /// token) only its own check and its rollback open one.
     async fn open_unlocked(&self, join: bool, link: Option<u64>) -> Result<(), String> {
-        let epoch = *lock(&self.epoch);
+        let mut epoch = *lock(&self.epoch);
         if self.host.closing() || epoch.provisional_owner != link {
             return Ok(());
         }
@@ -1181,12 +1184,15 @@ impl AccountSync {
         // A vault lock, a node close or the start or end of a device link that lands during this
         // open stops it before it keeps a store or joins the swarm.
         let lock_epoch = self.lock_epoch.load(Ordering::Acquire);
+        // The end of the session before this one is no reason to stop.
+        if self.close_unlocked().await {
+            epoch.generation = epoch.generation.wrapping_add(1);
+        }
         let cancelled = || {
             self.host.closing()
                 || self.lock_epoch.load(Ordering::Acquire) != lock_epoch
                 || *lock(&self.epoch) != epoch
         };
-        self.close_unlocked().await;
         if cancelled() {
             if let Some(mut v) = id_vault.take() {
                 v.zeroize();
