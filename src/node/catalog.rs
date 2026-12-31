@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::hash::{BuildHasher, Hash};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -772,19 +773,16 @@ impl Catalog {
                     blobs: announce.blobs.clone(),
                     blob: announce.blob.clone(),
                 };
-                match copy_positions.get(&ck) {
-                    Some(&index) => {
-                        let group = &mut copies[index];
+                let index = group_index(&mut copy_positions, ck);
+                match copies.get_mut(index) {
+                    Some(group) => {
                         if let Some(slot) = group.iter_mut().find(|m| m.blobs == member.blobs) {
                             *slot = member;
                         } else if group.len() < 8 {
                             group.push(member);
                         }
                     }
-                    None => {
-                        copy_positions.insert(ck, copies.len());
-                        copies.push(vec![member]);
-                    }
+                    None => copies.push(vec![member]),
                 }
             }
             match positions.get(&dedupe).copied() {
@@ -1208,6 +1206,12 @@ fn rank(entry: &Entry) -> (u8, u8, u64, u8, u8) {
     )
 }
 
+/// The index of a key's group: the old one, or the next free one for a new key.
+fn group_index<K: Eq + Hash, S: BuildHasher>(groups: &mut HashMap<K, usize, S>, key: K) -> usize {
+    let next = groups.len();
+    *groups.entry(key).or_insert(next)
+}
+
 fn better(a: &Entry, b: &Entry) -> bool {
     rank(a) > rank(b)
 }
@@ -1330,7 +1334,42 @@ fn load_primary_projection(local_db: &LocalDb, expected_channel: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{announce_from, is_streamable_announce};
+    use super::{announce_from, group_index, is_streamable_announce};
+
+    #[test]
+    fn a_copy_group_is_found_by_hash_not_by_a_scan() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+        use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
+
+        const KEYS: usize = 512;
+        thread_local!(static COMPARED: Cell<usize> = const { Cell::new(0) });
+        struct Key(usize);
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                COMPARED.set(COMPARED.get() + 1);
+                self.0 == other.0
+            }
+        }
+        impl Eq for Key {}
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+
+        let mut groups: HashMap<_, _, BuildHasherDefault<DefaultHasher>> = HashMap::default();
+        for _ in 0..2 {
+            for key in 0..KEYS {
+                assert_eq!(group_index(&mut groups, Key(key)), key);
+            }
+        }
+        assert_eq!(groups.len(), KEYS);
+        let compared = COMPARED.get();
+        println!("key comparisons: {compared}");
+        // A scan compares each new key with all earlier ones: 130,816 times.
+        assert!(compared < 4096, "{compared} key comparisons");
+    }
 
     #[test]
     fn shared_slot_contributions_round_like_status() {
