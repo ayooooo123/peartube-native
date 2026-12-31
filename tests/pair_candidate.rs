@@ -1164,7 +1164,7 @@ async fn a_locked_vault_stops_pairing_and_rolls_back_a_switch() {
     assert_eq!(res.reason.as_deref(), Some("vault_locked"));
     assert_eq!(res.rolled_back, Some(false));
 
-    // The vault locks inside verifyLink, after the switch wrote vault.enc.
+    // The vault locks inside verifyLink, after the switch.
     unlock(&tv, TV_PASSPHRASE).await;
     let locker = {
         let tv = Arc::downgrade(&tv);
@@ -3183,41 +3183,28 @@ async fn provisional_candidate_account_does_not_overwrite_provider_keys_until_co
         .await
         .expect("start loopback api");
 
-    // Part 1: REJECTED pairing — wait inside verify_link until the candidate `external:config`
-    // actually replicates onto the provisional Account Sync session, assert provisional flag is
+    // Part 1: REJECTED pairing — wait inside verify_link until the provisional Account Sync session
+    // of the candidate account (with its `external:config`) is up, assert provisional flag is
     // active, then reject. Local provider keys must remain intact on disk!
-    let saw_replicated_config = Arc::new(AtomicBool::new(false));
+    let saw_candidate_session = Arc::new(AtomicBool::new(false));
     let saw_provisional = Arc::new(AtomicBool::new(false));
     let reject_check = {
         let tv = Arc::downgrade(&tv);
-        let saw_cfg = Arc::clone(&saw_replicated_config);
+        let phone = Arc::downgrade(&phone);
+        let saw_session = Arc::clone(&saw_candidate_session);
         let saw_prov = Arc::clone(&saw_provisional);
         verify_link(move || {
-            let tv = tv.clone();
-            let saw_cfg = Arc::clone(&saw_cfg);
+            let (tv, phone) = (tv.clone(), phone.clone());
+            let saw_session = Arc::clone(&saw_session);
             let saw_prov = Arc::clone(&saw_prov);
             async move {
-                if let Some(tv) = tv.upgrade() {
+                if let (Some(tv), Some(phone)) = (tv.upgrade(), phone.upgrade()) {
                     saw_prov.store(tv.is_account_provisional(), Ordering::Release);
-                    let got = tokio::time::timeout(Duration::from_secs(20), async {
-                        loop {
-                            if let Ok(state) = tv.account_state().await
-                                && state
-                                    .raw
-                                    .get("external:config")
-                                    .and_then(|v| v.get("value"))
-                                    .and_then(|v| v.get("updatedAt"))
-                                    .and_then(Value::as_u64)
-                                    == Some(candidate_ts)
-                            {
-                                break true;
-                            }
-                            tokio::time::sleep(POLL).await;
-                        }
-                    })
-                    .await
-                    .unwrap_or(false);
-                    saw_cfg.store(got, Ordering::Release);
+                    wait_until!(
+                        "the candidate account replicates with the phone",
+                        phone.account_sync_status().await.authenticated_peers > 0
+                    );
+                    saw_session.store(tv.account_state().await.is_err(), Ordering::Release);
                 }
                 Err("reject_candidate_provider_sync".to_owned())
             }
@@ -3250,8 +3237,8 @@ async fn provisional_candidate_account_does_not_overwrite_provider_keys_until_co
         "Account Sync must be provisional during verify_link"
     );
     assert!(
-        saw_replicated_config.load(Ordering::Acquire),
-        "candidate external:config must replicate during verify_link to prove guard blocked import"
+        saw_candidate_session.load(Ordering::Acquire),
+        "the candidate account is open during verify_link, and no caller can read it"
     );
     assert!(
         !tv.is_account_provisional(),
@@ -3493,6 +3480,7 @@ async fn inflight_provider_sync_aborts_across_provisional_candidate_switch() {
     let inbound_slot = Arc::new(tokio::sync::Mutex::new(Some(inbound_task)));
     let outbound_slot = Arc::new(tokio::sync::Mutex::new(Some(outbound_task)));
     let tv_for_verify = Arc::clone(&tv);
+    let phone_for_verify = Arc::clone(&phone);
     let release_for_verify = release_tx.clone();
     let cfg_path = tv_config_dir.path().to_path_buf();
 
@@ -3500,19 +3488,15 @@ async fn inflight_provider_sync_aborts_across_provisional_candidate_switch() {
         .pair_start(PairStartOptions {
             verify_link: Some(verify_link(move || {
                 let tv = Arc::clone(&tv_for_verify);
+                let phone = Arc::clone(&phone_for_verify);
                 let release_tx = release_for_verify.clone();
                 let inbound_slot = Arc::clone(&inbound_slot);
                 let outbound_slot = Arc::clone(&outbound_slot);
                 let cfg_path = cfg_path.clone();
                 async move {
                     wait_until!(
-                        "candidate external:config replicated while provisional",
-                        tv.account_state()
-                            .await
-                            .ok()
-                            .and_then(|st| st.external_config)
-                            .and_then(|v| v.get("updatedAt").and_then(Value::as_u64))
-                            == Some(candidate_ts)
+                        "the candidate account replicates with the phone while provisional",
+                        phone.account_sync_status().await.authenticated_peers > 0
                     );
                     assert!(tv.is_account_provisional());
                     assert_eq!(tv.committed_account_generation(), None);
@@ -3559,20 +3543,6 @@ async fn inflight_provider_sync_aborts_across_provisional_candidate_switch() {
                     assert!(!on_disk.debrid_cleared);
                     assert_eq!(on_disk.indexers.len(), 1);
                     assert_eq!(on_disk.indexers[0].api_key, "local-ix-secret");
-
-                    // Provisional candidate account must NOT have received leaked local keys.
-                    let prov_cfg = tv
-                        .account_state()
-                        .await
-                        .expect("provisional state")
-                        .external_config
-                        .expect("candidate external:config");
-                    assert_eq!(prov_cfg["updatedAt"].as_u64(), Some(candidate_ts));
-                    assert_eq!(prov_cfg["debridCleared"].as_bool(), Some(true));
-                    assert_eq!(
-                        prov_cfg["indexers"][0]["apiKey"].as_str(),
-                        Some("candidate-ix-secret")
-                    );
 
                     Err("reject provisional candidate after straddle".to_owned())
                 }
@@ -4617,6 +4587,7 @@ async fn replaced_qr_attempt_cannot_commit_or_disturb_replacement_provisional_se
     let (entered2_tx, mut entered2_rx) = tokio::sync::watch::channel(false);
     let (release2_tx, release2_rx) = tokio::sync::watch::channel(false);
     let tv_for_v2 = Arc::clone(&tv);
+    let phone2_for_v2 = Arc::clone(&phone2);
     let cfg_path_v2 = tv_config_dir.path().to_path_buf();
     let started2 = tv
         .pair_start(PairStartOptions {
@@ -4624,16 +4595,12 @@ async fn replaced_qr_attempt_cannot_commit_or_disturb_replacement_provisional_se
                 let entered2_tx = entered2_tx.clone();
                 let mut release2_rx = release2_rx.clone();
                 let tv = Arc::clone(&tv_for_v2);
+                let phone2 = Arc::clone(&phone2_for_v2);
                 let cfg_path = cfg_path_v2.clone();
                 async move {
                     wait_until!(
-                        "phone2 external:config replicates while attempt 2 is provisional",
-                        tv.account_state()
-                            .await
-                            .ok()
-                            .and_then(|st| st.external_config)
-                            .and_then(|v| v.get("updatedAt").and_then(Value::as_u64))
-                            == Some(phone2_ts)
+                        "phone2's account replicates while attempt 2 is provisional",
+                        phone2.account_sync_status().await.authenticated_peers > 0
                     );
                     assert!(
                         tv.is_account_provisional(),

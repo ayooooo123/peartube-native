@@ -678,8 +678,6 @@ pub struct Shared {
     pub prior_account_join: AtomicBool,
     /// Monotonic token generator for candidate seed-switch transactions.
     pub seed_switch_next: AtomicU64,
-    /// Owning token of the currently in-flight candidate seed switch, if any.
-    pub active_seed_switch: Mutex<Option<u64>>,
     /// Core keys that already have a live anomaly telemetry watcher task.
     watched_anomaly_cores: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
@@ -1730,7 +1728,6 @@ pub async fn create_node(mut options: Value) -> Result<Arc<CoreNode>, NodeError>
         migrate_inflight: Mutex::new(None),
         prior_account_join: AtomicBool::new(false),
         seed_switch_next: AtomicU64::new(1),
-        active_seed_switch: Mutex::new(None),
         watched_anomaly_cores: Arc::new(Mutex::new(HashSet::new())),
     });
     let node = Arc::new(CoreNode {
@@ -2655,149 +2652,85 @@ impl PairHost for PairHostImpl {
 
     fn begin_seed_switch(
         &self,
-    ) -> futures_util::future::BoxFuture<'static, Result<super::pairing::SeedSwitchTx, String>>
-    {
-        let weak = self.0.clone();
-        Box::pin(async move {
-            let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
-            let guard = shared.identity.lock().await;
-            let token = {
-                let mut active = lock(&shared.active_seed_switch);
-                if active.is_some() {
-                    return Err("seed_switch_in_progress".to_owned());
-                }
-                let token = shared.seed_switch_next.fetch_add(1, Ordering::AcqRel);
-                *active = Some(token);
-                token
-            };
-            let Some(identity) = guard.as_ref() else {
-                *lock(&shared.active_seed_switch) = None;
-                return Err("Identity unavailable".to_owned());
-            };
-            let snapshot = match identity.begin_seed_switch() {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    *lock(&shared.active_seed_switch) = None;
-                    return Err(error.to_string());
-                }
-            };
-            if let Some(account) = shared.account.get() {
-                shared
-                    .prior_account_join
-                    .store(account.is_join_session(), Ordering::Release);
-                account.enter_provisional(token);
-            }
-            Ok(super::pairing::SeedSwitchTx { snapshot, token })
-        })
-    }
-
-    fn switch_master_seed(
-        &self,
-        token: u64,
         mut seed_hex: String,
-    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+    ) -> futures_util::future::BoxFuture<'static, Result<u64, String>> {
         let weak = self.0.clone();
         Box::pin(async move {
-            let res = async {
+            let begun = async {
                 let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
                 let mut guard = shared.identity.lock().await;
-                if *lock(&shared.active_seed_switch) != Some(token) {
-                    return Err("stale_seed_switch".to_owned());
-                }
                 let identity = guard
                     .as_mut()
                     .ok_or_else(|| "Identity unavailable".to_owned())?;
+                let token = shared.seed_switch_next.fetch_add(1, Ordering::AcqRel);
                 identity
-                    .switch_master_seed(&seed_hex)
+                    .begin_seed_switch(token, &seed_hex)
                     .map_err(|e| e.to_string())?;
+                // Before the node shows the new vault: an account open that reads that vault then
+                // also sees the link.
+                if let Some(account) = shared.account.get() {
+                    shared
+                        .prior_account_join
+                        .store(account.is_join_session(), Ordering::Release);
+                    account.enter_provisional(token);
+                }
                 shared.refresh_from(identity);
-                Ok::<(), String>(())
+                Ok::<u64, String>(token)
             }
             .await;
             zeroize::Zeroize::zeroize(&mut seed_hex);
-            res
+            begun
         })
     }
 
-    fn rollback_seed_switch(
-        &self,
-        tx: super::pairing::SeedSwitchTx,
-    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+    fn rollback_seed_switch(&self, token: u64) -> futures_util::future::BoxFuture<'static, ()> {
         let weak = self.0.clone();
         Box::pin(async move {
-            // A node that closed while the switch ran has no identity to restore in RAM; its
-            // files still go back, so that it starts on the old vault.
             let Some(shared) = weak.upgrade() else {
-                return tx.snapshot.restore_files().map_err(|e| e.to_string());
+                return;
             };
-            if *lock(&shared.active_seed_switch) != Some(tx.token) {
-                return Err("stale_seed_switch".to_owned());
-            }
-            let restored = {
-                let mut guard = shared.identity.lock().await;
-                if *lock(&shared.active_seed_switch) != Some(tx.token) {
-                    return Err("stale_seed_switch".to_owned());
-                }
-                let Some(identity) = guard.as_mut() else {
-                    let res = tx.snapshot.restore_files().map_err(|e| e.to_string());
-                    let mut active = lock(&shared.active_seed_switch);
-                    if *active == Some(tx.token) {
-                        *active = None;
-                    }
-                    return res;
-                };
-                let restored = identity
-                    .rollback_seed_switch(tx.snapshot)
-                    .map_err(|e| e.to_string());
+            if let Some(identity) = shared.identity.lock().await.as_mut() {
+                identity.rollback_seed_switch(token);
                 shared.refresh_from(identity);
-                restored
-            };
-            let account_res = if let Some(account) = shared.account.get().cloned() {
-                let prior_join = shared.prior_account_join.load(Ordering::Acquire);
-                Some(
-                    account
-                        .reconcile_after_rollback(tx.token, restored.is_ok(), prior_join)
-                        .await,
-                )
-            } else {
-                None
-            };
-            {
-                let mut active = lock(&shared.active_seed_switch);
-                if *active == Some(tx.token) {
-                    *active = None;
-                }
             }
-            if restored.is_ok()
-                && let Some(res) = account_res
+            if let Some(account) = shared.account.get()
+                && let Err(error) = account
+                    .reconcile_after_rollback(
+                        token,
+                        shared.prior_account_join.load(Ordering::Acquire),
+                    )
+                    .await
             {
-                res?;
+                eprintln!("the account did not open again after a device link: {error}");
             }
-            restored
         })
     }
 
     fn commit_seed_switch(
         &self,
-        tx: super::pairing::SeedSwitchTx,
+        token: u64,
     ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
         let weak = self.0.clone();
         Box::pin(async move {
             let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
-            let mut guard = shared.identity.lock().await;
             {
-                let mut active = lock(&shared.active_seed_switch);
-                if *active != Some(tx.token) {
-                    return Err("stale_seed_switch".to_owned());
+                let mut guard = shared.identity.lock().await;
+                let identity = guard
+                    .as_mut()
+                    .ok_or_else(|| "Identity unavailable".to_owned())?;
+                let saved = identity.commit_seed_switch(token);
+                shared.refresh_from(identity);
+                if let Err(error) = saved {
+                    if !error.replaced() {
+                        return Err(error.to_string());
+                    }
+                    // The new account is in its first file, so this device is linked. The next
+                    // save finishes it.
+                    eprintln!("could not finish saving the linked account: {error}");
                 }
-                *active = None;
             }
-            if let Some(identity) = guard.as_mut() {
-                identity.commit_seed_switch(tx.snapshot);
-            }
-            drop(guard);
             if let Some(account) = shared.account.get() {
-                account.commit_provisional(tx.token);
+                account.commit_provisional(token);
             }
             Ok(())
         })
@@ -2812,17 +2745,10 @@ impl PairHost for PairHostImpl {
             let Some(shared) = weak.upgrade() else {
                 return Ok(None);
             };
-            if *lock(&shared.active_seed_switch) != Some(token) {
-                return Err("stale_seed_switch".to_owned());
+            match shared.account.get() {
+                Some(account) => account.open_link(token).await.map(Some),
+                None => Ok(None),
             }
-            let Some(account) = shared.account.get().cloned() else {
-                return Ok(None);
-            };
-            account.open_with(true).await?;
-            if *lock(&shared.active_seed_switch) != Some(token) {
-                return Err("stale_seed_switch".to_owned());
-            }
-            Ok(Some(account.status().await.account_key))
         })
     }
 
@@ -3959,6 +3885,9 @@ impl Node for CoreNode {
             let identity = guard.as_mut().expect("identity constructed");
             let res = identity.unlock_vault(&creds).map_err(|e| e.to_string())?;
             self.inner.refresh_from(identity);
+            if let Some(account) = self.inner.account.get() {
+                account.end_link();
+            }
             res
         };
         if let Some(sources) = self.inner.sources.get().cloned() {
@@ -4007,6 +3936,11 @@ impl Node for CoreNode {
             };
             let st = identity.lock_vault();
             self.inner.refresh_from(identity);
+            if st.configured
+                && let Some(account) = self.inner.account.get()
+            {
+                account.end_link();
+            }
             st
         };
         // The app's `lockVault` returns before its lock listeners when no vault is configured.

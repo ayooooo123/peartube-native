@@ -31,7 +31,6 @@ use crate::control_channel::{
     Control, ControlHandlers, OpenHandler, RequestHandler, ServeHandle, Spec, serve_channel,
 };
 use crate::control_protocol::Body;
-use crate::identity::SeedSwitch;
 use crate::mnemonic::{
     Identity as VaultIdentity, derive_identity_from_seed_hex, mnemonic_to_master_seed,
     validate_mnemonic,
@@ -355,12 +354,6 @@ pub struct PairJoinResult {
     pub reopen_needed: bool,
 }
 
-/// Owning transaction handle for an in-progress candidate seed switch.
-pub struct SeedSwitchTx {
-    pub snapshot: SeedSwitch,
-    pub token: u64,
-}
-
 /// What [`DevicePairing`] reads from and asks of the owning node.
 pub trait PairHost: Send + Sync + 'static {
     fn closing(&self) -> bool;
@@ -384,21 +377,16 @@ pub trait PairHost: Send + Sync + 'static {
         alias: String,
     ) -> BoxFuture<'static, Result<bool, String>>;
     fn open_and_claim_account(&self, alias: String) -> BoxFuture<'static, ()>;
-    /// `beginSeedSwitch()`: snapshots the vault and enters a token-owned provisional session.
-    fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitchTx, String>>;
-    /// `switchMasterSeed(seed)`: keeps the delivered seed as this device's vault for `token`.
-    fn switch_master_seed(
-        &self,
-        token: u64,
-        seed_hex: String,
-    ) -> BoxFuture<'static, Result<(), String>>;
-    /// `rollbackSeedSwitch(tx)`: restores the snapshot if `tx` still owns the active switch.
-    fn rollback_seed_switch(&self, tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>>;
-    /// Commits a verified candidate seed switch owned by `tx` and publishes deferred Account Sync
+    /// `beginSeedSwitch(seed)`: opens the delivered account in memory to be checked, and returns
+    /// the token of this device link.
+    fn begin_seed_switch(&self, seed_hex: String) -> BoxFuture<'static, Result<u64, String>>;
+    /// `rollback()` of the link `token`: the account before it is open again. No file changed.
+    fn rollback_seed_switch(&self, token: u64) -> BoxFuture<'static, ()>;
+    /// `commit()` of the link `token`: saves its account and publishes deferred Account Sync
     /// updates.
-    fn commit_seed_switch(&self, tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>>;
-    /// Opens and joins the vault's account for `token`; the joined account key, `None` without an
-    /// account.
+    fn commit_seed_switch(&self, token: u64) -> BoxFuture<'static, Result<(), String>>;
+    /// Opens and joins the account of the link `token`; the key of the account that is open then
+    /// ("" for none), or `None` without Account Sync.
     fn open_account_join(&self, token: u64) -> BoxFuture<'static, Result<Option<String>, String>>;
     /// The node's network; `None` once the node is gone, when a late timer or close handler
     /// has nothing left to release.
@@ -1598,23 +1586,13 @@ mod tests {
         fn is_guest(&self) -> bool {
             false
         }
-        fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitchTx, String>> {
+        fn begin_seed_switch(&self, _seed_hex: String) -> BoxFuture<'static, Result<u64, String>> {
             Box::pin(async { Err("not supported by FakeHost".to_owned()) })
         }
-        fn switch_master_seed(
-            &self,
-            _token: u64,
-            _seed_hex: String,
-        ) -> BoxFuture<'static, Result<(), String>> {
-            Box::pin(async { Err("not supported by FakeHost".to_owned()) })
+        fn rollback_seed_switch(&self, _token: u64) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
         }
-        fn rollback_seed_switch(
-            &self,
-            _tx: SeedSwitchTx,
-        ) -> BoxFuture<'static, Result<(), String>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn commit_seed_switch(&self, _tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>> {
+        fn commit_seed_switch(&self, _token: u64) -> BoxFuture<'static, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
         fn open_account_join(

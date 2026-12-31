@@ -315,14 +315,17 @@ pub(super) async fn verify_switched_identity(
     if vault_channel.as_deref() != Some(info.expected_channel_key.as_str()) {
         return Err("channel_mismatch".to_owned());
     }
-    if let Some(account_key) = host.open_account_join(token).await?
-        && !account_key.is_empty()
-        && account_key != info.derived_account_key
-    {
-        return Err("account_mismatch".to_owned());
-    }
+    let account_key = host.open_account_join(token).await?;
     if host.is_vault_locked() {
         return Err("vault_locked".to_owned());
+    }
+    match account_key.as_deref() {
+        // A lock or a close ended the open.
+        Some("") => return Err("account_unavailable".to_owned()),
+        Some(key) if key != info.derived_account_key => {
+            return Err("account_mismatch".to_owned());
+        }
+        _ => {}
     }
     if let Some(verify) = verify_link {
         let check = PairLinkCheck {

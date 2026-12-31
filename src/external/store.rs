@@ -1617,18 +1617,6 @@ pub(crate) fn write_json_state_read_back(path: &Path, bytes: &[u8]) -> Result<()
     write_state(path, bytes, Some(0o600), true)
 }
 
-/// `restoreStateFile`: puts a private state file back as a snapshot saw it: its bytes, whatever
-/// they are, or no file.
-pub(crate) fn restore_state_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), StateReadError> {
-    if let Some(bytes) = bytes {
-        return replace_file(path, bytes, Some(0o600), false).map_err(|failure| failure.error);
-    }
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StateReadError::unreadable(e)),
-        _ => sync_parent_dir(parent_dir(path)).map_err(StateReadError::unreadable),
-    }
-}
-
 /// Why a state file was not written. With `replaced` the new file is in place all the same, and
 /// only the flush of its folder failed: a power cut can still undo it.
 pub(crate) struct WriteError {
@@ -1645,26 +1633,7 @@ impl From<StateReadError> for WriteError {
     }
 }
 
-fn write_state(
-    path: &Path,
-    bytes: &[u8],
-    mode: Option<u32>,
-    read_back: bool,
-) -> Result<(), WriteError> {
-    guard_state_write(path)?;
-    replace_file(path, bytes, mode, read_back)?;
-    recover_path(path);
-    Ok(())
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-/// Replaces a file: a flushed sibling temp file, an atomic rename, a flushed folder.
-fn replace_file(
+pub(crate) fn write_state(
     path: &Path,
     bytes: &[u8],
     mode: Option<u32>,
@@ -1672,7 +1641,11 @@ fn replace_file(
 ) -> Result<(), WriteError> {
     #[cfg(not(unix))]
     let _ = mode;
-    let parent = parent_dir(path);
+    guard_state_write(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(StateReadError::unreadable)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
@@ -1726,7 +1699,9 @@ fn replace_file(
             error: StateReadError::unreadable(e),
             replaced,
         }
-    })
+    })?;
+    recover_path(path);
+    Ok(())
 }
 
 /// Shows a test each step of [`write_json_state`] on its thread. The test can look at the disk

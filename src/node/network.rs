@@ -600,9 +600,9 @@ async fn run_round(
         return;
     }
     let live = || {
-        network.upgrade().filter(|network| {
-            !network.suspended.load(Ordering::Acquire) && network.round_is_latest(&key, round)
-        })
+        network
+            .upgrade()
+            .filter(|network| !*network.suspended.borrow() && network.round_is_latest(&key, round))
     };
     if live().is_none() {
         return;
@@ -1351,7 +1351,7 @@ pub struct Network {
     /// `onchange`: tells the app that a lookup it saw running has ended. Set once at open.
     lookup_ended: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// The public swarm is suspended: a round that ends then proves nothing.
-    suspended: AtomicBool,
+    suspended: tokio::sync::watch::Sender<bool>,
     /// Files LAN peers look up, waiting to be announced. A leaf lock.
     lan_demand: Mutex<LanDemand>,
     /// Explicit discovery topic per overlay id (e.g. `meta_discovery_topic` for `meta:*` scopes).
@@ -1560,7 +1560,7 @@ impl Network {
             last_lookup_refresh: Mutex::new(HashMap::new()),
             rounds: Mutex::default(),
             lookup_ended: std::sync::OnceLock::new(),
-            suspended: AtomicBool::new(false),
+            suspended: tokio::sync::watch::Sender::new(false),
             lan_demand: Mutex::default(),
             overlay_disc_keys: Mutex::new(HashMap::new()),
             ephemeral_sources: Mutex::new(Vec::new()),
@@ -1854,10 +1854,15 @@ impl Network {
         });
     }
 
+    /// Tells whether the public swarm is suspended (`life.suspended`), and when that changes.
+    pub(super) fn suspension(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.suspended.subscribe()
+    }
+
     /// `isLookingUp`: a lookup for this blob runs now. No other event reports a lookup that found
     /// no peer, so a caller that sees one run is told when it ends (`on_lookup_end`).
     pub fn is_looking_up(&self, key: &[u8; 32]) -> bool {
-        !self.suspended.load(Ordering::Acquire) && lock(&self.rounds).looking_up(key)
+        !*self.suspended.borrow() && lock(&self.rounds).looking_up(key)
     }
 
     /// Sets the callback for the end of a lookup that a caller saw running. The first call wins.
@@ -2625,7 +2630,7 @@ impl Network {
     /// `drainLanDemand`: announce one wanted file this node holds whole, then wait for the gap.
     fn drain_lan_demand(&self) {
         lock(&self.lan_demand).timer = false;
-        if self.closing.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || *self.suspended.borrow() {
             return;
         }
         let index = { lock(&self.content_index).clone() };
@@ -3647,7 +3652,7 @@ impl super::api::Swarm for NetworkSwarm {
         for connection in self.network.connections() {
             connection.close();
         }
-        self.network.suspended.store(true, Ordering::Release);
+        self.network.suspended.send_replace(true);
         self.network.swarm.suspend().await.map_err(io_error)?;
         let private = { lock(&self.network.private).clone() };
         if let Some(private) = private {
@@ -3660,7 +3665,7 @@ impl super::api::Swarm for NetworkSwarm {
         let seen = lock(&self.network.rounds).end_searches();
         self.network.report_lookup_end(seen);
         self.network.swarm.resume().await.map_err(io_error)?;
-        self.network.suspended.store(false, Ordering::Release);
+        self.network.suspended.send_replace(false);
         let private = { lock(&self.network.private).clone() };
         if let Some(private) = private {
             private.resume().await;

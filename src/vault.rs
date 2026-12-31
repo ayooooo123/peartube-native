@@ -31,23 +31,33 @@ const SECRETBOX_MAC_BYTES: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultError {
     message: String,
+    replaced: bool,
 }
 
 impl VaultError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            replaced: false,
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// The write failed, but the new `vault.enc` is in place all the same.
+    pub fn replaced(&self) -> bool {
+        self.replaced
+    }
 }
 
 impl From<WriteError> for VaultError {
     fn from(failure: WriteError) -> Self {
-        Self::new(failure.error.message())
+        Self {
+            message: failure.error.message(),
+            replaced: failure.replaced,
+        }
     }
 }
 

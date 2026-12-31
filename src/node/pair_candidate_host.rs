@@ -20,8 +20,7 @@ use super::pair_transport::{
     verify_switched_identity,
 };
 use super::pairing::{
-    PairHooks, PairHost, PairPhoneConnected, PairStartOptions, SeedSwitchTx, VerifyLink, ct_eq,
-    lock, now_ms,
+    PairHooks, PairHost, PairPhoneConnected, PairStartOptions, VerifyLink, ct_eq, lock, now_ms,
 };
 use crate::control_channel::{
     Control, ControlHandlers, EventHandler, OpenHandler, RequestHandler, ServeHandle, serve_channel,
@@ -750,31 +749,23 @@ impl CandidateHost {
         if !self.is_active_generation(generation) {
             return deliver_result(false, "replaced", false);
         }
-        let tx = match self.ctx.begin_seed_switch().await {
-            Ok(tx) => tx,
+        let begun = self
+            .ctx
+            .begin_seed_switch(job.info.master_seed_hex.clone())
+            .await;
+        let token = match begun {
+            Ok(token) => token,
             Err(message) => {
                 let reason = switch_reason(&message);
                 self.fail_active(generation, reason, "switch", false, false);
                 return deliver_result(false, reason, false);
             }
         };
-        if let Err(message) = self
-            .ctx
-            .switch_master_seed(tx.token, job.info.master_seed_hex.clone())
-            .await
-        {
-            // A rollback that fails says so (`rolledBack: false`) and still ends the session;
-            // the app's rollback throws there and leaves the session delivering.
-            let rolled_back = self.roll_back(tx, "switch").await;
-            let reason = switch_reason(&message);
-            self.fail_active(generation, reason, "switch", false, rolled_back);
-            return deliver_result(false, reason, rolled_back);
-        }
         self.emit_stage(&job, "reopening");
         self.emit_stage(&job, "verifying");
         let verified = match verify_switched_identity(
             &self.ctx,
-            tx.token,
+            token,
             &job.info,
             &job.session_id_hex,
             job.verify_link.as_ref(),
@@ -786,30 +777,27 @@ impl CandidateHost {
             other => other,
         };
         if let Err(message) = verified {
-            let rolled_back = self.roll_back(tx, "verifying").await;
+            self.ctx.rollback_seed_switch(token).await;
             let reason = if message.is_empty() {
                 "verification_failed"
             } else {
                 message.as_str()
             };
             let reason = cap_pair_candidate_reason(reason);
-            self.fail_active(generation, &reason, "verifying", false, rolled_back);
-            return deliver_result(false, &reason, rolled_back);
-        }
-        if !self.is_active_generation(generation) {
-            let rolled_back = self.roll_back(tx, "replaced").await;
-            return deliver_result(false, "replaced", rolled_back);
+            self.fail_active(generation, &reason, "verifying", false, true);
+            return deliver_result(false, &reason, true);
         }
         self.emit_stage(&job, "refreshing");
         if let Err(reason) = self.try_begin_commit(generation) {
-            let rolled_back = self.roll_back(tx, reason).await;
-            self.fail_active(generation, reason, "refreshing", false, rolled_back);
-            return deliver_result(false, reason, rolled_back);
+            self.ctx.rollback_seed_switch(token).await;
+            self.fail_active(generation, reason, "refreshing", false, true);
+            return deliver_result(false, reason, true);
         }
-        if let Err(error) = self.ctx.commit_seed_switch(tx).await {
+        if let Err(error) = self.ctx.commit_seed_switch(token).await {
+            self.ctx.rollback_seed_switch(token).await;
             let reason = cap_pair_candidate_reason(&error);
-            self.fail_active(generation, &reason, "refreshing", false, false);
-            return deliver_result(false, &reason, false);
+            self.fail_active(generation, &reason, "refreshing", false, true);
+            return deliver_result(false, &reason, true);
         }
         let reopen_needed =
             self.ctx.is_guest() || self.ctx.primary_key() != job.info.expected_channel_key;
@@ -859,21 +847,6 @@ impl CandidateHost {
             .active
             .as_ref()
             .is_some_and(|cur| cur.generation == generation)
-    }
-
-    /// `rollbackSeedSwitch(tx)`, and whether it rolled back. Only that flag reaches the
-    /// phone (`rolledBack`), so a failed rollback logs its error.
-    async fn roll_back(&self, tx: SeedSwitchTx, step: &str) -> bool {
-        match self.ctx.rollback_seed_switch(tx).await {
-            Ok(()) => true,
-            Err(error) => {
-                crate::relay::log(
-                    "pair-candidate rollback failed",
-                    json!({ "step": step, "error": error }),
-                );
-                false
-            }
-        }
     }
 
     fn emit_stage(&self, job: &DeliverJob, stage: &'static str) {

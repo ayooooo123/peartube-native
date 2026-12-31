@@ -8,10 +8,10 @@
 //! and is fatal when invalid; a saved legacy `mnemonic` is auto-migrated to `masterSeed` on save
 //! or unlock, and an invalid saved value is ignored.
 
+use std::collections::HashSet;
 use std::fmt;
-use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 use zeroize::Zeroize;
@@ -82,6 +82,7 @@ pub struct IdentityContext<C> {
 pub struct IdentityError {
     message: String,
     code: Option<&'static str>,
+    replaced: bool,
 }
 
 impl IdentityError {
@@ -89,6 +90,7 @@ impl IdentityError {
         Self {
             message: message.into(),
             code: None,
+            replaced: false,
         }
     }
 
@@ -101,6 +103,11 @@ impl IdentityError {
     pub fn code(&self) -> Option<&'static str> {
         self.code
     }
+
+    /// The app error's `replaced`: a save failed, but its first file is in place all the same.
+    pub fn replaced(&self) -> bool {
+        self.replaced
+    }
 }
 
 impl From<StorageError> for IdentityError {
@@ -108,6 +115,7 @@ impl From<StorageError> for IdentityError {
         Self {
             message: error.message().to_owned(),
             code: Some(error.code()),
+            replaced: false,
         }
     }
 }
@@ -161,7 +169,10 @@ impl From<MnemonicError> for IdentityError {
 
 impl From<VaultError> for IdentityError {
     fn from(error: VaultError) -> Self {
-        Self::new(error.to_string())
+        Self {
+            replaced: error.replaced(),
+            ..Self::new(error.to_string())
+        }
     }
 }
 
@@ -228,7 +239,6 @@ impl<C: Channel> DeviceClaim<C> {
 /// `createIdentity(ctx)`: the vault, the saved subscriber keys and the channel calls that use them.
 pub struct Identity<C: Channel> {
     channel: C,
-    storage: PathBuf,
     file: PathBuf,
     vault_mgr: VaultManager,
     access_keys: Map<String, Value>,
@@ -244,6 +254,12 @@ pub struct Identity<C: Channel> {
     dirty: bool,
     /// `identity.json` holds a readable seed, or the write that empties it is not surely on disk.
     seed_readable: bool,
+    /// The device link being checked: its token, and the account before it. The new account is
+    /// only in memory until [`Identity::commit_seed_switch`].
+    link: Option<(u64, Option<Before>)>,
+    /// Channels of the accounts that a switch replaced: `identity.json` can still hold the seed of
+    /// one.
+    left_channels: HashSet<String>,
 }
 
 impl<C: Channel> Drop for Identity<C> {
@@ -255,66 +271,27 @@ impl<C: Channel> Drop for Identity<C> {
     }
 }
 
-/// `beginSeedSwitch()`: what a pairing switch replaces, kept until
-/// [`Identity::rollback_seed_switch`] restores it or [`Identity::commit_seed_switch`] drops it.
-/// Every secret in it is zeroized when it is dropped.
-pub struct SeedSwitch {
-    identity_path: PathBuf,
-    vault_path: PathBuf,
-    identity_file: Option<Vec<u8>>,
-    vault_file: Option<Vec<u8>>,
+/// The account that a switch replaced in memory, wiped when it is dropped.
+struct Before {
     seed_hex: String,
-    founded: String,
-    former_founded: Vec<String>,
-    seed_readable: bool,
+    vault: Option<Vault>,
 }
 
-impl SeedSwitch {
-    /// Puts `vault.enc` and `identity.json` back with no identity loaded: the rollback on
-    /// disk for a node that closed while its switch ran, so that it starts on the old vault.
-    pub fn restore_files(&self) -> Result<(), IdentityError> {
-        if self.vault_file.is_some() {
-            restore_file(&self.vault_path, self.vault_file.as_deref())?;
-        }
-        restore_file(&self.identity_path, self.identity_file.as_deref())?;
-        // A vault made during the switch holds the only other copy of the seed: it goes after
-        // identity.json is back.
-        if self.vault_file.is_none() {
-            restore_file(&self.vault_path, None)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SeedSwitch {
+impl Drop for Before {
     fn drop(&mut self) {
-        if let Some(bytes) = self.identity_file.as_mut() {
-            bytes.zeroize();
-        }
-        if let Some(bytes) = self.vault_file.as_mut() {
-            bytes.zeroize();
-        }
         self.seed_hex.zeroize();
+        if let Some(vault) = self.vault.as_mut() {
+            vault.zeroize();
+        }
     }
 }
+
+/// `assertNoLink`'s message.
+pub(crate) const LINK_OPEN: &str =
+    "Another device link is still being checked. Try again in a moment.";
 
 fn locked_error() -> IdentityError {
     IdentityError::new("vault_locked")
-}
-
-/// Puts a file back as a snapshot saw it: its bytes, or no file.
-fn restore_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), IdentityError> {
-    crate::external::store::restore_state_file(path, bytes)
-        .map_err(|error| IdentityError::new(error.message()))
-}
-
-/// A file's bytes, or `None` when there is no file.
-fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, IdentityError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(IdentityError::new(e.to_string())),
-    }
 }
 
 fn seed_hex_from_mnemonic(phrase: &str) -> Result<String, IdentityError> {
@@ -643,7 +620,6 @@ impl<C: Channel> Identity<C> {
 
         Ok(Self {
             channel: ctx.channel,
-            storage: ctx.storage,
             file,
             vault_mgr,
             access_keys,
@@ -655,6 +631,8 @@ impl<C: Channel> Identity<C> {
             guest: ctx.guest,
             dirty,
             seed_readable,
+            link: None,
+            left_channels: HashSet::new(),
         })
     }
 
@@ -765,14 +743,39 @@ impl<C: Channel> Identity<C> {
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
         text.push('\n');
-        crate::external::store::write_json_state(&self.file, text.as_bytes())
-            .map_err(|error| IdentityError::new(error.message()))?;
+        crate::external::store::write_state(&self.file, text.as_bytes(), Some(0o600), false)
+            .map_err(|failure| IdentityError {
+                replaced: failure.replaced,
+                ..IdentityError::new(failure.error.message())
+            })?;
         self.seed_readable = readable;
         Ok(())
     }
 
-    /// `emptyReadableSeed`: empties the readable seed that the open vault holds too. Another seed
-    /// has no other copy, so it stays.
+    /// `assertNoLink`: nothing is saved while a device link checks its account.
+    fn assert_no_link(&self, message: &str) -> Result<(), IdentityError> {
+        if self.link.is_none() {
+            return Ok(());
+        }
+        Err(IdentityError {
+            code: Some("seed_switch_in_progress"),
+            ..IdentityError::new(message)
+        })
+    }
+
+    /// `isSpentSeed`: the seed of the open account, or of one that it replaced.
+    fn is_spent_seed(&self, seed_hex: &str) -> Result<bool, IdentityError> {
+        if seed_hex == self.current_seed_hex {
+            return Ok(true);
+        }
+        let mut account = derive_identity_from_seed_hex(seed_hex)?;
+        let left = self.left_channels.contains(&account.channel_key);
+        account.zeroize();
+        Ok(left)
+    }
+
+    /// `emptyReadableSeed`: empties the readable seed of the open account, or of one it replaced.
+    /// Another seed has no other copy, so it stays.
     fn empty_readable_seed(&mut self) -> Result<(), IdentityError> {
         let mut seed = String::new();
         let mut access_keys = Map::new();
@@ -784,7 +787,7 @@ impl<C: Channel> Identity<C> {
             )
             .map_err(|error| IdentityError::new(error.message()))?;
             seed = parse_optional_seed_from_json(&left, false)?;
-            if seed == self.current_seed_hex {
+            if !seed.is_empty() && self.is_spent_seed(&seed)? {
                 seed.zeroize();
             }
             if !seed.is_empty() {
@@ -798,8 +801,10 @@ impl<C: Channel> Identity<C> {
     }
 
     /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` or
-    /// `vault.enc` cannot be written.
+    /// `vault.enc` cannot be written. [`IdentityError::replaced`] says if the first of them is in
+    /// place all the same.
     pub fn save_identity(&mut self) -> Result<(), IdentityError> {
+        self.assert_no_link(LINK_OPEN)?;
         if self.vault_mgr.is_configured() {
             if self.vault_mgr.is_locked() {
                 return Err(IdentityError::new("Vault is locked"));
@@ -828,7 +833,10 @@ impl<C: Channel> Identity<C> {
                 "accessKeys": Value::Object(self.access_keys.clone()),
             });
             self.vault_mgr.save_unlocked(&payload, Some(meta))?;
-            self.empty_readable_seed()?;
+            self.empty_readable_seed().map_err(|error| IdentityError {
+                replaced: true,
+                ..error
+            })?;
             self.dirty = false;
             return Ok(());
         }
@@ -840,6 +848,9 @@ impl<C: Channel> Identity<C> {
     /// `setupVault`: migrates/encrypts current `masterSeed` + access keys into `vault.enc` and
     /// scrubs plaintext secrets from `identity.json`.
     pub fn setup_vault(&mut self, opts: &Value) -> Result<VaultSetupResult, IdentityError> {
+        self.assert_no_link(
+            "A device link is in progress, so no vault was made. Try again when it has finished.",
+        )?;
         if self.vault_mgr.is_locked() {
             return Err(IdentityError::new(
                 "Unlock the existing vault before changing it",
@@ -905,6 +916,7 @@ impl<C: Channel> Identity<C> {
     /// account flush has written them.
     pub fn unlock_vault(&mut self, creds: &Value) -> Result<VaultUnlockResult, IdentityError> {
         let payload = self.vault_mgr.unlock(creds)?;
+        self.link = None;
         let next_seed = vault_seed(&mut self.vault_mgr, &payload)?;
         if let Some(mut old) = self.vault.take() {
             old.zeroize();
@@ -937,6 +949,7 @@ impl<C: Channel> Identity<C> {
         if !self.vault_mgr.is_configured() {
             return self.vault_status();
         }
+        self.link = None;
         if let Some(mut old) = self.vault.take() {
             old.zeroize();
         }
@@ -955,6 +968,7 @@ impl<C: Channel> Identity<C> {
 
     /// `addVaultSlot`.
     pub fn add_vault_slot(&mut self, slot_opts: &Value) -> Result<PublicVaultSlot, IdentityError> {
+        self.assert_no_link(LINK_OPEN)?;
         let added = self.vault_mgr.add_slot(slot_opts)?;
         self.channel.update();
         Ok(added)
@@ -966,6 +980,7 @@ impl<C: Channel> Identity<C> {
         slot_id: &str,
         force: bool,
     ) -> Result<VaultRemoveSlotResult, IdentityError> {
+        self.assert_no_link(LINK_OPEN)?;
         let res = self.vault_mgr.remove_slot(slot_id, force)?;
         self.channel.update();
         Ok(res)
@@ -973,6 +988,7 @@ impl<C: Channel> Identity<C> {
 
     /// `sealPending`: works while locked or unlocked with zero secret keys in RAM.
     pub fn seal_pending(&self, record: &Value) -> Result<VaultSealPendingResult, IdentityError> {
+        self.assert_no_link(LINK_OPEN)?;
         let fallback = self
             .vault
             .as_ref()
@@ -994,32 +1010,68 @@ impl<C: Channel> Identity<C> {
         Ok(self.vault_mgr.clear_sealed_pending(lines)?)
     }
 
-    /// `switchMasterSeed`: adopt a 64-hex master seed and persist it atomically.
-    pub fn switch_master_seed(&mut self, seed_hex: &str) -> Result<&Vault, IdentityError> {
-        if self.vault_mgr.is_locked() {
-            return Err(IdentityError::new("Vault is locked"));
-        }
-        let clean_seed = js_trim(seed_hex).to_lowercase();
+    /// `openSeed`: opens an account in memory only, and returns the one before it. The same
+    /// account stays as it is (`None`).
+    fn open_seed(&mut self, seed_hex: &str) -> Result<Option<Before>, IdentityError> {
+        let mut clean_seed = js_trim(seed_hex).to_lowercase();
         if !is_hex64(&clean_seed) {
             return Err(IdentityError::new("Master seed must be 64 hex characters"));
         }
+        if self.vault.is_some() && clean_seed == self.current_seed_hex {
+            clean_seed.zeroize();
+            return Ok(None);
+        }
         let next = derive_identity_from_seed_hex(&clean_seed)?;
-        let mut prev_seed = std::mem::replace(&mut self.current_seed_hex, clean_seed);
-        let mut prev_vault = self.vault.replace(next);
-        if let Err(err) = self.save_identity() {
-            self.current_seed_hex.zeroize();
-            self.current_seed_hex = prev_seed;
-            if let Some(mut failed) = self.vault.take() {
-                failed.zeroize();
+        Ok(Some(Before {
+            seed_hex: std::mem::replace(&mut self.current_seed_hex, clean_seed),
+            vault: self.vault.replace(next),
+        }))
+    }
+
+    /// `goBack`: the account before a switch is open again.
+    fn go_back(&mut self, mut before: Before) {
+        if let Some(mut failed) = self.vault.take() {
+            failed.zeroize();
+        }
+        self.current_seed_hex.zeroize();
+        self.current_seed_hex = std::mem::take(&mut before.seed_hex);
+        self.vault = before.vault.take();
+    }
+
+    /// `saveSwitch`: saves the account that [`Self::open_seed`] opened. Once its first file is in
+    /// place it stays, and the next save finishes it. An error before that brings the old account
+    /// back.
+    fn save_switch(&mut self, before: Option<Before>) -> Result<(), IdentityError> {
+        let Some(before) = before else {
+            return self.save_identity();
+        };
+        let left = before.vault.as_ref().map(|v| v.channel_key.clone());
+        self.left_channels.extend(left.clone());
+        if let Err(error) = self.save_identity() {
+            if error.replaced {
+                self.dirty = true;
+            } else {
+                if let Some(left) = left {
+                    self.left_channels.remove(&left);
+                }
+                self.go_back(before);
             }
-            self.vault = prev_vault;
-            return Err(err);
+            return Err(error);
         }
-        prev_seed.zeroize();
-        if let Some(mut old) = prev_vault.take() {
-            old.zeroize();
+        Ok(())
+    }
+
+    /// `switchMasterSeed`: adopt a 64-hex master seed and persist it atomically.
+    pub fn switch_master_seed(&mut self, seed_hex: &str) -> Result<&Vault, IdentityError> {
+        self.assert_no_link(LINK_OPEN)?;
+        if self.vault_mgr.is_locked() {
+            return Err(IdentityError::new("Vault is locked"));
         }
-        Ok(self.vault.as_ref().expect("just installed"))
+        let before = self.open_seed(seed_hex)?;
+        if self.dirty || before.is_some() {
+            self.save_switch(before)?;
+        }
+        Ok(self.vault.as_ref().expect("just opened"))
     }
 
     /// `switchMnemonic`: convert a validated 12/24-word recovery phrase into its one-way
@@ -1143,6 +1195,7 @@ impl<C: Channel> Identity<C> {
 
     /// `addAccessKey`: remember a paid epoch key from a `peartube://access/` link.
     pub async fn add_access_key(&mut self, request: &Value) -> Result<Value, IdentityError> {
+        self.assert_no_link(LINK_OPEN)?;
         if self.vault_mgr.is_locked() {
             return Err(IdentityError::new("Vault is locked"));
         }
@@ -1186,68 +1239,37 @@ impl<C: Channel> Identity<C> {
         Some((epoch_key, access_uri))
     }
 
-    /// `beginSeedSwitch()`: snapshots `identity.json`, `vault.enc`, the seed and the founded key
-    /// before a pairing switch, so that a failed switch can put them back.
-    pub fn begin_seed_switch(&self) -> Result<SeedSwitch, IdentityError> {
+    /// `beginSeedSwitch(seedHex)`: opens the account of the device link `token` so that it can be
+    /// checked. The files keep the old one until the commit, and no other save runs meanwhile. A
+    /// lock or an unlock ends the link.
+    pub fn begin_seed_switch(&mut self, token: u64, seed_hex: &str) -> Result<(), IdentityError> {
         if self.vault_mgr.is_locked() {
             return Err(locked_error());
         }
-        // The snapshot exists before the reads, so that its drop wipes a file read in before a
-        // later read fails.
-        let mut snapshot = SeedSwitch {
-            identity_path: self.file.clone(),
-            vault_path: self.vault_mgr.vault_file().to_path_buf(),
-            identity_file: None,
-            vault_file: None,
-            seed_hex: self.current_seed_hex.clone(),
-            founded: self.founded_key.clone(),
-            former_founded: self.former_founded.clone(),
-            seed_readable: self.seed_readable,
-        };
-        snapshot.identity_file = read_if_present(&snapshot.identity_path)?;
-        snapshot.vault_file = read_if_present(&snapshot.vault_path)?;
-        Ok(snapshot)
-    }
-
-    /// `commit()` of a [`SeedSwitch`]: keeps the new seed and wipes the snapshot.
-    pub fn commit_seed_switch(&mut self, snapshot: SeedSwitch) {
-        drop(snapshot);
-    }
-
-    /// `rollback()` of a [`SeedSwitch`]. When the vault is locked now, it puts the sealed
-    /// `vault.enc` bytes back and reloads the vault locked, with no seed in RAM; else it derives
-    /// the old seed again and saves it. Then it puts `identity.json` back.
-    pub fn rollback_seed_switch(&mut self, mut snapshot: SeedSwitch) -> Result<(), IdentityError> {
-        if let Some(mut failed) = self.vault.take() {
-            failed.zeroize();
-        }
-        self.founded_key = std::mem::take(&mut snapshot.founded);
-        self.former_founded = std::mem::take(&mut snapshot.former_founded);
-        self.current_seed_hex.zeroize();
-        self.current_seed_hex.clear();
-        if self.vault_mgr.is_locked() {
-            let restored = snapshot.restore_files();
-            self.vault_mgr = VaultManager::new(&self.storage);
-            self.access_keys.clear();
-            restored?;
-        } else {
-            self.current_seed_hex = std::mem::take(&mut snapshot.seed_hex);
-            if !self.current_seed_hex.is_empty() {
-                self.vault = Some(derive_identity_from_seed_hex(&self.current_seed_hex)?);
-            }
-            if self.vault_mgr.is_configured() {
-                self.save_identity()?;
-            }
-            restore_file(&self.file, snapshot.identity_file.as_deref())?;
-        }
-        self.seed_readable = snapshot.seed_readable;
-        self.dirty = false;
-        self.channel.update();
+        self.assert_no_link(LINK_OPEN)?;
+        self.link = Some((token, self.open_seed(seed_hex)?));
         Ok(())
+    }
+
+    /// `commit()` of the link `token`: saves its account.
+    pub fn commit_seed_switch(&mut self, token: u64) -> Result<(), IdentityError> {
+        let (_, before) = self
+            .link
+            .take_if(|(own, _)| *own == token)
+            .ok_or_else(locked_error)?;
+        self.save_switch(before)
+    }
+
+    /// `rollback()` of the link `token`: the account before it is open again. No file changed.
+    pub fn rollback_seed_switch(&mut self, token: u64) {
+        if let Some((_, Some(before))) = self.link.take_if(|(own, _)| *own == token) {
+            self.go_back(before);
+        }
     }
 
     /// `ensureVaultPersisted()`: derive a master seed when there is none and save it.
     pub fn ensure_vault_persisted(&mut self) -> Result<&Vault, IdentityError> {
+        self.assert_no_link(LINK_OPEN)?;
         if self.vault_mgr.is_locked() || self.ensure_vault().is_none() {
             return Err(locked_error());
         }
@@ -2122,47 +2144,90 @@ mod tests {
         identity.id_vault().expect("identity").channel_key.clone()
     }
 
-    /// Setup could not empty identity.json, and then the account is switched: the old seed is
-    /// readable until the commit.
-    fn switched_after_failed_wipe(dir: &Path) -> (Identity<MockChannel>, SeedSwitch) {
+    fn files(dir: &Path) -> [Option<Vec<u8>>; 2] {
+        ["identity.json", "vault.enc"].map(|name| std::fs::read(dir.join(name)).ok())
+    }
+
+    /// Setup could not empty identity.json, and then a device link checks another account. With
+    /// the channel of the account before it.
+    fn linked_after_failed_wipe(dir: &Path) -> (Identity<MockChannel>, String) {
         let mut identity = half_wiped(dir, "flush", "identity.json");
-        let tx = identity.begin_seed_switch().expect("begin");
+        let channel = channel_of(&identity);
         identity
-            .switch_master_seed(&"6b".repeat(32))
-            .expect("switch");
-        assert_eq!(
-            readable_seed(dir),
-            "5a".repeat(32),
-            "a rollback still needs it"
-        );
-        (identity, tx)
+            .begin_seed_switch(1, &"6b".repeat(32))
+            .expect("begin");
+        assert_ne!(channel_of(&identity), channel, "control: a new account");
+        (identity, channel)
     }
 
     #[test]
-    fn a_committed_switch_empties_the_readable_seed_of_the_account_it_left_locked_or_not() {
-        for lock in [false, true] {
+    fn a_link_being_checked_saves_nothing_and_its_rollback_opens_the_old_account() {
+        for vaulted in [true, false] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let (mut identity, tx) = switched_after_failed_wipe(dir.path());
-            if lock {
-                identity.lock_vault();
+            let mut identity = seeded(dir.path());
+            if vaulted {
+                identity.setup_vault(&keychain()).expect("setup");
             }
-            identity.commit_seed_switch(tx);
-            assert_eq!(readable_seed(dir.path()), "", "locked: {lock}");
-            assert_eq!(seed_on_disk(&identity.vault_status()), json!(false));
-            assert_eq!(
-                seed_in_vault(dir.path(), &keychain()),
-                Some("6b".repeat(32))
-            );
+            let channel = channel_of(&identity);
+            let before = files(dir.path());
+            identity
+                .begin_seed_switch(1, &"6b".repeat(32))
+                .expect("begin");
+            let checked = channel_of(&identity);
+            assert_ne!(checked, channel, "control: the new account is open");
+            let third = "7c".repeat(32);
+            let refused = [
+                identity.save_identity().err(),
+                identity.setup_vault(&keychain()).err(),
+                identity.add_vault_slot(&passphrase("another one")).err(),
+                identity.remove_vault_slot("any", true).err(),
+                identity.switch_master_seed(&third).err(),
+                identity.ensure_vault_persisted().err(),
+                identity.begin_seed_switch(2, &third).err(),
+            ];
+            for (call, error) in refused.into_iter().enumerate() {
+                assert_eq!(
+                    error.and_then(|error| error.code()),
+                    Some("seed_switch_in_progress"),
+                    "call {call}, vaulted: {vaulted}"
+                );
+            }
+            identity.rollback_seed_switch(2);
+            assert_eq!(channel_of(&identity), checked, "that is not the open link");
+            identity.rollback_seed_switch(1);
+            assert_eq!(channel_of(&identity), channel);
+            assert!(files(dir.path()) == before, "vaulted: {vaulted}");
+            identity.save_identity().expect("a later save");
         }
     }
 
     #[test]
-    fn a_rolled_back_switch_opens_the_old_account_whose_seed_is_still_readable() {
+    fn a_rolled_back_link_leaves_a_guest_a_guest() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (mut identity, tx) = switched_after_failed_wipe(dir.path());
-        identity.rollback_seed_switch(tx).expect("rollback");
-        assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
-        assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
+        let mut ctx = context(dir.path());
+        ctx.guest = true;
+        let mut identity = Identity::new(ctx).expect("identity");
+        let before = files(dir.path());
+        identity
+            .begin_seed_switch(1, &"6b".repeat(32))
+            .expect("begin");
+        assert!(!identity.is_guest(), "control");
+        identity.rollback_seed_switch(1);
+        assert!(identity.is_guest());
+        assert!(identity.id_vault().is_none());
+        assert!(files(dir.path()) == before);
+    }
+
+    #[test]
+    fn a_lock_ends_a_link_and_the_unlock_opens_the_old_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut identity, channel) = linked_after_failed_wipe(dir.path());
+        let before = files(dir.path());
+        identity.lock_vault();
+        assert!(identity.commit_seed_switch(1).is_err());
+        assert!(files(dir.path()) == before);
+        identity.unlock_vault(&keychain()).expect("unlock");
+        assert_eq!(channel_of(&identity), channel);
         assert_eq!(
             seed_in_vault(dir.path(), &keychain()),
             Some("5a".repeat(32))
@@ -2170,15 +2235,29 @@ mod tests {
     }
 
     #[test]
-    fn a_committed_switch_keeps_a_readable_seed_of_a_third_account_with_its_access_keys() {
+    fn a_committed_link_empties_the_readable_seed_of_the_account_it_left() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (mut identity, tx) = switched_after_failed_wipe(dir.path());
+        let (mut identity, _) = linked_after_failed_wipe(dir.path());
+        assert_eq!(readable_seed(dir.path()), "5a".repeat(32), "control");
+        identity.commit_seed_switch(1).expect("commit");
+        assert_eq!(readable_seed(dir.path()), "");
+        assert_eq!(seed_on_disk(&identity.vault_status()), json!(false));
+        assert_eq!(
+            seed_in_vault(dir.path(), &keychain()),
+            Some("6b".repeat(32))
+        );
+    }
+
+    #[test]
+    fn a_committed_link_keeps_a_readable_seed_of_a_third_account_with_its_access_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut identity, _) = linked_after_failed_wipe(dir.path());
         let mut access_keys = Map::new();
         access_keys.insert(format!("{}:1", "ab".repeat(32)), json!("cd".repeat(32)));
         let third = json!({ "masterSeed": "7c".repeat(32), "accessKeys": access_keys });
         let file = dir.path().join("identity.json");
         std::fs::write(&file, third.to_string()).expect("write");
-        identity.commit_seed_switch(tx);
+        identity.commit_seed_switch(1).expect("commit");
         let kept: Value =
             serde_json::from_slice(&std::fs::read(&file).expect("read")).expect("json");
         assert_eq!(kept["masterSeed"], third["masterSeed"]);
@@ -2187,197 +2266,47 @@ mod tests {
     }
 
     #[test]
-    fn a_committed_switch_stands_when_the_old_readable_seed_cannot_be_emptied() {
+    fn a_commit_that_fails_before_its_first_file_is_in_place_opens_the_old_account() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (mut identity, tx) = switched_after_failed_wipe(dir.path());
-        let tried = Rc::new(RefCell::new(false));
-        let seen = Rc::clone(&tried);
-        write_steps::watch(
-            move |step, path| {
-                if step == "flush" && file_name(path) == "identity.json" {
-                    *seen.borrow_mut() = true;
-                    return Err(std::io::Error::other("bad disk"));
-                }
-                Ok(())
-            },
-            || identity.commit_seed_switch(tx),
-        );
-        assert!(*tried.borrow(), "the commit tried to empty it");
-        assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
+        let (mut identity, channel) = linked_after_failed_wipe(dir.path());
+        let before = files(dir.path());
+        let error = write_steps::watch(fail_at("flush", "vault.enc"), || {
+            identity.commit_seed_switch(1)
+        })
+        .expect_err("not saved");
+        assert!(!error.replaced());
+        assert_eq!(channel_of(&identity), channel);
+        assert!(files(dir.path()) == before);
+        identity.save_identity().expect("a later save");
         assert_eq!(
             seed_in_vault(dir.path(), &keychain()),
-            Some("6b".repeat(32))
+            Some("5a".repeat(32))
         );
     }
 
+    /// Both accounts stay readable until the new one is surely on disk, and the next save empties
+    /// the old seed.
     #[test]
-    fn a_commit_keeps_the_old_readable_seed_while_the_new_account_is_not_surely_on_disk() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut identity = half_wiped(dir.path(), "flush", "identity.json");
-        let tx = identity.begin_seed_switch().expect("begin");
-        let switched = write_steps::watch(fail_at("flush folder", "vault.enc"), || {
-            identity.switch_master_seed(&"6b".repeat(32)).map(|_| ())
-        });
-        assert!(switched.is_err(), "the new account is not surely saved");
-        identity.commit_seed_switch(tx);
-        assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
-        assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
-    }
-
-    #[test]
-    fn a_rollback_that_removes_a_vault_opens_the_old_account_again_with_its_access_keys() {
-        for save_identity in [true, false] {
+    fn a_commit_that_fails_after_its_first_file_stands_and_the_next_save_finishes_it() {
+        for (step, file) in [("flush folder", "vault.enc"), ("flush", "identity.json")] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let mut identity = seeded(dir.path());
-            let channel = channel_of(&identity);
-            let access = json!({ "channel": "ab".repeat(32), "epoch": 1, "key": "cd".repeat(32) });
-            block_on(identity.add_access_key(&access)).expect("access key");
-            let access_keys = identity.access_keys().clone();
-            assert_eq!(access_keys.len(), 1, "control");
-            let tx = identity.begin_seed_switch().expect("begin");
-            identity
-                .switch_master_seed(&"6b".repeat(32))
-                .expect("switch");
-            identity
-                .setup_vault(&passphrase("first passphrase"))
-                .expect("setup");
-            identity.lock_vault();
-            identity.rollback_seed_switch(tx).expect("rollback");
-            assert_eq!(readable_seed(dir.path()), "5a".repeat(32), "control");
-            if save_identity {
-                identity.save_identity().expect("save");
-            } else {
-                identity.ensure_vault_persisted().expect("save");
-            }
+            let (mut identity, _) = linked_after_failed_wipe(dir.path());
+            let linked = channel_of(&identity);
+            let error = write_steps::watch(fail_at(step, file), || identity.commit_seed_switch(1))
+                .expect_err("not finished");
+            assert!(error.replaced(), "{step} {file}");
+            assert_eq!(channel_of(&identity), linked, "{step} {file}");
+            assert_eq!(readable_seed(dir.path()), "5a".repeat(32), "{step} {file}");
+            assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
             assert_eq!(
-                readable_seed(dir.path()),
-                "5a".repeat(32),
-                "the save writes the account that is on disk"
+                seed_in_vault(dir.path(), &keychain()),
+                Some("6b".repeat(32)),
+                "{step} {file}"
             );
-            let next = Identity::new(context(dir.path())).expect("restart");
-            assert_eq!(channel_of(&next), channel);
-            assert_eq!(next.access_keys(), &access_keys);
+            assert!(identity.is_dirty(), "{step} {file}");
+            identity.save_identity().expect("the next save");
+            assert_eq!(readable_seed(dir.path()), "", "{step} {file}");
         }
-    }
-
-    #[test]
-    fn a_rollback_that_cannot_flush_the_readable_seed_keeps_both_accounts() {
-        for node_closed in [false, true] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let vault_file = dir.path().join("vault.enc");
-            let pass = passphrase("first passphrase");
-            let mut identity = seeded(dir.path());
-            let channel = channel_of(&identity);
-            let tx = identity.begin_seed_switch().expect("begin");
-            identity
-                .switch_master_seed(&"6b".repeat(32))
-                .expect("switch");
-            identity.setup_vault(&pass).expect("setup");
-            identity.lock_vault();
-            let result = write_steps::watch(fail_at("flush folder", "identity.json"), || {
-                if node_closed {
-                    tx.restore_files()
-                } else {
-                    identity.rollback_seed_switch(tx)
-                }
-            });
-            assert!(result.is_err(), "the rollback says that it is not flushed");
-            assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
-            assert!(
-                vault_file.exists(),
-                "the vault goes only after a flushed identity.json"
-            );
-            if !node_closed {
-                identity.unlock_vault(&pass).expect("unlock");
-                identity.save_identity().expect("save");
-                assert_eq!(
-                    readable_seed(dir.path()),
-                    "5a".repeat(32),
-                    "the only copy of the first account stays"
-                );
-                assert_eq!(seed_on_disk(&identity.vault_status()), json!(true));
-            }
-            let mut next = Identity::new(context(dir.path())).expect("restart");
-            next.unlock_vault(&pass).expect("unlock");
-            next.save_identity().expect("save");
-            assert_eq!(seed_in_vault(dir.path(), &pass), Some("6b".repeat(32)));
-            std::fs::remove_file(&vault_file).expect("remove");
-            let first = Identity::new(context(dir.path())).expect("restart");
-            assert_eq!(channel_of(&first), channel);
-        }
-    }
-
-    #[test]
-    fn a_rollback_that_cannot_flush_the_vault_goes_on_with_the_files_it_put_back() {
-        for (lock, node_closed) in [(true, false), (false, false), (true, true)] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let identity_file = dir.path().join("identity.json");
-            let pass = passphrase("first passphrase");
-            let mut identity = seeded(dir.path());
-            let channel = channel_of(&identity);
-            identity.setup_vault(&pass).expect("setup");
-            std::fs::write(&identity_file, "not { JSON").expect("write");
-            let tx = identity.begin_seed_switch().expect("begin");
-            identity
-                .switch_master_seed(&"6b".repeat(32))
-                .expect("switch");
-            if lock {
-                identity.lock_vault();
-            }
-            let result = write_steps::watch(fail_at("flush folder", "vault.enc"), || {
-                if node_closed {
-                    tx.restore_files()
-                } else {
-                    identity.rollback_seed_switch(tx)
-                }
-            });
-            assert!(result.is_err(), "the rollback says that it is not flushed");
-            assert_eq!(
-                std::fs::read(&identity_file).expect("read"),
-                b"not { JSON",
-                "locked: {lock}, node closed: {node_closed}"
-            );
-            if !node_closed {
-                if lock {
-                    identity.unlock_vault(&pass).expect("unlock");
-                }
-                assert_eq!(channel_of(&identity), channel);
-                identity.save_identity().expect("save");
-            }
-            assert_eq!(seed_in_vault(dir.path(), &pass), Some("5a".repeat(32)));
-        }
-    }
-
-    #[test]
-    fn a_rollback_that_cannot_flush_the_removal_of_a_vault_knows_that_it_is_gone() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let vault_file = dir.path().join("vault.enc");
-        let mut identity = seeded(dir.path());
-        let channel = channel_of(&identity);
-        let tx = identity.begin_seed_switch().expect("begin");
-        identity
-            .setup_vault(&passphrase("first passphrase"))
-            .expect("setup");
-        identity.lock_vault();
-        let vault = vault_file.clone();
-        let result = write_steps::watch(
-            move |step, _| {
-                if step == "flush folder" && !vault.exists() {
-                    return Err(std::io::Error::other("bad disk"));
-                }
-                Ok(())
-            },
-            || identity.rollback_seed_switch(tx),
-        );
-        assert!(result.is_err(), "the rollback says that it is not flushed");
-        assert!(!vault_file.exists());
-        assert!(!identity.vault_status().configured);
-        assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
-        assert_eq!(
-            identity.id_vault().map(|vault| &vault.channel_key),
-            Some(&channel),
-            "the old account is open again"
-        );
     }
 
     #[test]
@@ -2470,91 +2399,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut identity = seeded(dir.path());
         for seed in ["5a".repeat(32), "6b".repeat(32)] {
-            let tx = identity.begin_seed_switch().expect("begin");
-            identity.switch_master_seed(&seed).expect("switch");
-            identity.commit_seed_switch(tx);
+            identity.begin_seed_switch(1, &seed).expect("begin");
+            identity.commit_seed_switch(1).expect("commit");
             assert_eq!(readable_seed(dir.path()), seed);
         }
-    }
-
-    /// A vault made during a switch holds the only other copy of the seed.
-    #[test]
-    fn a_failed_switch_drops_a_new_vault_only_after_the_readable_seed_is_back() {
-        for node_closed in [false, true] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let vault_file = dir.path().join("vault.enc");
-            let mut identity = seeded(dir.path());
-            let snapshot = identity.begin_seed_switch().expect("begin");
-            identity
-                .setup_vault(&passphrase("first passphrase"))
-                .expect("setup");
-            identity.lock_vault();
-            let seen = Rc::new(RefCell::new(Vec::new()));
-            let (log, vault) = (Rc::clone(&seen), vault_file.clone());
-            write_steps::watch(
-                move |step, _| {
-                    if step == "flush folder" {
-                        log.borrow_mut().push(vault.exists());
-                    }
-                    Ok(())
-                },
-                || {
-                    if node_closed {
-                        snapshot.restore_files()
-                    } else {
-                        identity.rollback_seed_switch(snapshot)
-                    }
-                },
-            )
-            .expect("rollback");
-            assert_eq!(
-                *seen.borrow(),
-                [true, false],
-                "the vault is still there when identity.json is flushed, and its removal is flushed"
-            );
-            assert!(!vault_file.exists());
-            assert_eq!(readable_seed(dir.path()), "5a".repeat(32));
-        }
-    }
-
-    #[test]
-    fn a_failed_switch_flushes_both_files_that_it_puts_back_byte_for_byte() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let vault_file = dir.path().join("vault.enc");
-        let mut identity = seeded(dir.path());
-        identity
-            .setup_vault(&passphrase("first passphrase"))
-            .expect("setup");
-        std::fs::write(dir.path().join("identity.json"), "not { JSON").expect("write");
-        let before = std::fs::read(&vault_file).expect("vault.enc");
-        let snapshot = identity.begin_seed_switch().expect("begin");
-        identity
-            .switch_master_seed(&"6b".repeat(32))
-            .expect("switch");
-        identity.lock_vault();
-        let flushed = Rc::new(RefCell::new(Vec::new()));
-        let log = Rc::clone(&flushed);
-        write_steps::watch(
-            move |step, path| {
-                if step.starts_with("flush") {
-                    log.borrow_mut().push(label(step, path));
-                }
-                Ok(())
-            },
-            || identity.rollback_seed_switch(snapshot),
-        )
-        .expect("rollback");
-        assert_eq!(
-            *flushed.borrow(),
-            [
-                "flush vault.enc",
-                "flush folder",
-                "flush identity.json",
-                "flush folder"
-            ]
-        );
-        assert_eq!(std::fs::read(&vault_file).expect("vault.enc"), before);
-        let identity_file = std::fs::read(dir.path().join("identity.json")).expect("read");
-        assert_eq!(identity_file, b"not { JSON");
     }
 }
