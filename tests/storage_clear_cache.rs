@@ -359,6 +359,10 @@ enum SavedList {
     BadJobs,
     QuarantinedJobs,
     ReplacedJobs,
+    DroppedName,
+    NamedHole,
+    OldLibrary,
+    OldLibraryNoFile,
 }
 
 async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
@@ -411,7 +415,34 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             | SavedList::BackupOnly
     );
     let streaming_only = matches!(list, SavedList::GuestEmpty | SavedList::NoSaves);
-    if !guest && !streaming_only {
+    let old_library = matches!(list, SavedList::OldLibrary | SavedList::OldLibraryNoFile);
+    if list == SavedList::NoSaves {
+        // Artwork, search data and relay announcements are no channel logs.
+        for name in [
+            "shard-0-1",
+            "search-snap-3",
+            "hiverelay-beacon-blobs",
+            "hiverelay-beacon-0123456789abcdef",
+        ] {
+            let core = store.get(StoreGetOptions::name(name)).await.unwrap();
+            core.append(&[b"x".to_vec()]).await.unwrap();
+            core.close();
+        }
+    }
+    if old_library {
+        let bee = hyperbee::Bee::open(&store.namespace("channel"), None)
+            .await
+            .unwrap();
+        let mut batch = bee.batch();
+        // The value of an old release may not decode today; the key names the file too.
+        let key = match list {
+            SavedList::OldLibrary => format!("entry/film:one/{}:0", hex_encode(&saved)),
+            _ => "entry/film:one".to_owned(),
+        };
+        batch.put(key.into_bytes(), b"{".to_vec());
+        batch.flush().await.unwrap();
+    }
+    if !guest && !streaming_only && !old_library {
         if list == SavedList::UnnamedLargePrefix {
             log.append(&[vec![255u8; BLOCK]]).await.unwrap();
         }
@@ -429,7 +460,10 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             .set_alias(*store.namespace_key(), "blobs-7", *log.key())
             .unwrap();
     }
-    if matches!(list, SavedList::SparseLog | SavedList::UnnamedHole) {
+    if matches!(
+        list,
+        SavedList::SparseLog | SavedList::UnnamedHole | SavedList::NamedHole
+    ) {
         log.clear(0, 1).await.unwrap();
         assert_eq!(log.length(), 1);
         assert!(log.get_local(0).unwrap().is_none());
@@ -449,6 +483,9 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         )
         .unwrap(),
         SavedList::Empty | SavedList::GuestEmpty => std::fs::write(&path, "[]").unwrap(),
+        SavedList::DroppedName | SavedList::NamedHole => {
+            std::fs::write(&path, json!(["ab".repeat(32)]).to_string()).unwrap()
+        }
         SavedList::GuestUnreadableBackup => {
             std::fs::write(&path, "[]").unwrap();
             std::fs::write(dir.path().join("kept-copies.json.bak"), "{").unwrap();
@@ -539,7 +576,12 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         );
     } else if !matches!(
         list,
-        SavedList::Intact | SavedList::Empty | SavedList::Unreadable | SavedList::ForgedName
+        SavedList::Intact
+            | SavedList::Empty
+            | SavedList::Unreadable
+            | SavedList::ForgedName
+            | SavedList::DroppedName
+            | SavedList::OldLibrary
     ) {
         assert_eq!(held, [3, 3, 3]);
         if ceiling {
@@ -552,6 +594,12 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
         } else if list == SavedList::GuestUnreadableBackup {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+        } else if list == SavedList::NamedHole {
+            assert!(
+                !std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains(&hex_encode(&saved))
+            );
         } else {
             assert!(!path.exists());
         }
@@ -560,6 +608,80 @@ async fn saved_list_cleanup(list: SavedList, ceiling: bool) {
         assert_eq!(freed.unwrap(), size as u64);
         assert!(blobs.is_kept(&saved) && blobs.is_kept(&pending));
     }
+    store.close().await;
+}
+
+/// An earlier release could write a list that names some saved files and not others.
+#[tokio::test]
+async fn saved_list_with_a_dropped_name_is_compared_with_the_logs() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::DroppedName, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_with_names_does_not_stand_in_for_a_log_with_a_hole() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::NamedHole, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_keeps_what_the_old_library_names() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::OldLibrary, ceiling).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_list_old_library_entry_without_a_file_stops_cleanup() {
+    for ceiling in [true, false] {
+        saved_list_cleanup(SavedList::OldLibraryNoFile, ceiling).await;
+    }
+}
+
+/// The logs are read once per start, the save jobs before every cleanup.
+#[tokio::test]
+async fn saved_list_reads_the_save_jobs_again_after_the_check_of_the_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(source.path()).unwrap();
+    let store = open_disk_store(dir.path());
+    let blocks = [payload_block(1, BLOCK)];
+    let film = replicate_readonly_core(&writer, &store, "film", &blocks).await;
+    let other = replicate_readonly_core(&writer, &store, "other", &blocks).await;
+    writer.close().await;
+    let blobs = Blobs::open(
+        dir.path().to_owned(),
+        store.clone(),
+        DummyChannel::default(),
+        DummySwarm,
+        DiskHost::with_saved_list(dir.path().to_owned(), store.clone(), 2_000_000),
+        true,
+    )
+    .await
+    .unwrap();
+    blobs.enforce_cache_ceiling(None).await;
+    for key in [film, other] {
+        blobs.blob_core(&key).await.unwrap();
+    }
+
+    let jobs = dir.path().join("jobs.json");
+    std::fs::write(&jobs, "{").unwrap();
+    assert!(blobs.clear_cache(None, None).await.is_err());
+    assert_eq!(local_blocks(&store, film, 1).await, 1);
+    let saving = json!([{"status":"running","existing":{"blobs":hex_encode(&film)}}]);
+    std::fs::write(&jobs, saving.to_string()).unwrap();
+    blobs.set_cache_max_bytes(1.0);
+    blobs.enforce_cache_ceiling(None).await;
+    assert_eq!(local_blocks(&store, other, 1).await, 1, "it waits a minute");
+    blobs.clear_cache(None, None).await.unwrap();
+    assert_eq!(local_blocks(&store, other, 1).await, 0);
+    assert_eq!(
+        local_blocks(&store, film, 1).await,
+        1,
+        "the save keeps its file"
+    );
     store.close().await;
 }
 

@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use corestore::Corestore;
+use corestore::{Corestore, GetOptions as StoreGetOptions};
+use hyperbee::{Bee, RangeOptions, ReadOptions};
 use hypercore::storage::{InfoOptions, Store};
 use serde_json::Value;
 
@@ -38,6 +39,10 @@ pub(super) struct KeptCopies {
     pub keys: HashSet<Key>,
     pub known: bool,
     pub reads_empty: bool,
+    /// This start compared the list with the logs of this device. An earlier release could drop a name.
+    pub checked: bool,
+    /// After a refusal, automatic cleanup waits until then before it reads all logs again.
+    pub retry_at: Option<tokio::time::Instant>,
 }
 
 impl KeptCopies {
@@ -118,6 +123,7 @@ impl KeptCopies {
     pub fn settle(&mut self, storage: &Path, found: HashSet<Key>) {
         self.keys.extend(found);
         self.known = true;
+        self.checked = true;
         // A full disk may prevent persistence, but the in-memory result is complete.
         self.save(storage);
     }
@@ -144,7 +150,7 @@ impl KeptCopies {
 }
 
 /// A moved-aside file may name unfinished saves, even after jobs.json was recreated.
-fn add_job_copies(storage: &Path, copies: &mut HashSet<Key>) -> Option<()> {
+pub(super) fn add_job_copies(storage: &Path, copies: &mut HashSet<Key>) -> Option<()> {
     let path = storage.join("jobs.json");
     let jobs = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes).ok()?,
@@ -177,7 +183,78 @@ fn add_job_copies(storage: &Path, copies: &mut HashSet<Key>) -> Option<()> {
     Some(())
 }
 
-fn media_or_view(name: &str) -> bool {
+/// The library of 0.4.42 and older, a Hyperbee.
+const OLD_LIBRARY: &str = "bee";
+
+/// `entry/<id>/<blobs>:<offset>`: the key names the file, also when the value no longer decodes.
+fn old_entry_file(key: &[u8]) -> Option<Key> {
+    let (id, file) = std::str::from_utf8(key)
+        .ok()?
+        .strip_prefix("entry/")?
+        .split_once('/')?;
+    let (blobs, offset) = file.split_once(':')?;
+    let digits = !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit());
+    (!id.is_empty() && digits).then(|| parse_hex32(blobs))?
+}
+
+/// A plugin could repost another device's file into the old library, so its entries count like those of a log. An
+/// entry that names no file, or a missing block, makes the whole answer unknown.
+async fn read_old_library(
+    cores: &Corestore,
+    key: Key,
+    copies: &mut HashMap<String, Key>,
+) -> Option<()> {
+    let options = StoreGetOptions {
+        inactive: true,
+        ..StoreGetOptions::key(key)
+    };
+    let session = std::sync::Arc::new(cores.get(options).await.ok()?);
+    let read = async {
+        let bee = Bee::from_session(cores, session.clone()).await.ok()?;
+        let range = RangeOptions {
+            gte: Some("entry/".into()),
+            lt: Some(b"entry/\xff".as_slice().into()),
+            ..RangeOptions::default()
+        };
+        let local = ReadOptions {
+            wait: false,
+            ..ReadOptions::default()
+        };
+        let mut entries = bee.range_with_options(range, local);
+        while let Some(entry) = entries.next().await.ok()? {
+            let op = decode_op(&entry.value).filter(|op| op["type"] == "announce");
+            let listed = op.and_then(|op| op["blobs"].as_str().and_then(parse_hex32));
+            let named = [old_entry_file(&entry.key), listed];
+            if named == [None, None] {
+                return None;
+            }
+            for file in named.into_iter().flatten() {
+                copies.insert(format!("{OLD_LIBRARY}/{}", hex_encode(&file)), file);
+            }
+        }
+        Some(())
+    }
+    .await;
+    session.close();
+    read
+}
+
+/// Only the name that a core was made with proves that it is no channel log.
+fn not_a_log(name: &str) -> bool {
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    // Artwork and search data, and announcements for seeding relays.
+    if name
+        .strip_prefix("shard-")
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(a, b)| number(a) && number(b))
+        || name.strip_prefix("search-snap-").is_some_and(number)
+        || name.strip_prefix("hiverelay-beacon-").is_some_and(|n| {
+            n == "blobs"
+                || n.len() == 16 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    {
+        return true;
+    }
     if name == "blobs"
         || name.strip_prefix("blobs-").is_some_and(|n| {
             !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
@@ -226,7 +303,7 @@ pub(super) fn rebuild(
         .aliases()
         .ok()?
         .into_iter()
-        .filter(|(alias, _)| media_or_view(&alias.name))
+        .filter(|(alias, _)| alias.name == OLD_LIBRARY || not_a_log(&alias.name))
         .map(|(alias, disc)| (disc, alias))
         .collect();
     for batch in discs.chunks(256) {
@@ -245,7 +322,7 @@ pub(super) fn rebuild(
                     corestore::derive_key_pair(cores.primary_key(), &alias.namespace, name);
                 (derived.public_key == pair.public_key).then_some(alias)
             });
-            if alias.is_some_and(|alias| media_or_view(&alias.name)) {
+            if alias.is_some_and(|alias| not_a_log(&alias.name)) {
                 continue;
             }
             let Some(head) = info.head else { continue };
@@ -253,6 +330,15 @@ pub(super) fn rebuild(
                 return None;
             }
             if head.length == 0 {
+                continue;
+            }
+            if alias.is_some_and(|alias| alias.name == OLD_LIBRARY) {
+                // The scan runs on a blocking thread of the runtime.
+                tokio::runtime::Handle::current().block_on(read_old_library(
+                    cores,
+                    auth.key,
+                    &mut listed,
+                ))?;
                 continue;
             }
             let core = store.resume_core(&info.discovery_key).ok()??;

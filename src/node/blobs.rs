@@ -1091,21 +1091,40 @@ where
         }
     }
 
+    /// True once every saved file is known. A user action checks at once; automatic cleanup waits a
+    /// minute after a refusal.
     async fn settle_kept(&self, manual: bool) -> bool {
         if !self.check_downloads(manual).unwrap_or(false) {
             return false;
         }
-        if lock(&self.inner.kept).known {
+        let retry_at = lock(&self.inner.kept).retry_at;
+        if !manual && retry_at.is_some_and(|at| tokio::time::Instant::now() < at) {
+            return false;
+        }
+        let known = self.check_kept().await;
+        lock(&self.inner.kept).retry_at =
+            (!known).then(|| tokio::time::Instant::now() + Duration::from_secs(60));
+        known
+    }
+
+    async fn check_kept(&self) -> bool {
+        let _scan = self.inner.rebuilding_kept.lock().await;
+        if lock(&self.inner.kept).checked {
+            // The logs are read once per start; an unfinished save can come at any time.
+            let mut held = HashSet::new();
+            if kept_copies::add_job_copies(&self.inner.storage, &mut held).is_none() {
+                return false;
+            }
+            held.retain(|key| !self.is_kept(key) && !self.is_owned_blob(key));
+            if !held.is_empty() {
+                lock(&self.inner.kept).settle(&self.inner.storage, held);
+            }
             return true;
         }
-        let _scan = self.inner.rebuilding_kept.lock().await;
         {
             let kept = lock(&self.inner.kept);
-            if kept.known {
-                return true;
-            }
-            // A guest can cross-check a clean [] but cannot reconstruct a lost list.
-            if self.inner.host.guest_store() && !kept.reads_empty {
+            // A guest can cross-check a list that reads whole but cannot reconstruct a lost one.
+            if self.inner.host.guest_store() && !kept.known && !kept.reads_empty {
                 return false;
             }
         }
