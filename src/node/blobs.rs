@@ -3482,11 +3482,10 @@ where
         true
     }
 
+    /// A new film is refused with less than one block of room, so cleanup starts at that line too.
     fn disk_below_reserve(&self) -> bool {
-        self.inner
-            .host
-            .free_bytes()
-            .is_some_and(|free| free < CACHE_DISK_RESERVE)
+        self.cache_floor_bytes()
+            .is_some_and(|room| room < BLOB_BLOCK_SIZE)
     }
 
     fn cache_floor_bytes(&self) -> Option<u64> {
@@ -3740,7 +3739,7 @@ where
         }
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
         let free = self.inner.host.free_bytes().unwrap_or(u64::MAX);
-        if budget == 0 && free >= CACHE_DISK_RESERVE {
+        if budget == 0 && !self.disk_below_reserve() {
             return CacheCeiling {
                 evicted: 0,
                 cached_bytes: total,
@@ -3749,9 +3748,10 @@ where
         // Inside the reserve this is less than the cache holds, also when the cache is under budget.
         let disk_limit = total
             .saturating_add(free)
-            .saturating_sub(CACHE_DISK_RESERVE);
+            .saturating_sub(CACHE_DISK_RESERVE + BLOB_BLOCK_SIZE);
+        // Room for one block has to stay, as on the disk: without it a new film is refused.
         let limit = if budget > 0 {
-            budget.min(disk_limit)
+            budget.saturating_sub(BLOB_BLOCK_SIZE).min(disk_limit)
         } else {
             disk_limit
         };
