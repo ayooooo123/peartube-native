@@ -2618,11 +2618,9 @@ impl PairHost for PairHostImpl {
                 let identity = guard
                     .as_mut()
                     .ok_or_else(|| "Identity unavailable".to_owned())?;
-                let claim = identity
-                    .claim_with_seed(&master_seed, &alias)
-                    .map_err(|e| e.to_string())?;
+                let claim = identity.claim_with_seed(&master_seed, &alias);
                 shared.refresh_from(identity);
-                claim
+                claim.map_err(|e| e.to_string())?
             };
             let value = claim.append().await.map_err(|e| e.to_string())?;
             Ok(value
@@ -4157,9 +4155,10 @@ impl Node for CoreNode {
         let claim = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let claim = identity.claim_with_seed(master_seed, alias)?;
+            // Also after an error: a switch that is saved but not flushed stays.
+            let claim = identity.claim_with_seed(master_seed, alias);
             self.inner.refresh_from(identity);
-            claim
+            claim?
         };
         let value = claim.append().await?;
         let reopen_needed = value
@@ -4241,9 +4240,9 @@ impl Node for CoreNode {
         let claim = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let claim = identity.claim_with_mnemonic(mnemonic, alias)?;
+            let claim = identity.claim_with_mnemonic(mnemonic, alias);
             self.inner.refresh_from(identity);
-            claim
+            claim?
         };
         let value = claim.append().await?;
         let reopen_needed = value

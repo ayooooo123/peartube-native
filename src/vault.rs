@@ -852,12 +852,14 @@ impl VaultManager {
                 .map(|env| env.slots.clone())
                 .unwrap_or_default();
             if let Some(record) = record {
-                slots.retain(|s| s.id != record.id);
-                // A slot without a wrapped key only names the holder of the vault key: a retry
-                // does not name it twice.
-                let named = slots
-                    .iter()
-                    .any(|s| s.kind == record.kind && s.wrapped_vmk.is_none());
+                // A slot without a wrapped key only names the holder of the vault key: it takes no
+                // other slot's place, and a retry does not name it twice.
+                let named = slots.iter().any(|s| {
+                    s.id == record.id || (s.kind == record.kind && s.wrapped_vmk.is_none())
+                });
+                if wrapped {
+                    slots.retain(|s| s.id != record.id);
+                }
                 if wrapped || !named {
                     slots.push(record);
                 }
