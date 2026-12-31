@@ -9,7 +9,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use autobee::Autobee;
@@ -632,7 +632,7 @@ impl Sources {
         let namespace = self.deps.store.namespace(scope_id.clone());
         let apply = (self.deps.make_apply)(&record.key);
         let wakeup = self.deps.replication.wakeup_for(&scope_id);
-        let bee_cell: Arc<OnceLock<Arc<Autobee>>> = Arc::new(OnceLock::new());
+        let bee_cell: Arc<OnceLock<Weak<Autobee>>> = Arc::new(OnceLock::new());
         let handlers = Arc::new(HandlersWrap {
             apply,
             record: record.clone(),
@@ -643,7 +643,7 @@ impl Sources {
         let bee = Autobee::open_with_wakeup(&namespace, Some(primary), handlers, wakeup)
             .await
             .ok()?;
-        let _ = bee_cell.set(bee.clone());
+        let _ = bee_cell.set(Arc::downgrade(&bee));
         if self.deps.closing.load(Ordering::Acquire) || !self.follows(&record) {
             let _ = bee.close().await;
             self.deps.replication.destroy_wakeup(&scope_id);
@@ -1510,7 +1510,8 @@ struct HandlersWrap {
     record: Arc<SourceRecord>,
     replication: Arc<ScopedReplication>,
     scope_id: String,
-    bee: Arc<OnceLock<Arc<Autobee>>>,
+    /// Weak: the bee owns these handlers, so an `Arc` would keep every closed bee in memory.
+    bee: Arc<OnceLock<Weak<Autobee>>>,
 }
 
 impl autobee::apply_view::Handlers for HandlersWrap {
@@ -1537,7 +1538,7 @@ impl autobee::apply_view::Handlers for HandlersWrap {
         changes: &'a autobee::updates::Changes,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         self.record.bump_rev();
-        if let Some(bee) = self.bee.get().cloned() {
+        if let Some(bee) = self.bee.get().and_then(Weak::upgrade) {
             let replication = self.replication.clone();
             let scope_id = self.scope_id.clone();
             tokio::spawn(async move {
@@ -1949,6 +1950,115 @@ mod tests {
             record.active(),
             "the wake handed out the bee going to sleep"
         );
+    }
+
+    /// Opening and closing a channel leaves nothing of the closed bee in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_bee_is_released() {
+        let pool = Pool::open().await;
+        pool.hold.add_permits(1);
+        let record = pool.sources.get(&pool.awake).expect("followed");
+        let mut closed = Vec::new();
+        for _ in 0..5 {
+            let bee = pool.sources.wake(&pool.awake, true).await.expect("open");
+            closed.push(Arc::downgrade(&bee));
+            drop(bee);
+            pool.sources.hibernate(&record).await;
+        }
+        let kept = || closed.iter().filter(|bee| bee.strong_count() > 0).count();
+        // A task the bee started may end a little after the close.
+        let _ = tokio::time::timeout(LONG, async {
+            while kept() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert_eq!(kept(), 0, "closed bees still in memory, of 5");
+    }
+
+    /// A title the owner adds while the channel is open arrives, and the update offers the
+    /// channel's cores to peers again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_of_an_open_channel_registers_its_cores() {
+        use super::super::channel::{Channel, Hooks};
+
+        let pool = Pool::open().await;
+        pool.hold.add_permits(1);
+        let owner = crate::mnemonic::derive_identity_from_seed([9; 32]);
+        let key = owner.channel_key.clone();
+        let deps = &pool.sources.deps;
+        // The owner is another device: its own store, and a link between the two.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Corestore::open(dir.path()).expect("corestore");
+        let replication = ScopedReplication::new(store.clone(), deps.closing.clone());
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let info = |is_initiator| protomux::StreamInfo {
+            is_initiator,
+            handshake_hash: Some([7; 64]),
+            ..protomux::StreamInfo::default()
+        };
+        let ours = protomux::Mux::new(ar, aw, info(true));
+        let theirs = protomux::Mux::new(br, bw, info(false));
+        deps.store.replicate(&ours);
+        store.replicate(&theirs);
+        let channel = Channel::open(
+            store.namespace("made-up-owner"),
+            None,
+            parse_hex32(&key).expect("channel key"),
+            Some(owner.genesis_key_pair.clone()),
+            Apply::new(&key),
+            Hooks::default(),
+            replication.wakeup_for("made-up-owner"),
+            deps.closing.clone(),
+            true,
+        )
+        .await
+        .expect("owner channel");
+
+        ended(pool.follow(&key)).await.expect("the follow");
+        let bee = tokio::time::timeout(LONG, pool.sources.wake(&key, true))
+            .await
+            .expect("the open ends")
+            .expect("open");
+        // Forget what the open registered, so that only an update can bring it back.
+        let scope = format!("channel:{key}");
+        let core = hypercore::crypto::discovery_key(&bee.key);
+        let registered = || {
+            deps.replication
+                .scopes_for_discovery(&core)
+                .contains(&scope)
+        };
+        assert!(registered(), "premise: the open registers the core");
+        deps.replication.unregister_scope(&scope);
+        assert!(!registered(), "premise: forgotten");
+
+        let title = json!({
+            "type": "announce",
+            "id": "made:9x0",
+            "title": "Made up",
+            "size": 4096,
+            "sha256": "a".repeat(64),
+            "blobs": "09".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4096 },
+        });
+        tokio::time::timeout(LONG, Channel::append(&channel, title))
+            .await
+            .expect("the owner can write")
+            .expect("append");
+        let writer = channel.auto();
+        let record = pool.sources.get(&key).expect("followed");
+        let _ = tokio::time::timeout(LONG, async {
+            while record.entries().is_empty() || !registered() {
+                let woken = bee.wakeup(writer.local_key, writer.local.length()).await;
+                woken.expect("wakeup");
+                pool.sources.refresh(&key, false).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert_eq!(record.entries().len(), 1, "the new title arrives");
+        assert!(registered(), "the update did not register the cores");
+        channel.close().await;
     }
     /// A follow sent while an unfollow of the same channel cleans up waits for that cleanup,
     /// topic leave included. Side by side, the follow opened a new record and joined the topic,
