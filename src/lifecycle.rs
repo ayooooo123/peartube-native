@@ -254,6 +254,14 @@ where
         ),
         "accountSyncStatus" => beside(method, Ok(boxed(app, |app| app.account_sync_status()))),
         "accountState" => beside(method, Ok(boxed(app, |app| app.account_state()))),
+        "accountGet" => beside(
+            method,
+            request(params, app, |app, request| app.account_get(request)),
+        ),
+        "accountMergePlan" => beside(
+            method,
+            request(params, app, |app, request| app.account_merge_plan(request)),
+        ),
         "accountPut" => beside(
             method,
             request(params, app, |app, request| app.account_put(request)),

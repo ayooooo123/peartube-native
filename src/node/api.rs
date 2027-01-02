@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
 pub use crate::node::account::{
-    AccountClaimResult, AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus,
+    AccountClaimResult, AccountDeleteResult, AccountPutResult, AccountRecord, AccountState,
+    AccountSyncStatus,
 };
 pub use crate::node::migrate::{
     LegacyDirMigration, MigrateOptions, MigrateResult, ReclaimLegacyStorageResult,

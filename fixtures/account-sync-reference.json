@@ -1,0 +1,6003 @@
+{
+  "source": {
+    "generator": "fixtures/gen/account-sync.mjs",
+    "app": "src/account-sync.js canonicalizeAccountKey, canonicalizeAccountWrite, groupAccountRecords, accountMergePlan"
+  },
+  "keys": [
+    {
+      "input": "music:state",
+      "key": "music:state"
+    },
+    {
+      "input": "  Music:State ",
+      "key": "music:state"
+    },
+    {
+      "input": "SOULSEEK:CONFIG",
+      "key": "soulseek:config"
+    },
+    {
+      "input": "prefs:network",
+      "key": "prefs:network"
+    },
+    {
+      "input": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "input": " SOURCE: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ",
+      "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "input": "source:abc",
+      "error": "Account source key must be 64 hex characters"
+    },
+    {
+      "input": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0",
+      "error": "Account source key must be 64 hex characters"
+    },
+    {
+      "input": "watch:tt0133093",
+      "key": "watch:tt0133093"
+    },
+    {
+      "input": "Watch:  Mixed/Case Key ",
+      "key": "watch:Mixed/Case Key"
+    },
+    {
+      "input": "watch:",
+      "error": "Account watch key requires an entryKey"
+    },
+    {
+      "input": "watch:   ",
+      "error": "Account watch key requires an entryKey"
+    },
+    {
+      "input": "discover:youtube:UCabc",
+      "key": "discover:youtube:UCabc"
+    },
+    {
+      "input": "Discover: YouTube : UC:Mixed ",
+      "key": "discover:youtube:UC:Mixed"
+    },
+    {
+      "input": "discover:youtube",
+      "error": "Account discover key must be discover:<source>:<id>"
+    },
+    {
+      "input": "discover::id",
+      "error": "Account discover key must be discover:<source>:<id>"
+    },
+    {
+      "input": "discover:youtube:",
+      "error": "Account discover key must be discover:<source>:<id>"
+    },
+    {
+      "input": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1"
+    },
+    {
+      "input": "ACCESS:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA: 12 ",
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:12"
+    },
+    {
+      "input": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1.5",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1e3",
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1000"
+    },
+    {
+      "input": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0x10",
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:16"
+    },
+    {
+      "input": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:2",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "access:nothex:1",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "shelf:Some Peer",
+      "key": "shelf:Some Peer"
+    },
+    {
+      "input": "Shelf:  ",
+      "error": "Account shelf key requires a peer"
+    },
+    {
+      "input": "device:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "key": "device:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "input": "device:nope",
+      "error": "Account device key must be 64 hex characters"
+    },
+    {
+      "input": "external:config",
+      "key": "external:config"
+    },
+    {
+      "input": " art:album:DeadBeef ",
+      "key": "art:album:DeadBeef"
+    },
+    {
+      "input": "meta:Keep Case",
+      "key": "meta:Keep Case"
+    },
+    {
+      "input": "",
+      "error": "Invalid logical account key"
+    },
+    {
+      "input": "   ",
+      "error": "Invalid logical account key"
+    },
+    {
+      "input": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+      "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+    },
+    {
+      "input": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+      "error": "Invalid logical account key"
+    },
+    {
+      "input": 5,
+      "error": "Account key must be a string"
+    },
+    {
+      "input": null,
+      "error": "Account key must be a string"
+    },
+    {
+      "input": [
+        "source"
+      ],
+      "error": "Account key must be a string"
+    },
+    {
+      "input": {
+        "key": "x"
+      },
+      "error": "Account key must be a string"
+    }
+  ],
+  "writes": [
+    {
+      "key": "watch:tt1",
+      "value": {
+        "positionMs": 5000,
+        "durationMs": 9000,
+        "updatedAt": 1700000001000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:tt1",
+        "value": {
+          "key": "tt1",
+          "id": "tt1",
+          "positionMs": 5000,
+          "durationMs": 9000,
+          "updatedAt": 1700000001000
+        }
+      }
+    },
+    {
+      "key": "watch:tt1",
+      "value": {
+        "posMs": "12000",
+        "durationMs": 9000,
+        "id": "  Shown  "
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:tt1",
+        "value": {
+          "key": "tt1",
+          "id": "  Shown  ",
+          "positionMs": 9000,
+          "durationMs": 9000,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "watch:tt2",
+      "value": {
+        "positionMs": -4,
+        "durationMs": "x",
+        "updatedAt": 1700000000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:tt2",
+        "value": {
+          "key": "tt2",
+          "id": "tt2",
+          "positionMs": 0,
+          "durationMs": 0,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "watch:tt3",
+      "value": {
+        "positionMs": 12.9,
+        "id": 0
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:tt3",
+        "value": {
+          "key": "tt3",
+          "id": "tt3",
+          "positionMs": 12,
+          "durationMs": 0,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "watch:tt4",
+      "value": "not an object",
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:tt4",
+        "value": {
+          "key": "tt4",
+          "id": "tt4",
+          "positionMs": 0,
+          "durationMs": 0,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "watch:tt5",
+      "value": null,
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:tt5",
+        "value": {
+          "key": "tt5",
+          "id": "tt5",
+          "positionMs": 0,
+          "durationMs": 0,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {
+        "trackKey": " t1 ",
+        "queueKeys": [
+          " t1 ",
+          "",
+          7,
+          "t2",
+          "t3"
+        ],
+        "order": [
+          2,
+          0,
+          1
+        ],
+        "index": 9,
+        "positionMs": 1234.7,
+        "sourceLabel": "Album",
+        "shuffle": 1,
+        "repeatMode": "all",
+        "pausedForVideo": "yes",
+        "finished": 0,
+        "updatedAt": 1700000002000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2",
+            "t3"
+          ],
+          "order": [
+            2,
+            0,
+            1
+          ],
+          "index": 2,
+          "positionMs": 1234,
+          "sourceLabel": "Album",
+          "shuffle": true,
+          "repeatMode": "all",
+          "pausedForVideo": true,
+          "finished": false,
+          "updatedAt": 1700000002000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {
+        "trackKey": "solo",
+        "order": [
+          0,
+          0
+        ],
+        "index": -3,
+        "repeatMode": "weird"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "solo",
+          "queueKeys": [
+            "solo"
+          ],
+          "order": [
+            0
+          ],
+          "index": 0,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {
+        "queueKeys": [
+          "a",
+          "b"
+        ],
+        "order": [
+          "1",
+          "0"
+        ],
+        "index": "1",
+        "repeatMode": "one"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "",
+          "queueKeys": [
+            "a",
+            "b"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "one",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {
+        "queueKeys": [
+          "a",
+          "b"
+        ],
+        "order": [
+          1,
+          2
+        ],
+        "index": "NaN"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "",
+          "queueKeys": [
+            "a",
+            "b"
+          ],
+          "order": [
+            0,
+            1
+          ],
+          "index": 0,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {},
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "",
+          "queueKeys": [],
+          "order": [],
+          "index": 0,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value": {
+        "alias": "Movies",
+        "addedAt": 1700000003000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "value": {
+          "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "kind": "channel",
+          "alias": "Movies",
+          "addedAt": 1700000003000
+        }
+      }
+    },
+    {
+      "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value": {
+        "kind": "tracker",
+        "alias": 5,
+        "updatedAt": 1700000004000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "value": {
+          "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "kind": "channel",
+          "alias": "5",
+          "addedAt": 1700000004000
+        }
+      }
+    },
+    {
+      "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value": {
+        "kind": "meta",
+        "alias": ""
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "value": {
+          "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "kind": "meta",
+          "alias": "",
+          "addedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "discover:youtube:UCabc",
+      "value": {
+        "name": "Creator",
+        "url": " https://youtube.com/@c ",
+        "handle": "@c",
+        "addedAt": 1700000005000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "discover:youtube:UCabc",
+        "value": {
+          "source": "youtube",
+          "id": "UCabc",
+          "name": "Creator",
+          "url": "https://youtube.com/@c",
+          "handle": "@c",
+          "addedAt": 1700000005000
+        }
+      }
+    },
+    {
+      "key": "discover:youtube:UCabc",
+      "value": {
+        "source": " YouTube ",
+        "id": " other ",
+        "channelId": " UCabc ",
+        "avatarUrl": " HTTPS://img.test/a.jpg ",
+        "updatedAt": 1700000006000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "discover:youtube:UCabc",
+        "value": {
+          "source": "youtube",
+          "id": "other",
+          "name": "",
+          "url": "",
+          "handle": "",
+          "channelId": "UCabc",
+          "avatarUrl": "HTTPS://img.test/a.jpg",
+          "addedAt": 1700000006000
+        }
+      }
+    },
+    {
+      "key": "discover:rumble:c-1",
+      "value": {
+        "avatarUrl": "ftp://img.test/a.jpg",
+        "channelId": 5,
+        "url": 5
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "discover:rumble:c-1",
+        "value": {
+          "source": "rumble",
+          "id": "c-1",
+          "name": "",
+          "url": "",
+          "handle": "",
+          "addedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+      "value": {
+        "key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "updatedAt": 1700000007000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+        "value": {
+          "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "epoch": 3,
+          "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "passUri": "peartube://access/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "updatedAt": 1700000007000
+        }
+      }
+    },
+    {
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+      "value": {
+        "epochKey": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "channel": " AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ",
+        "epoch": "3",
+        "addedAt": 1700000008000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+        "value": {
+          "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "epoch": 3,
+          "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "passUri": "peartube://access/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "updatedAt": 1700000008000
+        }
+      }
+    },
+    {
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+      "value": {
+        "key": "short"
+      },
+      "now": 1700000000000,
+      "error": "Subscriber access key must be 64 hex characters"
+    },
+    {
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+      "value": {
+        "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "now": 1700000000000,
+      "error": "Access pass channel mismatch"
+    },
+    {
+      "key": "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+      "value": {
+        "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "epoch": 4
+      },
+      "now": 1700000000000,
+      "error": "Access pass epoch mismatch"
+    },
+    {
+      "key": "soulseek:config",
+      "value": {
+        "username": " me ",
+        "password": "pw",
+        "server": " host:2242 ",
+        "sharePublicMusic": true,
+        "updatedAt": 1700000009000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "soulseek:config",
+        "value": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000009000
+        }
+      }
+    },
+    {
+      "key": "soulseek:config",
+      "value": {
+        "user": "legacy",
+        "password": "",
+        "share": 1
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "soulseek:config",
+        "value": {
+          "username": "legacy",
+          "server": "",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "soulseek:config",
+      "value": {
+        "username": null,
+        "user": "second"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "soulseek:config",
+        "value": {
+          "username": "second",
+          "server": "",
+          "sharePublicMusic": false,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "shelf:Some Peer",
+      "value": {
+        "label": "Their music",
+        "visitedAt": 1700000010000,
+        "trackCount": 12.8,
+        "folderCount": "3"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "shelf:Some Peer",
+        "value": {
+          "peer": "Some Peer",
+          "label": "Their music",
+          "visitedAt": 1700000010000,
+          "trackCount": 12,
+          "folderCount": 3
+        }
+      }
+    },
+    {
+      "key": "shelf:peer",
+      "value": {
+        "peer": " Named ",
+        "trackCount": -1,
+        "folderCount": null,
+        "updatedAt": 1700000011000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "shelf:peer",
+        "value": {
+          "peer": "Named",
+          "label": "Named",
+          "visitedAt": 1700000011000
+        }
+      }
+    },
+    {
+      "key": "device:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value": {
+        "name": "Phone",
+        "accountWriterKey": " CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC ",
+        "updatedAt": 1700000012000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "device:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": {
+          "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "name": "Phone",
+          "accountWriterKey": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "updatedAt": 1700000012000
+        }
+      }
+    },
+    {
+      "key": "device:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value": {
+        "name": "",
+        "accountWriterKey": "nope"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "device:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": {
+          "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "name": "",
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "prefs:network",
+      "value": {
+        "privateRouting": 1,
+        "relayThrough": [
+          "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bad",
+          5,
+          " bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "
+        ],
+        "bootstrap": [
+          " node.test:49737 ",
+          "node.test:49737",
+          "nope",
+          "[::1]:5",
+          "host:0",
+          "host:65536",
+          "1.2.3.4:5"
+        ],
+        "updatedAt": 1700000013000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "prefs:network",
+        "value": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "bootstrap": [
+            "node.test:49737",
+            "1.2.3.4:5"
+          ],
+          "updatedAt": 1700000013000
+        }
+      }
+    },
+    {
+      "key": "prefs:network",
+      "value": {},
+      "now": 1700000000000,
+      "out": {
+        "key": "prefs:network",
+        "value": {
+          "privateRouting": false,
+          "relayThrough": [],
+          "bootstrap": [],
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "external:config",
+      "value": {
+        "debrid": [
+          {
+            "id": "rd"
+          }
+        ],
+        "updatedAt": 1700000001
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "external:config",
+        "value": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000001000
+        }
+      }
+    },
+    {
+      "key": "external:config",
+      "value": {
+        "debrid": []
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "external:config",
+        "value": {
+          "debrid": [],
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "art:album:deadbeef",
+      "value": {
+        "url": "https://img.test/c.jpg",
+        "updatedAt": "later"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "art:album:deadbeef",
+        "value": {
+          "url": "https://img.test/c.jpg",
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "custom:scalar",
+      "value": "text",
+      "now": 1700000000000,
+      "out": {
+        "key": "custom:scalar",
+        "value": "text"
+      }
+    },
+    {
+      "key": "custom:list",
+      "value": [
+        1,
+        2
+      ],
+      "now": 1700000000000,
+      "out": {
+        "key": "custom:list",
+        "value": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "key": "custom:null",
+      "value": null,
+      "now": 1700000000000,
+      "out": {
+        "key": "custom:null",
+        "value": null
+      }
+    },
+    {
+      "key": "source:bad",
+      "value": {
+        "alias": "x"
+      },
+      "now": 1700000000000,
+      "error": "Account source key must be 64 hex characters"
+    },
+    {
+      "key": "watch:secs",
+      "value": {},
+      "now": 1700000000,
+      "out": {
+        "key": "watch:secs",
+        "value": {
+          "key": "secs",
+          "id": "secs",
+          "positionMs": 0,
+          "durationMs": 0,
+          "updatedAt": 1700000000000
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "records": [],
+      "tombstones": [],
+      "state": {
+        "sources": [],
+        "metaSources": [],
+        "watchHistory": {},
+        "musicState": null,
+        "discoverCreators": [],
+        "accessKeys": {},
+        "soulseek": null,
+        "visitedShelves": [],
+        "networkPrefs": null,
+        "externalConfig": null,
+        "albumArt": {},
+        "devices": {},
+        "tombstones": {},
+        "raw": {}
+      }
+    },
+    {
+      "records": [
+        [
+          "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          {
+            "value": {
+              "alias": "Movies"
+            },
+            "rev": 1,
+            "ts": 1700000001000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "source:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          {
+            "value": {
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "channel",
+              "alias": "Shows",
+              "addedAt": 1700000002000
+            },
+            "rev": 3,
+            "ts": 1700000002000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "meta:bbb",
+          {
+            "value": {
+              "key": "bbb",
+              "title": "Meta"
+            },
+            "rev": 1,
+            "ts": 1700000003000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "watch:tt1",
+          {
+            "value": {
+              "posMs": 5000,
+              "durationMs": 9000
+            },
+            "rev": 1,
+            "ts": 1700000004000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "watch:Mixed/Key",
+          {
+            "value": {
+              "positionMs": 1,
+              "updatedAt": 1700000005000
+            },
+            "rev": 1,
+            "ts": 1700000006000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "music:state",
+          {
+            "value": {
+              "trackKey": "t1",
+              "queueKeys": [
+                "t1",
+                "t2"
+              ],
+              "index": 1,
+              "updatedAt": 1700000007000
+            },
+            "rev": 1,
+            "ts": 1700000007000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "discover:youtube:UCabc",
+          {
+            "value": {
+              "name": "Creator",
+              "url": "https://youtube.com/@c"
+            },
+            "rev": 1,
+            "ts": 1700000008000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "access:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2",
+          {
+            "value": {
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000009000
+            },
+            "rev": 1,
+            "ts": 1700000009000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "access:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:3",
+          {
+            "value": {
+              "key": "broken"
+            },
+            "rev": 1,
+            "ts": 1700000009000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "soulseek:config",
+          {
+            "value": {
+              "username": "me",
+              "password": "pw",
+              "server": "host:2242"
+            },
+            "rev": 1,
+            "ts": 1700000010000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "shelf:Peer One",
+          {
+            "value": {
+              "label": "One",
+              "trackCount": 4
+            },
+            "rev": 1,
+            "ts": 1700000011000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "prefs:network",
+          {
+            "value": {
+              "privateRouting": true,
+              "relayThrough": [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ],
+              "bootstrap": [
+                "node.test:49737"
+              ]
+            },
+            "rev": 1,
+            "ts": 1700000012000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "external:config",
+          {
+            "value": {
+              "debrid": [
+                {
+                  "id": "rd"
+                }
+              ]
+            },
+            "rev": 1,
+            "ts": 1700000013000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "art:album:deadbeef",
+          {
+            "value": {
+              "url": "https://img.test/c.jpg"
+            },
+            "rev": 1,
+            "ts": 1700000014000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "device:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          {
+            "value": {
+              "name": "Phone"
+            },
+            "rev": 1,
+            "ts": 1700000015000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "source:not-a-key",
+          {
+            "value": {
+              "alias": "dropped"
+            },
+            "rev": 1,
+            "ts": 1700000016000,
+            "writer": "w1"
+          }
+        ],
+        [
+          "custom:scalar",
+          {
+            "value": "text",
+            "rev": 1,
+            "ts": 1700000017000,
+            "writer": "w1"
+          }
+        ]
+      ],
+      "tombstones": [
+        [
+          "source:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          {
+            "rev": 2,
+            "ts": 1700000020000,
+            "writer": "w2"
+          }
+        ],
+        [
+          "watch:gone",
+          {
+            "rev": "4",
+            "ts": 1700000050
+          }
+        ],
+        [
+          "source:not-a-key",
+          {
+            "rev": 1,
+            "ts": 1700000021000,
+            "writer": "w2"
+          }
+        ],
+        [
+          "discover:youtube:UCold",
+          {
+            "ts": 1700000022000,
+            "writer": 5
+          }
+        ]
+      ],
+      "state": {
+        "sources": [
+          {
+            "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "channel",
+            "alias": "Movies",
+            "addedAt": 1700000001000
+          },
+          {
+            "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "kind": "channel",
+            "alias": "Shows",
+            "addedAt": 1700000002000
+          }
+        ],
+        "metaSources": [
+          {
+            "key": "bbb",
+            "title": "Meta",
+            "updatedAt": 1700000003000
+          }
+        ],
+        "watchHistory": {
+          "tt1": {
+            "key": "tt1",
+            "id": "tt1",
+            "positionMs": 5000,
+            "durationMs": 9000,
+            "updatedAt": 1700000004000
+          },
+          "Mixed/Key": {
+            "key": "Mixed/Key",
+            "id": "Mixed/Key",
+            "positionMs": 1,
+            "durationMs": 0,
+            "updatedAt": 1700000005000
+          }
+        },
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            0,
+            1
+          ],
+          "index": 1,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000007000
+        },
+        "discoverCreators": [
+          {
+            "source": "youtube",
+            "id": "UCabc",
+            "name": "Creator",
+            "url": "https://youtube.com/@c",
+            "handle": "",
+            "addedAt": 1700000008000
+          }
+        ],
+        "accessKeys": {
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2": {
+            "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "epoch": 2,
+            "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "updatedAt": 1700000009000
+          }
+        },
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": false,
+          "updatedAt": 1700000010000
+        },
+        "visitedShelves": [
+          {
+            "peer": "Peer One",
+            "label": "One",
+            "visitedAt": 1700000011000,
+            "trackCount": 4
+          }
+        ],
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000012000
+        },
+        "externalConfig": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000013000
+        },
+        "albumArt": {
+          "album:deadbeef": {
+            "url": "https://img.test/c.jpg",
+            "updatedAt": 1700000014000
+          }
+        },
+        "devices": {
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+            "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "name": "Phone",
+            "updatedAt": 1700000015000
+          }
+        },
+        "tombstones": {
+          "source:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+            "rev": 2,
+            "ts": 1700000020000,
+            "writer": "w2"
+          },
+          "watch:gone": {
+            "rev": 4,
+            "ts": 1700000050000,
+            "writer": ""
+          },
+          "discover:youtube:UCold": {
+            "rev": 0,
+            "ts": 1700000022000,
+            "writer": ""
+          }
+        },
+        "raw": {
+          "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+            "value": {
+              "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "channel",
+              "alias": "Movies",
+              "addedAt": 1700000001000
+            },
+            "rev": 1,
+            "ts": 1700000001000,
+            "writer": "w1"
+          },
+          "source:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+            "value": {
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "channel",
+              "alias": "Shows",
+              "addedAt": 1700000002000
+            },
+            "rev": 3,
+            "ts": 1700000002000,
+            "writer": "w1"
+          },
+          "meta:bbb": {
+            "value": {
+              "key": "bbb",
+              "title": "Meta",
+              "updatedAt": 1700000003000
+            },
+            "rev": 1,
+            "ts": 1700000003000,
+            "writer": "w1"
+          },
+          "watch:tt1": {
+            "value": {
+              "key": "tt1",
+              "id": "tt1",
+              "positionMs": 5000,
+              "durationMs": 9000,
+              "updatedAt": 1700000004000
+            },
+            "rev": 1,
+            "ts": 1700000004000,
+            "writer": "w1"
+          },
+          "watch:Mixed/Key": {
+            "value": {
+              "key": "Mixed/Key",
+              "id": "Mixed/Key",
+              "positionMs": 1,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            "rev": 1,
+            "ts": 1700000006000,
+            "writer": "w1"
+          },
+          "music:state": {
+            "value": {
+              "trackKey": "t1",
+              "queueKeys": [
+                "t1",
+                "t2"
+              ],
+              "order": [
+                0,
+                1
+              ],
+              "index": 1,
+              "positionMs": 0,
+              "sourceLabel": "",
+              "shuffle": false,
+              "repeatMode": "off",
+              "pausedForVideo": false,
+              "finished": false,
+              "updatedAt": 1700000007000
+            },
+            "rev": 1,
+            "ts": 1700000007000,
+            "writer": "w1"
+          },
+          "discover:youtube:UCabc": {
+            "value": {
+              "source": "youtube",
+              "id": "UCabc",
+              "name": "Creator",
+              "url": "https://youtube.com/@c",
+              "handle": "",
+              "addedAt": 1700000008000
+            },
+            "rev": 1,
+            "ts": 1700000008000,
+            "writer": "w1"
+          },
+          "access:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2": {
+            "value": {
+              "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "epoch": 2,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000009000
+            },
+            "rev": 1,
+            "ts": 1700000009000,
+            "writer": "w1"
+          },
+          "soulseek:config": {
+            "value": {
+              "username": "me",
+              "password": "pw",
+              "server": "host:2242",
+              "sharePublicMusic": false,
+              "updatedAt": 1700000010000
+            },
+            "rev": 1,
+            "ts": 1700000010000,
+            "writer": "w1"
+          },
+          "shelf:Peer One": {
+            "value": {
+              "peer": "Peer One",
+              "label": "One",
+              "visitedAt": 1700000011000,
+              "trackCount": 4
+            },
+            "rev": 1,
+            "ts": 1700000011000,
+            "writer": "w1"
+          },
+          "prefs:network": {
+            "value": {
+              "privateRouting": true,
+              "relayThrough": [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ],
+              "bootstrap": [
+                "node.test:49737"
+              ],
+              "updatedAt": 1700000012000
+            },
+            "rev": 1,
+            "ts": 1700000012000,
+            "writer": "w1"
+          },
+          "external:config": {
+            "value": {
+              "debrid": [
+                {
+                  "id": "rd"
+                }
+              ],
+              "updatedAt": 1700000013000
+            },
+            "rev": 1,
+            "ts": 1700000013000,
+            "writer": "w1"
+          },
+          "art:album:deadbeef": {
+            "value": {
+              "url": "https://img.test/c.jpg",
+              "updatedAt": 1700000014000
+            },
+            "rev": 1,
+            "ts": 1700000014000,
+            "writer": "w1"
+          },
+          "device:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+            "value": {
+              "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "name": "Phone",
+              "updatedAt": 1700000015000
+            },
+            "rev": 1,
+            "ts": 1700000015000,
+            "writer": "w1"
+          },
+          "custom:scalar": {
+            "value": "text",
+            "rev": 1,
+            "ts": 1700000017000,
+            "writer": "w1"
+          }
+        }
+      }
+    }
+  ],
+  "plans": [
+    {
+      "name": "an empty host takes everything the account holds",
+      "local": {},
+      "remote": {
+        "sources": [
+          {
+            "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "channel",
+            "alias": "Movies",
+            "addedAt": 1700000001000
+          },
+          {
+            "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "kind": "channel",
+            "alias": "Shows",
+            "addedAt": 1700000002000
+          }
+        ],
+        "metaSources": [
+          {
+            "key": "bbb",
+            "title": "Meta",
+            "updatedAt": 1700000003000
+          }
+        ],
+        "watchHistory": {
+          "tt1": {
+            "key": "tt1",
+            "id": "tt1",
+            "positionMs": 5000,
+            "durationMs": 9000,
+            "updatedAt": 1700000004000
+          },
+          "Mixed/Key": {
+            "key": "Mixed/Key",
+            "id": "Mixed/Key",
+            "positionMs": 1,
+            "durationMs": 0,
+            "updatedAt": 1700000005000
+          }
+        },
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            0,
+            1
+          ],
+          "index": 1,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000007000
+        },
+        "discoverCreators": [
+          {
+            "source": "youtube",
+            "id": "UCabc",
+            "name": "Creator",
+            "url": "https://youtube.com/@c",
+            "handle": "",
+            "addedAt": 1700000008000
+          }
+        ],
+        "accessKeys": {
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2": {
+            "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "epoch": 2,
+            "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "updatedAt": 1700000009000
+          }
+        },
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": false,
+          "updatedAt": 1700000010000
+        },
+        "visitedShelves": [
+          {
+            "peer": "Peer One",
+            "label": "One",
+            "visitedAt": 1700000011000,
+            "trackCount": 4
+          }
+        ],
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000012000
+        },
+        "externalConfig": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000013000
+        },
+        "albumArt": {
+          "album:deadbeef": {
+            "url": "https://img.test/c.jpg",
+            "updatedAt": 1700000014000
+          }
+        },
+        "devices": {
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+            "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "name": "Phone",
+            "updatedAt": 1700000015000
+          }
+        },
+        "tombstones": {
+          "source:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+            "rev": 2,
+            "ts": 1700000020000,
+            "writer": "w2"
+          },
+          "watch:gone": {
+            "rev": 4,
+            "ts": 1700000050000,
+            "writer": ""
+          },
+          "discover:youtube:UCold": {
+            "rev": 0,
+            "ts": 1700000022000,
+            "writer": ""
+          }
+        },
+        "raw": {
+          "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+            "value": {
+              "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "channel",
+              "alias": "Movies",
+              "addedAt": 1700000001000
+            },
+            "rev": 1,
+            "ts": 1700000001000,
+            "writer": "w1"
+          },
+          "source:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+            "value": {
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "channel",
+              "alias": "Shows",
+              "addedAt": 1700000002000
+            },
+            "rev": 3,
+            "ts": 1700000002000,
+            "writer": "w1"
+          },
+          "meta:bbb": {
+            "value": {
+              "key": "bbb",
+              "title": "Meta",
+              "updatedAt": 1700000003000
+            },
+            "rev": 1,
+            "ts": 1700000003000,
+            "writer": "w1"
+          },
+          "watch:tt1": {
+            "value": {
+              "key": "tt1",
+              "id": "tt1",
+              "positionMs": 5000,
+              "durationMs": 9000,
+              "updatedAt": 1700000004000
+            },
+            "rev": 1,
+            "ts": 1700000004000,
+            "writer": "w1"
+          },
+          "watch:Mixed/Key": {
+            "value": {
+              "key": "Mixed/Key",
+              "id": "Mixed/Key",
+              "positionMs": 1,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            "rev": 1,
+            "ts": 1700000006000,
+            "writer": "w1"
+          },
+          "music:state": {
+            "value": {
+              "trackKey": "t1",
+              "queueKeys": [
+                "t1",
+                "t2"
+              ],
+              "order": [
+                0,
+                1
+              ],
+              "index": 1,
+              "positionMs": 0,
+              "sourceLabel": "",
+              "shuffle": false,
+              "repeatMode": "off",
+              "pausedForVideo": false,
+              "finished": false,
+              "updatedAt": 1700000007000
+            },
+            "rev": 1,
+            "ts": 1700000007000,
+            "writer": "w1"
+          },
+          "discover:youtube:UCabc": {
+            "value": {
+              "source": "youtube",
+              "id": "UCabc",
+              "name": "Creator",
+              "url": "https://youtube.com/@c",
+              "handle": "",
+              "addedAt": 1700000008000
+            },
+            "rev": 1,
+            "ts": 1700000008000,
+            "writer": "w1"
+          },
+          "access:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2": {
+            "value": {
+              "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "epoch": 2,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000009000
+            },
+            "rev": 1,
+            "ts": 1700000009000,
+            "writer": "w1"
+          },
+          "soulseek:config": {
+            "value": {
+              "username": "me",
+              "password": "pw",
+              "server": "host:2242",
+              "sharePublicMusic": false,
+              "updatedAt": 1700000010000
+            },
+            "rev": 1,
+            "ts": 1700000010000,
+            "writer": "w1"
+          },
+          "shelf:Peer One": {
+            "value": {
+              "peer": "Peer One",
+              "label": "One",
+              "visitedAt": 1700000011000,
+              "trackCount": 4
+            },
+            "rev": 1,
+            "ts": 1700000011000,
+            "writer": "w1"
+          },
+          "prefs:network": {
+            "value": {
+              "privateRouting": true,
+              "relayThrough": [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ],
+              "bootstrap": [
+                "node.test:49737"
+              ],
+              "updatedAt": 1700000012000
+            },
+            "rev": 1,
+            "ts": 1700000012000,
+            "writer": "w1"
+          },
+          "external:config": {
+            "value": {
+              "debrid": [
+                {
+                  "id": "rd"
+                }
+              ],
+              "updatedAt": 1700000013000
+            },
+            "rev": 1,
+            "ts": 1700000013000,
+            "writer": "w1"
+          },
+          "art:album:deadbeef": {
+            "value": {
+              "url": "https://img.test/c.jpg",
+              "updatedAt": 1700000014000
+            },
+            "rev": 1,
+            "ts": 1700000014000,
+            "writer": "w1"
+          },
+          "device:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+            "value": {
+              "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "name": "Phone",
+              "updatedAt": 1700000015000
+            },
+            "rev": 1,
+            "ts": 1700000015000,
+            "writer": "w1"
+          },
+          "custom:scalar": {
+            "value": "text",
+            "rev": 1,
+            "ts": 1700000017000,
+            "writer": "w1"
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [
+            {
+              "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "channel",
+              "alias": "Movies"
+            },
+            {
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "channel",
+              "alias": "Shows"
+            }
+          ],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [
+          {
+            "key": "bbb",
+            "title": "Meta",
+            "updatedAt": 1700000003000
+          }
+        ],
+        "watchHistory": {
+          "put": [
+            {
+              "entryKey": "Mixed/Key",
+              "key": "Mixed/Key",
+              "id": "Mixed/Key",
+              "positionMs": 1,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "tt1",
+              "key": "tt1",
+              "id": "tt1",
+              "positionMs": 5000,
+              "durationMs": 9000,
+              "updatedAt": 1700000004000
+            }
+          ],
+          "remove": []
+        },
+        "musicState": {
+          "apply": {
+            "trackKey": "t1",
+            "queueKeys": [
+              "t1",
+              "t2"
+            ],
+            "order": [
+              0,
+              1
+            ],
+            "index": 1,
+            "positionMs": 0,
+            "sourceLabel": "",
+            "shuffle": false,
+            "repeatMode": "off",
+            "pausedForVideo": false,
+            "finished": false,
+            "updatedAt": 1700000007000
+          },
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [
+            {
+              "source": "youtube",
+              "id": "UCabc",
+              "name": "Creator",
+              "url": "https://youtube.com/@c",
+              "handle": "",
+              "addedAt": 1700000008000
+            }
+          ],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [
+            {
+              "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2",
+              "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "epoch": 2,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000009000
+            }
+          ],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "me",
+            "password": "pw",
+            "server": "host:2242",
+            "sharePublicMusic": false,
+            "updatedAt": 1700000010000
+          }
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "Peer One",
+              "label": "One",
+              "visitedAt": 1700000011000,
+              "trackCount": 4
+            }
+          ],
+          "changed": true
+        },
+        "networkPrefs": {
+          "apply": {
+            "privateRouting": true,
+            "relayThrough": [
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "bootstrap": [
+              "node.test:49737"
+            ],
+            "updatedAt": 1700000012000
+          },
+          "restartNeeded": true
+        },
+        "externalConfig": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000013000
+        },
+        "albumArt": {
+          "album:deadbeef": {
+            "url": "https://img.test/c.jpg",
+            "updatedAt": 1700000014000
+          }
+        }
+      }
+    },
+    {
+      "name": "a host that holds nothing by name",
+      "local": {
+        "sources": [],
+        "watchHistory": {},
+        "discoverCreators": [],
+        "visitedShelves": []
+      },
+      "remote": {
+        "sources": [
+          {
+            "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "channel",
+            "alias": "Movies",
+            "addedAt": 1700000001000
+          },
+          {
+            "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "kind": "channel",
+            "alias": "Shows",
+            "addedAt": 1700000002000
+          }
+        ],
+        "metaSources": [
+          {
+            "key": "bbb",
+            "title": "Meta",
+            "updatedAt": 1700000003000
+          }
+        ],
+        "watchHistory": {
+          "tt1": {
+            "key": "tt1",
+            "id": "tt1",
+            "positionMs": 5000,
+            "durationMs": 9000,
+            "updatedAt": 1700000004000
+          },
+          "Mixed/Key": {
+            "key": "Mixed/Key",
+            "id": "Mixed/Key",
+            "positionMs": 1,
+            "durationMs": 0,
+            "updatedAt": 1700000005000
+          }
+        },
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            0,
+            1
+          ],
+          "index": 1,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000007000
+        },
+        "discoverCreators": [
+          {
+            "source": "youtube",
+            "id": "UCabc",
+            "name": "Creator",
+            "url": "https://youtube.com/@c",
+            "handle": "",
+            "addedAt": 1700000008000
+          }
+        ],
+        "accessKeys": {
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2": {
+            "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "epoch": 2,
+            "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "updatedAt": 1700000009000
+          }
+        },
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": false,
+          "updatedAt": 1700000010000
+        },
+        "visitedShelves": [
+          {
+            "peer": "Peer One",
+            "label": "One",
+            "visitedAt": 1700000011000,
+            "trackCount": 4
+          }
+        ],
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000012000
+        },
+        "externalConfig": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000013000
+        },
+        "albumArt": {
+          "album:deadbeef": {
+            "url": "https://img.test/c.jpg",
+            "updatedAt": 1700000014000
+          }
+        },
+        "devices": {
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+            "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "name": "Phone",
+            "updatedAt": 1700000015000
+          }
+        },
+        "tombstones": {
+          "source:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+            "rev": 2,
+            "ts": 1700000020000,
+            "writer": "w2"
+          },
+          "watch:gone": {
+            "rev": 4,
+            "ts": 1700000050000,
+            "writer": ""
+          },
+          "discover:youtube:UCold": {
+            "rev": 0,
+            "ts": 1700000022000,
+            "writer": ""
+          }
+        },
+        "raw": {
+          "source:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+            "value": {
+              "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "channel",
+              "alias": "Movies",
+              "addedAt": 1700000001000
+            },
+            "rev": 1,
+            "ts": 1700000001000,
+            "writer": "w1"
+          },
+          "source:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+            "value": {
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "channel",
+              "alias": "Shows",
+              "addedAt": 1700000002000
+            },
+            "rev": 3,
+            "ts": 1700000002000,
+            "writer": "w1"
+          },
+          "meta:bbb": {
+            "value": {
+              "key": "bbb",
+              "title": "Meta",
+              "updatedAt": 1700000003000
+            },
+            "rev": 1,
+            "ts": 1700000003000,
+            "writer": "w1"
+          },
+          "watch:tt1": {
+            "value": {
+              "key": "tt1",
+              "id": "tt1",
+              "positionMs": 5000,
+              "durationMs": 9000,
+              "updatedAt": 1700000004000
+            },
+            "rev": 1,
+            "ts": 1700000004000,
+            "writer": "w1"
+          },
+          "watch:Mixed/Key": {
+            "value": {
+              "key": "Mixed/Key",
+              "id": "Mixed/Key",
+              "positionMs": 1,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            "rev": 1,
+            "ts": 1700000006000,
+            "writer": "w1"
+          },
+          "music:state": {
+            "value": {
+              "trackKey": "t1",
+              "queueKeys": [
+                "t1",
+                "t2"
+              ],
+              "order": [
+                0,
+                1
+              ],
+              "index": 1,
+              "positionMs": 0,
+              "sourceLabel": "",
+              "shuffle": false,
+              "repeatMode": "off",
+              "pausedForVideo": false,
+              "finished": false,
+              "updatedAt": 1700000007000
+            },
+            "rev": 1,
+            "ts": 1700000007000,
+            "writer": "w1"
+          },
+          "discover:youtube:UCabc": {
+            "value": {
+              "source": "youtube",
+              "id": "UCabc",
+              "name": "Creator",
+              "url": "https://youtube.com/@c",
+              "handle": "",
+              "addedAt": 1700000008000
+            },
+            "rev": 1,
+            "ts": 1700000008000,
+            "writer": "w1"
+          },
+          "access:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2": {
+            "value": {
+              "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "epoch": 2,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000009000
+            },
+            "rev": 1,
+            "ts": 1700000009000,
+            "writer": "w1"
+          },
+          "soulseek:config": {
+            "value": {
+              "username": "me",
+              "password": "pw",
+              "server": "host:2242",
+              "sharePublicMusic": false,
+              "updatedAt": 1700000010000
+            },
+            "rev": 1,
+            "ts": 1700000010000,
+            "writer": "w1"
+          },
+          "shelf:Peer One": {
+            "value": {
+              "peer": "Peer One",
+              "label": "One",
+              "visitedAt": 1700000011000,
+              "trackCount": 4
+            },
+            "rev": 1,
+            "ts": 1700000011000,
+            "writer": "w1"
+          },
+          "prefs:network": {
+            "value": {
+              "privateRouting": true,
+              "relayThrough": [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ],
+              "bootstrap": [
+                "node.test:49737"
+              ],
+              "updatedAt": 1700000012000
+            },
+            "rev": 1,
+            "ts": 1700000012000,
+            "writer": "w1"
+          },
+          "external:config": {
+            "value": {
+              "debrid": [
+                {
+                  "id": "rd"
+                }
+              ],
+              "updatedAt": 1700000013000
+            },
+            "rev": 1,
+            "ts": 1700000013000,
+            "writer": "w1"
+          },
+          "art:album:deadbeef": {
+            "value": {
+              "url": "https://img.test/c.jpg",
+              "updatedAt": 1700000014000
+            },
+            "rev": 1,
+            "ts": 1700000014000,
+            "writer": "w1"
+          },
+          "device:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+            "value": {
+              "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "name": "Phone",
+              "updatedAt": 1700000015000
+            },
+            "rev": 1,
+            "ts": 1700000015000,
+            "writer": "w1"
+          },
+          "custom:scalar": {
+            "value": "text",
+            "rev": 1,
+            "ts": 1700000017000,
+            "writer": "w1"
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [
+            {
+              "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "channel",
+              "alias": "Movies"
+            },
+            {
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "channel",
+              "alias": "Shows"
+            }
+          ],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [
+          {
+            "key": "bbb",
+            "title": "Meta",
+            "updatedAt": 1700000003000
+          }
+        ],
+        "watchHistory": {
+          "put": [
+            {
+              "entryKey": "Mixed/Key",
+              "key": "Mixed/Key",
+              "id": "Mixed/Key",
+              "positionMs": 1,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "tt1",
+              "key": "tt1",
+              "id": "tt1",
+              "positionMs": 5000,
+              "durationMs": 9000,
+              "updatedAt": 1700000004000
+            }
+          ],
+          "remove": []
+        },
+        "musicState": {
+          "apply": {
+            "trackKey": "t1",
+            "queueKeys": [
+              "t1",
+              "t2"
+            ],
+            "order": [
+              0,
+              1
+            ],
+            "index": 1,
+            "positionMs": 0,
+            "sourceLabel": "",
+            "shuffle": false,
+            "repeatMode": "off",
+            "pausedForVideo": false,
+            "finished": false,
+            "updatedAt": 1700000007000
+          },
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [
+            {
+              "source": "youtube",
+              "id": "UCabc",
+              "name": "Creator",
+              "url": "https://youtube.com/@c",
+              "handle": "",
+              "addedAt": 1700000008000
+            }
+          ],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [
+            {
+              "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2",
+              "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "epoch": 2,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000009000
+            }
+          ],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "me",
+            "password": "pw",
+            "server": "host:2242",
+            "sharePublicMusic": false,
+            "updatedAt": 1700000010000
+          }
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "Peer One",
+              "label": "One",
+              "visitedAt": 1700000011000,
+              "trackCount": 4
+            }
+          ],
+          "changed": true
+        },
+        "networkPrefs": {
+          "apply": {
+            "privateRouting": true,
+            "relayThrough": [
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "bootstrap": [
+              "node.test:49737"
+            ],
+            "updatedAt": 1700000012000
+          },
+          "restartNeeded": true
+        },
+        "externalConfig": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000013000
+        },
+        "albumArt": {
+          "album:deadbeef": {
+            "url": "https://img.test/c.jpg",
+            "updatedAt": 1700000014000
+          }
+        }
+      }
+    },
+    {
+      "name": "an empty account",
+      "local": {
+        "sources": [
+          {
+            "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "alias": "Movies"
+          }
+        ]
+      },
+      "remote": {
+        "sources": [],
+        "metaSources": [],
+        "watchHistory": {},
+        "musicState": null,
+        "discoverCreators": [],
+        "accessKeys": {},
+        "soulseek": null,
+        "visitedShelves": [],
+        "networkPrefs": null,
+        "externalConfig": null,
+        "albumArt": {},
+        "devices": {},
+        "tombstones": {},
+        "raw": {}
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "a snapshot and a state that are not objects",
+      "local": null,
+      "remote": "nope",
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "fields of the wrong kind",
+      "local": {
+        "sources": "x",
+        "watchHistory": 5,
+        "discoverCreators": {},
+        "visitedShelves": "y",
+        "appliedAccessKeyIds": {}
+      },
+      "remote": {
+        "sources": {},
+        "watchHistory": [],
+        "discoverCreators": "z",
+        "accessKeys": [],
+        "visitedShelves": {},
+        "metaSources": {},
+        "externalConfig": [],
+        "albumArt": [],
+        "tombstones": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "sources: add, rename, remove what the account deleted, skip own and tracker",
+      "local": {
+        "ownChannel": " CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC ",
+        "trackerKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "sources": [
+          {
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "alias": "Old name"
+          },
+          {
+            "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "alias": "Same"
+          },
+          {
+            "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "kind": "channel",
+            "alias": "Deleted in the account"
+          },
+          {
+            "key": "1111111111111111111111111111111111111111111111111111111111111111",
+            "alias": "Only here, never deleted"
+          },
+          {
+            "key": "junk"
+          },
+          null,
+          "text"
+        ]
+      },
+      "remote": {
+        "sources": [
+          {
+            "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "alias": "New name"
+          },
+          {
+            "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "alias": "Same"
+          },
+          {
+            "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "alias": "Own channel"
+          },
+          {
+            "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "alias": "Tracker"
+          },
+          {
+            "key": "9999999999999999999999999999999999999999999999999999999999999999",
+            "kind": "tracker",
+            "alias": "",
+            "addedAt": 1700000001000
+          },
+          {
+            "key": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "kind": "meta",
+            "alias": "Other kind"
+          },
+          {
+            "key": "2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          {
+            "key": "junk"
+          },
+          5
+        ],
+        "tombstones": {
+          "source:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+            "rev": 2,
+            "ts": 1700000005000,
+            "writer": "w"
+          },
+          "source:3333333333333333333333333333333333333333333333333333333333333333": {
+            "ts": 1700000005000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [
+            {
+              "key": "2222222222222222222222222222222222222222222222222222222222222222",
+              "kind": "channel",
+              "alias": ""
+            },
+            {
+              "key": "9999999999999999999999999999999999999999999999999999999999999999",
+              "kind": "channel",
+              "alias": ""
+            },
+            {
+              "key": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+              "kind": "meta",
+              "alias": "Other kind"
+            }
+          ],
+          "updateAlias": [
+            {
+              "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "alias": "New name"
+            }
+          ],
+          "remove": [
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          ]
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "watch history as a map: newer remote wins, deletions apply unless the host is newer",
+      "local": {
+        "watchHistory": {
+          "same": {
+            "updatedAt": 1700000005000
+          },
+          "older": {
+            "updatedAt": 1700000001000
+          },
+          "newer": {
+            "updatedAt": 1700000009000
+          },
+          "deleted": {
+            "updatedAt": 1700000002000
+          },
+          "deleted-but-newer": {
+            "updatedAt": 1700000008000
+          },
+          "deleted-undated": {},
+          "renamed": {
+            "entryKey": "by-entry-key",
+            "updatedAt": 1700000001000
+          },
+          "": {
+            "key": "by-key",
+            "updatedAt": 1700000001000
+          }
+        }
+      },
+      "remote": {
+        "watchHistory": {
+          "same": {
+            "key": "same",
+            "positionMs": 1,
+            "updatedAt": 1700000005000
+          },
+          "older": {
+            "key": "older",
+            "positionMs": 2,
+            "durationMs": 1,
+            "updatedAt": 1700000006000
+          },
+          "newer": {
+            "positionMs": 3,
+            "updatedAt": 1700000007000
+          },
+          "fresh": {
+            "posMs": 4,
+            "updatedAt": 1700000003
+          },
+          "tombstoned-later": {
+            "positionMs": 5,
+            "updatedAt": 1700000003000
+          },
+          "tombstoned-earlier": {
+            "positionMs": 6,
+            "updatedAt": 1700000008000
+          },
+          "by-entry-key": {
+            "positionMs": 7,
+            "updatedAt": 1700000004000
+          },
+          "mapkey": {
+            "key": " by-key ",
+            "positionMs": 8,
+            "updatedAt": 1700000004000
+          },
+          "text": "not an object"
+        },
+        "tombstones": {
+          "watch:deleted": {
+            "ts": 1700000003000
+          },
+          "watch:deleted-but-newer": {
+            "ts": 1700000003000
+          },
+          "watch:deleted-undated": {
+            "ts": 1700000003000
+          },
+          "watch:tombstoned-later": {
+            "ts": 1700000004000
+          },
+          "watch:tombstoned-earlier": {
+            "ts": 1700000004000
+          },
+          "watch:same": {
+            "ts": 1700000001000
+          },
+          "watch:absent": {
+            "ts": 1700000001000
+          },
+          "music:state": {
+            "ts": 1700000001000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [
+            {
+              "entryKey": "by-entry-key",
+              "key": "by-entry-key",
+              "id": "by-entry-key",
+              "positionMs": 7,
+              "durationMs": 0,
+              "updatedAt": 1700000004000
+            },
+            {
+              "entryKey": "by-key",
+              "key": "by-key",
+              "id": "by-key",
+              "positionMs": 8,
+              "durationMs": 0,
+              "updatedAt": 1700000004000
+            },
+            {
+              "entryKey": "fresh",
+              "key": "fresh",
+              "id": "fresh",
+              "positionMs": 4,
+              "durationMs": 0,
+              "updatedAt": 1700000003000
+            },
+            {
+              "entryKey": "older",
+              "key": "older",
+              "id": "older",
+              "positionMs": 1,
+              "durationMs": 1,
+              "updatedAt": 1700000006000
+            },
+            {
+              "entryKey": "text",
+              "key": "text",
+              "id": "text",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 0
+            },
+            {
+              "entryKey": "tombstoned-earlier",
+              "key": "tombstoned-earlier",
+              "id": "tombstoned-earlier",
+              "positionMs": 6,
+              "durationMs": 0,
+              "updatedAt": 1700000008000
+            }
+          ],
+          "remove": [
+            "deleted",
+            "deleted-undated"
+          ]
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "watch history as a list, sorted as the app sorts text",
+      "local": {
+        "watchHistory": [
+          {
+            "entryKey": "b",
+            "updatedAt": 1700000009000
+          },
+          {
+            "key": "Zeta",
+            "updatedAt": 1700000001000
+          },
+          {
+            "id": "by-id",
+            "updatedAt": 1700000009000
+          },
+          {
+            "updatedAt": 1700000009000
+          },
+          {
+            "entryKey": "Gone B",
+            "updatedAt": 1
+          },
+          {
+            "entryKey": "gone a"
+          },
+          null
+        ]
+      },
+      "remote": {
+        "watchHistory": {
+          "9": {
+            "key": "9",
+            "updatedAt": 1700000005000
+          },
+          "10": {
+            "key": "10",
+            "updatedAt": 1700000005000
+          },
+          "b": {
+            "key": "b",
+            "updatedAt": 1700000005000
+          },
+          "Zeta": {
+            "key": "Zeta",
+            "updatedAt": 1700000005000
+          },
+          "by-id": {
+            "key": "by-id",
+            "updatedAt": 1700000005000
+          },
+          "a": {
+            "key": "a",
+            "updatedAt": 1700000005000
+          },
+          "A": {
+            "key": "A",
+            "updatedAt": 1700000005000
+          },
+          "ab": {
+            "key": "ab",
+            "updatedAt": 1700000005000
+          },
+          "aB": {
+            "key": "aB",
+            "updatedAt": 1700000005000
+          },
+          "Ab": {
+            "key": "Ab",
+            "updatedAt": 1700000005000
+          },
+          "a b": {
+            "key": "a b",
+            "updatedAt": 1700000005000
+          },
+          "a_b": {
+            "key": "a_b",
+            "updatedAt": 1700000005000
+          },
+          "a-b": {
+            "key": "a-b",
+            "updatedAt": 1700000005000
+          },
+          "a:1": {
+            "key": "a:1",
+            "updatedAt": 1700000005000
+          },
+          "a/1": {
+            "key": "a/1",
+            "updatedAt": 1700000005000
+          },
+          "A/1": {
+            "key": "A/1",
+            "updatedAt": 1700000005000
+          },
+          "a1": {
+            "key": "a1",
+            "updatedAt": 1700000005000
+          },
+          "_x": {
+            "key": "_x",
+            "updatedAt": 1700000005000
+          },
+          "~x": {
+            "key": "~x",
+            "updatedAt": 1700000005000
+          },
+          "$x": {
+            "key": "$x",
+            "updatedAt": 1700000005000
+          }
+        },
+        "tombstones": {
+          "watch:Gone B": {
+            "ts": 1700000001000
+          },
+          "watch:gone a": {
+            "ts": 1700000001000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [
+            {
+              "entryKey": "_x",
+              "key": "_x",
+              "id": "_x",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "~x",
+              "key": "~x",
+              "id": "~x",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "$x",
+              "key": "$x",
+              "id": "$x",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "10",
+              "key": "10",
+              "id": "10",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "9",
+              "key": "9",
+              "id": "9",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "a",
+              "key": "a",
+              "id": "a",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "A",
+              "key": "A",
+              "id": "A",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "a b",
+              "key": "a b",
+              "id": "a b",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "a_b",
+              "key": "a_b",
+              "id": "a_b",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "a-b",
+              "key": "a-b",
+              "id": "a-b",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "a:1",
+              "key": "a:1",
+              "id": "a:1",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "a/1",
+              "key": "a/1",
+              "id": "a/1",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "A/1",
+              "key": "A/1",
+              "id": "A/1",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "a1",
+              "key": "a1",
+              "id": "a1",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "ab",
+              "key": "ab",
+              "id": "ab",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "aB",
+              "key": "aB",
+              "id": "aB",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "Ab",
+              "key": "Ab",
+              "id": "Ab",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            },
+            {
+              "entryKey": "Zeta",
+              "key": "Zeta",
+              "id": "Zeta",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1700000005000
+            }
+          ],
+          "remove": [
+            "gone a",
+            "Gone B"
+          ]
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: a newer remote state applies",
+      "local": {
+        "musicState": {
+          "updatedAt": 1700000001000
+        }
+      },
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": {
+            "trackKey": "t1",
+            "queueKeys": [
+              "t1",
+              "t2"
+            ],
+            "order": [
+              1,
+              0
+            ],
+            "index": 1,
+            "positionMs": 500,
+            "sourceLabel": "",
+            "shuffle": false,
+            "repeatMode": "off",
+            "pausedForVideo": false,
+            "finished": false,
+            "updatedAt": 1700000005000
+          },
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: the host is as new",
+      "local": {
+        "musicState": {
+          "updatedAt": 1700000005000
+        }
+      },
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: the host dates its state beside it",
+      "local": {
+        "musicUpdatedAt": 1700000006000
+      },
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: a null local state falls back to the date beside it",
+      "local": {
+        "musicState": null,
+        "musicUpdatedAt": 1
+      },
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": {
+            "trackKey": "t1",
+            "queueKeys": [
+              "t1",
+              "t2"
+            ],
+            "order": [
+              1,
+              0
+            ],
+            "index": 1,
+            "positionMs": 500,
+            "sourceLabel": "",
+            "shuffle": false,
+            "repeatMode": "off",
+            "pausedForVideo": false,
+            "finished": false,
+            "updatedAt": 1700000005000
+          },
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: deferred while playing",
+      "local": {
+        "musicPlaying": true
+      },
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": true
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: playing must be exactly true",
+      "local": {
+        "musicPlaying": 1
+      },
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": {
+            "trackKey": "t1",
+            "queueKeys": [
+              "t1",
+              "t2"
+            ],
+            "order": [
+              1,
+              0
+            ],
+            "index": 1,
+            "positionMs": 500,
+            "sourceLabel": "",
+            "shuffle": false,
+            "repeatMode": "off",
+            "pausedForVideo": false,
+            "finished": false,
+            "updatedAt": 1700000005000
+          },
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: deleted after it was written",
+      "local": {},
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        },
+        "tombstones": {
+          "music:state": {
+            "ts": 1700000006000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: deleted before it was written",
+      "local": {},
+      "remote": {
+        "musicState": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "t1",
+            "t2"
+          ],
+          "order": [
+            1,
+            0
+          ],
+          "index": 1,
+          "positionMs": 500,
+          "updatedAt": 1700000005000
+        },
+        "tombstones": {
+          "music:state": {
+            "ts": 1700000004000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": {
+            "trackKey": "t1",
+            "queueKeys": [
+              "t1",
+              "t2"
+            ],
+            "order": [
+              1,
+              0
+            ],
+            "index": 1,
+            "positionMs": 500,
+            "sourceLabel": "",
+            "shuffle": false,
+            "repeatMode": "off",
+            "pausedForVideo": false,
+            "finished": false,
+            "updatedAt": 1700000005000
+          },
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "music: a state that is not an object",
+      "local": {},
+      "remote": {
+        "musicState": "x"
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "discover: follow what the host lacks, unfollow what the account deleted",
+      "local": {
+        "discoverCreators": [
+          {
+            "source": "youtube",
+            "id": "UCabc",
+            "url": "https://youtube.com/@abc"
+          },
+          {
+            "source": "youtube",
+            "id": "UCdef"
+          },
+          {
+            "source": "rumble",
+            "id": "chan-1"
+          },
+          {
+            "source": "other",
+            "id": "x",
+            "url": "https://rumble.com/c/two"
+          },
+          {
+            "source": "YouTube",
+            "id": "youtube:UCgone",
+            "url": " https://youtube.com/@gone "
+          },
+          {
+            "source": "rumble",
+            "id": "kept",
+            "channelId": "kept-chan"
+          },
+          {
+            "source": "odysee",
+            "id": "by-id-only"
+          },
+          null
+        ]
+      },
+      "remote": {
+        "discoverCreators": [
+          {
+            "source": "youtube",
+            "id": "UCabc",
+            "name": "Known by key",
+            "url": "https://youtube.com/@abc",
+            "addedAt": 1700000001000
+          },
+          {
+            "source": "YouTube",
+            "id": "youtube:UCdef",
+            "name": "Prefixed id",
+            "url": "https://youtube.com/@def",
+            "updatedAt": 1700000002000
+          },
+          {
+            "source": "rumble",
+            "id": "c-1",
+            "channelId": "chan-1",
+            "name": "By channel id",
+            "handle": "h",
+            "avatarUrl": "https://img.test/1.jpg"
+          },
+          {
+            "source": "rumble",
+            "id": "c-2",
+            "name": "Known by url",
+            "url": "https://rumble.com/c/Two"
+          },
+          {
+            "source": "rumble",
+            "id": "c-3",
+            "name": "New",
+            "url": "https://rumble.com/c/three",
+            "avatarUrl": "nope"
+          },
+          {
+            "source": "rumble",
+            "id": "c-3",
+            "name": "Same key again",
+            "url": "https://rumble.com/c/three-b"
+          },
+          {
+            "source": "odysee",
+            "id": "o-1",
+            "name": "Same url",
+            "url": "https://rumble.com/c/THREE"
+          },
+          {
+            "url": "https://example.test/only-url",
+            "name": "Only a url"
+          },
+          {
+            "source": "rumble",
+            "name": "No id, no url"
+          },
+          {
+            "source": "youtube",
+            "id": "UCnew",
+            "channelId": "UCnew",
+            "name": 5,
+            "handle": 0
+          },
+          "text"
+        ],
+        "tombstones": {
+          "discover:youtube:UCgone": {
+            "ts": 1700000003000
+          },
+          "discover:youtube:UCabc": {
+            "ts": 1700000003000
+          },
+          "discover:rumble:nobody": {
+            "ts": 1700000003000
+          },
+          "discover:vimeo:by-id-only": {
+            "ts": 1700000003000
+          },
+          "discover:rumble:rumble:kept-chan": {
+            "ts": 1700000003000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [
+            {
+              "source": "rumble",
+              "id": "c-3",
+              "name": "New",
+              "url": "https://rumble.com/c/three",
+              "handle": "",
+              "addedAt": 0
+            },
+            {
+              "source": "",
+              "id": "",
+              "name": "Only a url",
+              "url": "https://example.test/only-url",
+              "handle": "",
+              "addedAt": 0
+            },
+            {
+              "source": "youtube",
+              "id": "UCnew",
+              "name": "5",
+              "url": "",
+              "handle": "",
+              "channelId": "UCnew",
+              "addedAt": 0
+            }
+          ],
+          "remove": [
+            {
+              "key": "discover:youtube:UCgone",
+              "source": "youtube",
+              "id": "youtube:UCgone",
+              "url": "https://youtube.com/@gone"
+            },
+            {
+              "key": "discover:vimeo:by-id-only",
+              "source": "odysee",
+              "id": "by-id-only",
+              "url": ""
+            },
+            {
+              "key": "discover:rumble:rumble:kept-chan",
+              "source": "rumble",
+              "id": "kept",
+              "url": ""
+            }
+          ]
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "discover: an empty host follows each creator once",
+      "local": {},
+      "remote": {
+        "discoverCreators": [
+          {
+            "source": "youtube",
+            "id": "UCabc",
+            "name": "Known by key",
+            "url": "https://youtube.com/@abc",
+            "addedAt": 1700000001000
+          },
+          {
+            "source": "YouTube",
+            "id": "youtube:UCdef",
+            "name": "Prefixed id",
+            "url": "https://youtube.com/@def",
+            "updatedAt": 1700000002000
+          },
+          {
+            "source": "rumble",
+            "id": "c-1",
+            "channelId": "chan-1",
+            "name": "By channel id",
+            "handle": "h",
+            "avatarUrl": "https://img.test/1.jpg"
+          },
+          {
+            "source": "rumble",
+            "id": "c-2",
+            "name": "Known by url",
+            "url": "https://rumble.com/c/Two"
+          },
+          {
+            "source": "rumble",
+            "id": "c-3",
+            "name": "New",
+            "url": "https://rumble.com/c/three",
+            "avatarUrl": "nope"
+          },
+          {
+            "source": "rumble",
+            "id": "c-3",
+            "name": "Same key again",
+            "url": "https://rumble.com/c/three-b"
+          },
+          {
+            "source": "odysee",
+            "id": "o-1",
+            "name": "Same url",
+            "url": "https://rumble.com/c/THREE"
+          },
+          {
+            "url": "https://example.test/only-url",
+            "name": "Only a url"
+          },
+          {
+            "source": "rumble",
+            "name": "No id, no url"
+          },
+          {
+            "source": "youtube",
+            "id": "UCnew",
+            "channelId": "UCnew",
+            "name": 5,
+            "handle": 0
+          },
+          "text"
+        ]
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [
+            {
+              "source": "youtube",
+              "id": "UCabc",
+              "name": "Known by key",
+              "url": "https://youtube.com/@abc",
+              "handle": "",
+              "addedAt": 1700000001000
+            },
+            {
+              "source": "youtube",
+              "id": "youtube:UCdef",
+              "name": "Prefixed id",
+              "url": "https://youtube.com/@def",
+              "handle": "",
+              "addedAt": 1700000002000
+            },
+            {
+              "source": "rumble",
+              "id": "c-1",
+              "name": "By channel id",
+              "url": "",
+              "handle": "h",
+              "channelId": "chan-1",
+              "avatarUrl": "https://img.test/1.jpg",
+              "addedAt": 0
+            },
+            {
+              "source": "rumble",
+              "id": "c-2",
+              "name": "Known by url",
+              "url": "https://rumble.com/c/Two",
+              "handle": "",
+              "addedAt": 0
+            },
+            {
+              "source": "rumble",
+              "id": "c-3",
+              "name": "New",
+              "url": "https://rumble.com/c/three",
+              "handle": "",
+              "addedAt": 0
+            },
+            {
+              "source": "",
+              "id": "",
+              "name": "Only a url",
+              "url": "https://example.test/only-url",
+              "handle": "",
+              "addedAt": 0
+            },
+            {
+              "source": "youtube",
+              "id": "UCnew",
+              "name": "5",
+              "url": "",
+              "handle": "",
+              "channelId": "UCnew",
+              "addedAt": 0
+            }
+          ],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "access keys: add what is not applied, remove what the account deleted",
+      "local": {
+        "appliedAccessKeyIds": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+          " BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:2 ",
+          "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:7",
+          "",
+          null
+        ]
+      },
+      "remote": {
+        "accessKeys": {
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1": {
+            "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "epoch": 1,
+            "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "updatedAt": 1700000001000
+          },
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2": {
+            "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "epoch": 2,
+            "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "updatedAt": 1700000002000
+          },
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:5": {
+            "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "addedAt": 1700000003000
+          },
+          "mismatch": {
+            "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "epoch": 9,
+            "key": "short",
+            "updatedAt": 1700000001000
+          },
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:4": {
+            "channel": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "epoch": 3,
+            "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "updatedAt": 1700000004000
+          },
+          "text": "x"
+        },
+        "tombstones": {
+          "access:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:2": {
+            "ts": 1700000005000
+          },
+          "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1": {
+            "ts": 1700000005000
+          },
+          "access:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:7": {
+            "ts": 1700000005000
+          },
+          "access:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:8": {
+            "ts": 1700000005000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [
+            {
+              "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2",
+              "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "epoch": 2,
+              "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "passUri": "peartube://access/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "updatedAt": 1700000002000
+            },
+            {
+              "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+              "channel": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "epoch": 3,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000004000
+            },
+            {
+              "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:5",
+              "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "epoch": 5,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:5:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1700000003000
+            }
+          ],
+          "remove": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:2",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:7"
+          ]
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: a host with no config takes it",
+      "local": {},
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "me",
+            "password": "pw",
+            "server": "host:2242",
+            "sharePublicMusic": true,
+            "updatedAt": 1700000005000
+          }
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: the same config",
+      "local": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true
+        }
+      },
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: the host only says a password is set",
+      "local": {
+        "soulseek": {
+          "user": "me",
+          "passwordSet": true,
+          "server": " host:2242 ",
+          "share": 1
+        }
+      },
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: another password",
+      "local": {
+        "soulseek": {
+          "username": "me",
+          "password": "other",
+          "server": "host:2242",
+          "sharePublicMusic": true
+        }
+      },
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "me",
+            "password": "pw",
+            "server": "host:2242",
+            "sharePublicMusic": true,
+            "updatedAt": 1700000005000
+          }
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: the host is newer",
+      "local": {
+        "soulseek": {
+          "username": "you",
+          "updatedAt": 1700000006000
+        }
+      },
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: the account has no password, the host keeps its own",
+      "local": {
+        "soulseek": {
+          "username": "me",
+          "password": "mine"
+        }
+      },
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "server": "other:1",
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "me",
+            "server": "other:1",
+            "sharePublicMusic": false,
+            "updatedAt": 1700000005000,
+            "password": "mine"
+          }
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: no user name",
+      "local": {},
+      "remote": {
+        "soulseek": {
+          "password": "pw",
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: deleted after it was written",
+      "local": {},
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000005000
+        },
+        "tombstones": {
+          "soulseek:config": {
+            "ts": 1700000006000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "soulseek: another server",
+      "local": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "old:1",
+          "sharePublicMusic": true,
+          "updatedAt": 1
+        }
+      },
+      "remote": {
+        "soulseek": {
+          "username": "me",
+          "password": "pw",
+          "server": "host:2242",
+          "sharePublicMusic": true,
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "me",
+            "password": "pw",
+            "server": "host:2242",
+            "sharePublicMusic": true,
+            "updatedAt": 1700000005000
+          }
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "shelves: merge by peer, newest first, counts kept from either side",
+      "local": {
+        "visitedShelves": [
+          {
+            "peer": "Alice",
+            "label": "A",
+            "visitedAt": 1700000005000,
+            "trackCount": 3
+          },
+          {
+            "peer": "bob",
+            "visitedAt": 1700000002000,
+            "folderCount": 2
+          },
+          {
+            "peer": "Carol",
+            "visitedAt": 1700000004000
+          },
+          {
+            "peer": "deleted",
+            "visitedAt": 1700000001000
+          },
+          {
+            "peer": "Revisited",
+            "visitedAt": 1700000009000
+          },
+          {
+            "peer": "tie",
+            "visitedAt": 1700000003000,
+            "folderCount": 8
+          },
+          {
+            "peer": ""
+          },
+          null
+        ]
+      },
+      "remote": {
+        "visitedShelves": [
+          {
+            "peer": "alice",
+            "label": "Lower",
+            "visitedAt": 1700000006000,
+            "folderCount": 7
+          },
+          {
+            "peer": "Bob",
+            "label": "Older",
+            "visitedAt": 1700000001000,
+            "trackCount": 9
+          },
+          {
+            "peer": "Dave",
+            "visitedAt": 1700000004000,
+            "trackCount": "5"
+          },
+          {
+            "peer": "tie",
+            "label": "Remote tie",
+            "visitedAt": 1700000003000,
+            "trackCount": 1
+          },
+          {
+            "peer": "deleted",
+            "visitedAt": 0
+          },
+          5
+        ],
+        "tombstones": {
+          "shelf:Deleted": {
+            "ts": 1700000002000
+          },
+          "shelf:revisited": {
+            "ts": 1700000008000
+          },
+          "shelf:undated": {}
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "Revisited",
+              "label": "Revisited",
+              "visitedAt": 1700000009000
+            },
+            {
+              "peer": "alice",
+              "label": "Lower",
+              "visitedAt": 1700000006000,
+              "folderCount": 7,
+              "trackCount": 3
+            },
+            {
+              "peer": "Carol",
+              "label": "Carol",
+              "visitedAt": 1700000004000
+            },
+            {
+              "peer": "Dave",
+              "label": "Dave",
+              "visitedAt": 1700000004000,
+              "trackCount": 5
+            },
+            {
+              "peer": "tie",
+              "label": "tie",
+              "visitedAt": 1700000003000,
+              "folderCount": 8,
+              "trackCount": 1
+            },
+            {
+              "peer": "bob",
+              "label": "bob",
+              "visitedAt": 1700000002000,
+              "folderCount": 2
+            },
+            {
+              "peer": "deleted",
+              "label": "deleted",
+              "visitedAt": 0
+            }
+          ],
+          "changed": true
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "shelves: the host already holds the merged list",
+      "local": {
+        "visitedShelves": [
+          {
+            "peer": "Alice",
+            "label": "A",
+            "visitedAt": 1700000005000
+          }
+        ]
+      },
+      "remote": {
+        "visitedShelves": [
+          {
+            "peer": "Alice",
+            "label": "A",
+            "visitedAt": 1700000005000
+          }
+        ]
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "Alice",
+              "label": "A",
+              "visitedAt": 1700000005000
+            }
+          ],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "shelves: the newest thirty",
+      "local": {
+        "visitedShelves": [
+          {
+            "peer": "peer-00",
+            "visitedAt": 1700000000000
+          },
+          {
+            "peer": "peer-01",
+            "visitedAt": 1700000001000
+          },
+          {
+            "peer": "peer-02",
+            "visitedAt": 1700000002000
+          },
+          {
+            "peer": "peer-03",
+            "visitedAt": 1700000003000
+          },
+          {
+            "peer": "peer-04",
+            "visitedAt": 1700000004000
+          },
+          {
+            "peer": "peer-05",
+            "visitedAt": 1700000005000
+          },
+          {
+            "peer": "peer-06",
+            "visitedAt": 1700000006000
+          },
+          {
+            "peer": "peer-07",
+            "visitedAt": 1700000007000
+          },
+          {
+            "peer": "peer-08",
+            "visitedAt": 1700000008000
+          },
+          {
+            "peer": "peer-09",
+            "visitedAt": 1700000009000
+          },
+          {
+            "peer": "peer-10",
+            "visitedAt": 1700000010000
+          },
+          {
+            "peer": "peer-11",
+            "visitedAt": 1700000011000
+          },
+          {
+            "peer": "peer-12",
+            "visitedAt": 1700000012000
+          },
+          {
+            "peer": "peer-13",
+            "visitedAt": 1700000013000
+          },
+          {
+            "peer": "peer-14",
+            "visitedAt": 1700000014000
+          },
+          {
+            "peer": "peer-15",
+            "visitedAt": 1700000015000
+          },
+          {
+            "peer": "peer-16",
+            "visitedAt": 1700000016000
+          },
+          {
+            "peer": "peer-17",
+            "visitedAt": 1700000017000
+          },
+          {
+            "peer": "peer-18",
+            "visitedAt": 1700000018000
+          },
+          {
+            "peer": "peer-19",
+            "visitedAt": 1700000019000
+          }
+        ]
+      },
+      "remote": {
+        "visitedShelves": [
+          {
+            "peer": "peer-10",
+            "visitedAt": 1700000010000
+          },
+          {
+            "peer": "peer-11",
+            "visitedAt": 1700000011000
+          },
+          {
+            "peer": "peer-12",
+            "visitedAt": 1700000012000
+          },
+          {
+            "peer": "peer-13",
+            "visitedAt": 1700000013000
+          },
+          {
+            "peer": "peer-14",
+            "visitedAt": 1700000014000
+          },
+          {
+            "peer": "peer-15",
+            "visitedAt": 1700000015000
+          },
+          {
+            "peer": "peer-16",
+            "visitedAt": 1700000016000
+          },
+          {
+            "peer": "peer-17",
+            "visitedAt": 1700000017000
+          },
+          {
+            "peer": "peer-18",
+            "visitedAt": 1700000018000
+          },
+          {
+            "peer": "peer-19",
+            "visitedAt": 1700000019000
+          },
+          {
+            "peer": "peer-20",
+            "visitedAt": 1700000020000
+          },
+          {
+            "peer": "peer-21",
+            "visitedAt": 1700000021000
+          },
+          {
+            "peer": "peer-22",
+            "visitedAt": 1700000022000
+          },
+          {
+            "peer": "peer-23",
+            "visitedAt": 1700000023000
+          },
+          {
+            "peer": "peer-24",
+            "visitedAt": 1700000024000
+          },
+          {
+            "peer": "peer-25",
+            "visitedAt": 1700000025000
+          },
+          {
+            "peer": "peer-26",
+            "visitedAt": 1700000026000
+          },
+          {
+            "peer": "peer-27",
+            "visitedAt": 1700000027000
+          },
+          {
+            "peer": "peer-28",
+            "visitedAt": 1700000028000
+          },
+          {
+            "peer": "peer-29",
+            "visitedAt": 1700000029000
+          },
+          {
+            "peer": "peer-30",
+            "visitedAt": 1700000030000
+          },
+          {
+            "peer": "peer-31",
+            "visitedAt": 1700000031000
+          },
+          {
+            "peer": "peer-32",
+            "visitedAt": 1700000032000
+          },
+          {
+            "peer": "peer-33",
+            "visitedAt": 1700000033000
+          }
+        ]
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "peer-33",
+              "label": "peer-33",
+              "visitedAt": 1700000033000
+            },
+            {
+              "peer": "peer-32",
+              "label": "peer-32",
+              "visitedAt": 1700000032000
+            },
+            {
+              "peer": "peer-31",
+              "label": "peer-31",
+              "visitedAt": 1700000031000
+            },
+            {
+              "peer": "peer-30",
+              "label": "peer-30",
+              "visitedAt": 1700000030000
+            },
+            {
+              "peer": "peer-29",
+              "label": "peer-29",
+              "visitedAt": 1700000029000
+            },
+            {
+              "peer": "peer-28",
+              "label": "peer-28",
+              "visitedAt": 1700000028000
+            },
+            {
+              "peer": "peer-27",
+              "label": "peer-27",
+              "visitedAt": 1700000027000
+            },
+            {
+              "peer": "peer-26",
+              "label": "peer-26",
+              "visitedAt": 1700000026000
+            },
+            {
+              "peer": "peer-25",
+              "label": "peer-25",
+              "visitedAt": 1700000025000
+            },
+            {
+              "peer": "peer-24",
+              "label": "peer-24",
+              "visitedAt": 1700000024000
+            },
+            {
+              "peer": "peer-23",
+              "label": "peer-23",
+              "visitedAt": 1700000023000
+            },
+            {
+              "peer": "peer-22",
+              "label": "peer-22",
+              "visitedAt": 1700000022000
+            },
+            {
+              "peer": "peer-21",
+              "label": "peer-21",
+              "visitedAt": 1700000021000
+            },
+            {
+              "peer": "peer-20",
+              "label": "peer-20",
+              "visitedAt": 1700000020000
+            },
+            {
+              "peer": "peer-19",
+              "label": "peer-19",
+              "visitedAt": 1700000019000
+            },
+            {
+              "peer": "peer-18",
+              "label": "peer-18",
+              "visitedAt": 1700000018000
+            },
+            {
+              "peer": "peer-17",
+              "label": "peer-17",
+              "visitedAt": 1700000017000
+            },
+            {
+              "peer": "peer-16",
+              "label": "peer-16",
+              "visitedAt": 1700000016000
+            },
+            {
+              "peer": "peer-15",
+              "label": "peer-15",
+              "visitedAt": 1700000015000
+            },
+            {
+              "peer": "peer-14",
+              "label": "peer-14",
+              "visitedAt": 1700000014000
+            },
+            {
+              "peer": "peer-13",
+              "label": "peer-13",
+              "visitedAt": 1700000013000
+            },
+            {
+              "peer": "peer-12",
+              "label": "peer-12",
+              "visitedAt": 1700000012000
+            },
+            {
+              "peer": "peer-11",
+              "label": "peer-11",
+              "visitedAt": 1700000011000
+            },
+            {
+              "peer": "peer-10",
+              "label": "peer-10",
+              "visitedAt": 1700000010000
+            },
+            {
+              "peer": "peer-09",
+              "label": "peer-09",
+              "visitedAt": 1700000009000
+            },
+            {
+              "peer": "peer-08",
+              "label": "peer-08",
+              "visitedAt": 1700000008000
+            },
+            {
+              "peer": "peer-07",
+              "label": "peer-07",
+              "visitedAt": 1700000007000
+            },
+            {
+              "peer": "peer-06",
+              "label": "peer-06",
+              "visitedAt": 1700000006000
+            },
+            {
+              "peer": "peer-05",
+              "label": "peer-05",
+              "visitedAt": 1700000005000
+            },
+            {
+              "peer": "peer-04",
+              "label": "peer-04",
+              "visitedAt": 1700000004000
+            }
+          ],
+          "changed": true
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "network: other settings apply and need a restart",
+      "local": {
+        "networkPrefs": {
+          "privateRouting": false
+        }
+      },
+      "remote": {
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": {
+            "privateRouting": true,
+            "relayThrough": [
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "bootstrap": [
+              "node.test:49737"
+            ],
+            "updatedAt": 1700000005000
+          },
+          "restartNeeded": true
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "network: the same settings",
+      "local": {
+        "networkPrefs": {
+          "privateRouting": 1,
+          "relayThrough": [
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            " node.test:49737 "
+          ]
+        }
+      },
+      "remote": {
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "network: the host is newer",
+      "local": {
+        "networkPrefs": {
+          "updatedAt": 1700000006000
+        }
+      },
+      "remote": {
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "network: deleted after it was written",
+      "local": {},
+      "remote": {
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000005000
+        },
+        "tombstones": {
+          "prefs:network": {
+            "ts": 1700000006000
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "network: no host settings",
+      "local": {},
+      "remote": {
+        "networkPrefs": {
+          "privateRouting": true,
+          "relayThrough": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "bootstrap": [
+            "node.test:49737"
+          ],
+          "updatedAt": 1700000005000
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": {
+            "privateRouting": true,
+            "relayThrough": [
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "bootstrap": [
+              "node.test:49737"
+            ],
+            "updatedAt": 1700000005000
+          },
+          "restartNeeded": true
+        },
+        "externalConfig": null,
+        "albumArt": {}
+      }
+    },
+    {
+      "name": "passed through: metadata sources, external config and album art",
+      "local": {},
+      "remote": {
+        "metaSources": [
+          {
+            "key": "bbb",
+            "title": "Meta"
+          }
+        ],
+        "externalConfig": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000001000
+        },
+        "albumArt": {
+          "album:deadbeef": {
+            "url": "https://img.test/c.jpg"
+          }
+        }
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [
+          {
+            "key": "bbb",
+            "title": "Meta"
+          }
+        ],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": {
+          "debrid": [
+            {
+              "id": "rd"
+            }
+          ],
+          "updatedAt": 1700000001000
+        },
+        "albumArt": {
+          "album:deadbeef": {
+            "url": "https://img.test/c.jpg"
+          }
+        }
+      }
+    }
+  ],
+  "collation": {
+    "unsorted": [
+      " ",
+      "_",
+      "-",
+      ",",
+      ";",
+      ":",
+      "!",
+      "?",
+      ".",
+      "'",
+      "\"",
+      "(",
+      ")",
+      "[",
+      "]",
+      "{",
+      "}",
+      "@",
+      "*",
+      "/",
+      "\\",
+      "&",
+      "#",
+      "%",
+      "`",
+      "^",
+      "+",
+      "<",
+      "=",
+      ">",
+      "|",
+      "~",
+      "$",
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "a",
+      "A",
+      "b",
+      "B",
+      "z",
+      "Z",
+      "ab",
+      "aB",
+      "Ab",
+      "AB",
+      "a b",
+      "a_b",
+      "a-b",
+      "a:1",
+      "a/1",
+      "A/1",
+      "a/2",
+      "a1",
+      "ab1",
+      "Ab1",
+      "ab2",
+      "10",
+      "9",
+      "tt0133093",
+      "tt10",
+      "tt9"
+    ],
+    "sorted": [
+      " ",
+      "_",
+      "-",
+      ",",
+      ";",
+      ":",
+      "!",
+      "?",
+      ".",
+      "'",
+      "\"",
+      "(",
+      ")",
+      "[",
+      "]",
+      "{",
+      "}",
+      "@",
+      "*",
+      "/",
+      "\\",
+      "&",
+      "#",
+      "%",
+      "`",
+      "^",
+      "+",
+      "<",
+      "=",
+      ">",
+      "|",
+      "~",
+      "$",
+      "0",
+      "1",
+      "10",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "9",
+      "a",
+      "A",
+      "a b",
+      "a_b",
+      "a-b",
+      "a:1",
+      "a/1",
+      "A/1",
+      "a/2",
+      "a1",
+      "ab",
+      "aB",
+      "Ab",
+      "AB",
+      "ab1",
+      "Ab1",
+      "ab2",
+      "b",
+      "B",
+      "tt0133093",
+      "tt10",
+      "tt9",
+      "z",
+      "Z"
+    ]
+  }
+}
