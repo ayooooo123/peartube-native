@@ -1098,13 +1098,10 @@ async fn dispatch_chromecast(
             Ok(json!({ "devices": chromecast.discover(timeout_ms).await }))
         }
         "chromecast.status" => Ok(chromecast.status().await),
-        "chromecast.play" => {
-            api.enrich_chromecast_play(&mut params);
-            chromecast
-                .play(&params, None)
-                .await
-                .map_err(|e| e.to_json_body().to_string())
-        }
+        "chromecast.play" => api
+            .play_chromecast(&chromecast, &mut params, None)
+            .await
+            .map_err(|e| e.to_json_body().to_string()),
         "chromecast.control" => chromecast.control(&params).await.map_err(|(_, msg)| msg),
         "chromecast.stop" => chromecast.stop(&params).await.map_err(|(_, msg)| msg),
         other => Err(format!("Unknown chromecast method {other}")),

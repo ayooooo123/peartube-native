@@ -29,6 +29,8 @@ pub mod device_profile;
 pub mod disk;
 mod holders;
 pub mod http;
+#[cfg(test)]
+mod library_tests;
 pub mod mdns;
 pub mod media;
 pub mod pairing;
